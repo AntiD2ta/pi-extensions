@@ -124,6 +124,10 @@ export default function handoffCompaction(pi: ExtensionAPI) {
 		else console.error(message);
 	}
 
+	function hasActiveWriteTool() {
+		return pi.getActiveTools().includes("write");
+	}
+
 	function writeToolFailureReason() {
 		return pi.getAllTools().some((tool) => tool.name === "write")
 			? "the write tool is inactive"
@@ -142,13 +146,17 @@ export default function handoffCompaction(pi: ExtensionAPI) {
 		}
 		if (operation !== undefined) return { cancel: true };
 		if (event.reason !== "manual" && event.reason !== "threshold" && event.reason !== "overflow") return;
+		// Without `write` there is no handoff, so Pi compacts. Drop the trigger `turn_end` may have started.
+		if (!hasActiveWriteTool()) {
+			if (automaticTriggerPending) {
+				automaticTriggerPending = false;
+				automaticHandoffAttempted = false;
+			}
+			return;
+		}
 		if (event.reason !== "manual" && automaticHandoffAttempted) return { cancel: true };
 		automaticHandoffAttempted ||= event.reason !== "manual" || automaticTriggerPending;
 		automaticTriggerPending = false;
-		if (!pi.getActiveTools().includes("write")) {
-			reportHandoffFailure(ctx, writeToolFailureReason());
-			return { cancel: true };
-		}
 
 		operation = {
 			phase: "awaiting-cancellation",
@@ -190,7 +198,7 @@ export default function handoffCompaction(pi: ExtensionAPI) {
 			reportHandoffFailure(ctx, "the original compaction was not aborted");
 			return;
 		}
-		if (!pi.getActiveTools().includes("write")) {
+		if (!hasActiveWriteTool()) {
 			reportHandoffFailure(ctx, writeToolFailureReason());
 			return;
 		}
@@ -210,7 +218,8 @@ export default function handoffCompaction(pi: ExtensionAPI) {
 			automaticHandoffAttempted = false;
 			return;
 		}
-		if (automaticHandoffAttempted) return;
+		// `ctx.compact()` aborts the running turn and only a handoff resumes it, so Pi's native threshold handles sessions without `write`.
+		if (automaticHandoffAttempted || !hasActiveWriteTool()) return;
 		automaticTriggerPending = true;
 		automaticHandoffAttempted = true;
 		const attemptId = ++automaticAttemptId;

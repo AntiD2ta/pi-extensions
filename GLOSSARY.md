@@ -47,7 +47,7 @@ A same-session compaction that first asks the current agent to record its workin
 _Avoid_: session handoff, session replacement
 
 **Compaction owner**:
-The extension with sole responsibility for coordinating manual and automatic compaction. Queue ownership remains separate.
+The extension with sole responsibility for coordinating manual and automatic compaction in sessions where handoff compaction runs. Without an active `write` tool it steps aside and Pi's built-in compaction runs. Queue ownership remains separate.
 _Avoid_: compaction interceptor
 
 **Handoff document**:
