@@ -460,6 +460,56 @@ test("a handoff completes when write becomes inactive after the document is writ
 	assert.deepEqual(handoffEntries(manager).flatMap((e) => e.type === "custom" ? [e.customType] : []), ["handoff-compaction-boundary"]);
 });
 
+// When Pi's own compaction fails, Powerline must not deliver what it held as if the compaction had worked.
+test("Powerline blocks held input when the fallback compaction fails", async (t) => {
+	let resolveHandoff: ((message: ReturnType<typeof fauxAssistantMessage>) => void) | undefined;
+	let resolveHandoffStarted: (() => void) | undefined;
+	const handoffStarted = new Promise<void>((resolve) => { resolveHandoffStarted = resolve; });
+	const pendingHandoff = new Promise<ReturnType<typeof fauxAssistantMessage>>((resolve) => { resolveHandoff = resolve; });
+	const deliveredPrompts: string[] = [];
+	const errors: string[] = [];
+	const originalError = console.error;
+	console.error = (message: unknown) => { errors.push(String(message)); };
+	t.after(() => { console.error = originalError; });
+
+	const { root, manager, session, released, coordination } = await handoffSession(t, {
+		mode: "print",
+		extensions: [powerlineExtension],
+		summaryError: "summary provider down",
+		agentReplies: [
+			() => {
+				resolveHandoffStarted?.();
+				return pendingHandoff;
+			},
+			(context) => {
+				deliveredPrompts.push(messageText(context.messages.at(-1)?.content));
+				return fauxAssistantMessage("The held prompt must not run.");
+			},
+		],
+		configure: (pi) => {
+			pi.on("before_agent_start", (event) => {
+				if (event.prompt.startsWith(handoffPromptStart)) pi.setActiveTools(["read"]);
+			});
+		},
+	});
+	manager.appendMessage({ role: "user", content: "Latest request", timestamp: Date.now() });
+
+	await assert.rejects(session.compact(), /Compaction cancelled/);
+	await within(handoffStarted, "the handoff turn");
+	await session.prompt("FIFO ONE", { source: "rpc" });
+	assert.ok(resolveHandoff);
+	resolveHandoff(fauxAssistantMessage("I cannot write the handoff document without a write tool."));
+	await within(released, "the handoff to end");
+
+	const inbox = readFileSync(join(root, "agent", "powerline-footer", "inbox.jsonl"), "utf8")
+		.trim().split("\n").map((line) => JSON.parse(line) as { text: string; status: string });
+	assert.deepEqual(inbox.filter((item) => item.text === "FIFO ONE").map((item) => item.status), ["blocked"]);
+	assert.deepEqual(coordination, ["hold", "acknowledged", "failure"]);
+	assert.deepEqual(deliveredPrompts, []);
+	assert.deepEqual(compactionEntries(manager), []);
+	assert.equal(errors.filter((message) => message.includes("Pi's built-in compaction failed: Summarization failed: summary provider down")).length, 1);
+});
+
 // Powerline holds input for the whole orchestration. A fallback must hand the held prompts back after Pi compacts.
 test("Powerline delivers held input after the fallback compaction when write becomes inactive during the handoff turn", async (t) => {
 	let resolveHandoff: ((message: ReturnType<typeof fauxAssistantMessage>) => void) | undefined;
