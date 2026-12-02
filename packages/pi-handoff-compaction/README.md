@@ -4,7 +4,7 @@
 
 ## What happens
 
-With an active `write` tool, a manual `/compact` request or an automatic trigger starts a handoff compaction:
+With an active `write` tool, a manual `/compact` or RPC `compact` request, or an automatic trigger, starts a handoff compaction:
 
 1. The extension cancels the first compaction request.
 2. It asks the current agent to write a handoff document to one generated path under the operating system temporary directory.

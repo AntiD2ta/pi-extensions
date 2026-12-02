@@ -66,8 +66,11 @@ test("manual compaction writes a handoff before replacing context", async (t) =>
 	await settled({} as never, ctx as never);
 
 	assert.ok(compaction);
+	// While the replacement is pending, competing compactions are cancelled whether write is active or not.
+	activeTools = ["write"];
 	const automatic = await beforeCompact({ reason: "threshold", preparation: { tokensBefore: 42 } } as never, ctx as never);
 	assert.deepEqual(automatic, { cancel: true });
+	activeTools = ["read"];
 	assert.deepEqual(await beforeCompact({ reason: "overflow", preparation: { tokensBefore: 42 } } as never, ctx as never), { cancel: true });
 	const replacement = await beforeCompact({
 		reason: "manual",
@@ -644,7 +647,7 @@ test("the automatic trigger leaves compaction to Pi until the write tool is acti
 	assert.equal(state.compactCalls, 1);
 });
 
-async function sessionWithReplacedTrigger() {
+async function sessionAfterDiscardingAutomaticTrigger() {
 	const session = automaticSession(["write"]);
 	await session.turnEnd({});
 	assert.equal(session.state.compactCalls, 1, "the trigger must fire");
@@ -654,16 +657,16 @@ async function sessionWithReplacedTrigger() {
 	return session;
 }
 
-test("a trigger that Pi's compaction replaced fires again while usage stays above the cutoff", async () => {
-	const { state, turnEnd } = await sessionWithReplacedTrigger();
+test("a discarded automatic trigger does not suppress the next one while usage stays above the cutoff", async () => {
+	const { state, turnEnd } = await sessionAfterDiscardingAutomaticTrigger();
 
 	await turnEnd({});
 	assert.equal(state.compactCalls, 2);
 });
 
 for (const reason of ["threshold", "overflow"] as const) {
-	test(`a trigger that Pi's compaction replaced does not make the guard cancel a later ${reason} handoff`, async () => {
-		const { state, beforeCompact, compactFailed } = await sessionWithReplacedTrigger();
+	test(`a discarded automatic trigger does not make the guard cancel a later ${reason} handoff`, async () => {
+		const { state, beforeCompact, compactFailed } = await sessionAfterDiscardingAutomaticTrigger();
 
 		assert.deepEqual(await beforeCompact({ reason, branchEntries: [] }), { cancel: true });
 		await compactFailed({ reason, aborted: true });
