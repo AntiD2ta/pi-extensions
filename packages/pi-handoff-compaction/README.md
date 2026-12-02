@@ -48,6 +48,12 @@ Package filters select resources from this monorepo independently:
 
 Add `packages/pi-powerline-footer/index.ts` to load both. Use an empty `extensions` array to load neither.
 
+## Supported Pi versions
+
+The peer range is `>=0.87.0 <1.1.0`. The workspace tests run on Pi 1.0.0, which the root devDependencies pin. The package suite and typecheck also pass on every published release from 0.87.0 through 1.0.4.
+
+Releases 0.84.3 through 0.86.1 fail the suite. The failure that remains through 0.86.1 is in Pi's own overflow recovery, which keeps the overflowed attempt in the session context until 0.87.0.
+
 ## Terminology
 
 For handoff compaction, this package is the **compaction owner**. The temporary Markdown file is the **handoff document**, and the first message after handoff compaction is the **continuation prompt**. ADR-0006, Plane item PI-54, assigns compaction ownership separately from Powerline queue ownership. [`GLOSSARY.md`](../../GLOSSARY.md) defines these terms.
