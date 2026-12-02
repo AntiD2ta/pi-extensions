@@ -8,7 +8,7 @@ With an active `write` tool, a manual `/compact` or RPC `compact` request, or an
 
 1. The extension cancels the first compaction request.
 2. It asks the current agent to write a handoff document to one generated path under the operating system temporary directory.
-3. It verifies that the active `write` tool wrote a non-empty regular Markdown file with every required section in order. Extra headings are allowed; headings inside fenced code do not count as sections.
+3. It verifies that the active `write` tool wrote a non-empty regular Markdown file with every required section in order. Extra headings are allowed; headings inside fenced code do not count as sections. A required heading may carry an annotation set off by punctuation, such as `## Current state (verified 2026-12-02)`. A heading that continues with another word or digit, such as `## Current statement`, is a different heading.
 4. Pi compacts the session and starts with `Read and follow <handoff-path>`.
 
 The operating system owns temporary-file cleanup. The extension does not delete a handoff document because the continuing agent may still need it.

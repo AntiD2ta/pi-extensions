@@ -29,6 +29,11 @@ type HandoffOperation = {
 	continuationPrompt?: string;
 };
 
+// "Current state (verified 2026-12-02)" counts as "Current state". A following word or digit makes a different heading, so "Current statement" does not.
+function isRequiredHeading(heading: string, required: string) {
+	return heading.startsWith(required) && /^(?:\s*[^\p{L}\p{N}\s].*)?$/u.test(heading.slice(required.length));
+}
+
 function validHandoff(handoffPath: string) {
 	try {
 		if (!lstatSync(handoffPath).isFile()) return false;
@@ -48,13 +53,13 @@ function validHandoff(handoffPath: string) {
 		}).join("\n");
 		let nextHeading = 0;
 		const sections = [...outsideFences.matchAll(/^## (.+)$/gm)].filter((match) => {
-			if (match[1] !== requiredHandoffHeadings[nextHeading]) return false;
+			const required = requiredHandoffHeadings[nextHeading];
+			if (required === undefined || !isRequiredHeading(match[1], required)) return false;
 			nextHeading++;
 			return true;
 		});
 		return sections.length === requiredHandoffHeadings.length
-			&& sections.every((match, index) => match[1] === requiredHandoffHeadings[index]
-				&& content.slice(match.index + match[0].length, sections[index + 1]?.index).replace(/^#{1,6} .+$/gm, "").trim().length > 0);
+			&& sections.every((match, index) => content.slice(match.index + match[0].length, sections[index + 1]?.index).replace(/^#{1,6} .+$/gm, "").trim().length > 0);
 	} catch {
 		return false;
 	}
