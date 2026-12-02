@@ -4,7 +4,7 @@
 
 ## What happens
 
-A manual `/compact` request or an automatic trigger starts a handoff compaction:
+With an active `write` tool, a manual `/compact` request or an automatic trigger starts a handoff compaction:
 
 1. The extension cancels the first compaction request.
 2. It asks the current agent to write a handoff document to one generated path under the operating system temporary directory.
@@ -13,13 +13,15 @@ A manual `/compact` request or an automatic trigger starts a handoff compaction:
 
 The operating system owns temporary-file cleanup. The extension does not delete a handoff document because the continuing agent may still need it.
 
-A handoff compaction needs an active `write` tool. If `write` is unavailable or inactive, the extension leaves the conversation uncompacted and reports the failure. Context overflow also starts a handoff attempt, after the current run settles. If the provider rejects the handoff before a successful write, the extension reports the failure without replacing context. An overflow after a successful write still proceeds to file verification and compaction. On Pi 1.1.0, aborting the original run before handoff generation starts cancels the handoff. Older Pi versions do not report aborted settlement, so the handoff still starts. Duplicate automatic triggers do not retry a failed attempt until usage falls below the threshold or becomes unknown; `/compact` can retry manually.
+A handoff compaction needs an active `write` tool. Without one, the extension steps aside and Pi's built-in compaction handles manual, threshold, and overflow compaction. Read-only sessions, such as a subagent started with `--tools read,grep,find,ls`, work this way. The extension reports no failure and does not start its own automatic trigger. Pi's compaction settings decide the rest: its native threshold sets when to compact, and with `compaction.enabled` off nothing compacts automatically, including on overflow, so only manual compaction (`/compact` or an RPC `compact` request) compacts.
+
+With an active `write` tool, context overflow also starts a handoff attempt, after the current run settles. If the provider rejects the handoff before a successful write, the extension reports the failure without replacing context. An overflow after a successful write still proceeds to file verification and compaction. On Pi 1.1.0, aborting the original run before handoff generation starts cancels the handoff. Older Pi versions do not report aborted settlement, so the handoff still starts. Duplicate automatic triggers do not retry a failed attempt until usage falls below the threshold or becomes unknown; `/compact` can retry manually.
 
 The extension checks for automatic handoff at 90 percent of the active model context window. Pi can independently request compaction at its native threshold. On Pi builds that support `compaction.thresholdFraction`, set it to `0.9` to align both thresholds. Manual requests and overflow do not wait for 90 percent.
 
 ## Manual focus and Powerline
 
-Without Powerline, `/compact <text>` adds `<text>` as handoff focus. With Powerline configured to queue compact prompts, Powerline keeps that text as a queued post-compaction instruction instead.
+Without Powerline, `/compact <text>` adds `<text>` as handoff focus when `write` is active, and focuses Pi's built-in summary when it is not. With Powerline configured to queue compact prompts, Powerline keeps that text as a queued post-compaction instruction instead.
 
 Powerline remains the queue owner. When both packages are loaded, it acknowledges the handoff, holds submitted input during orchestration, waits for the continuation prompt, then releases queued prompts in FIFO order. Handoff compaction still works when Powerline is not loaded.
 
@@ -48,4 +50,4 @@ Add `packages/pi-powerline-footer/index.ts` to load both. Use an empty `extensio
 
 ## Terminology
 
-This package is the **compaction owner**. The temporary Markdown file is the **handoff document**, and the first message after compaction is the **continuation prompt**. ADR-0006, Plane item PI-54, assigns compaction ownership separately from Powerline queue ownership. [`GLOSSARY.md`](../../GLOSSARY.md) defines these terms.
+For handoff compaction, this package is the **compaction owner**. The temporary Markdown file is the **handoff document**, and the first message after handoff compaction is the **continuation prompt**. ADR-0006, Plane item PI-54, assigns compaction ownership separately from Powerline queue ownership. [`GLOSSARY.md`](../../GLOSSARY.md) defines these terms.

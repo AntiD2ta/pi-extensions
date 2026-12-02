@@ -88,7 +88,7 @@ function handoffResponses(): FauxResponseStep[] {
 			fauxText("AUTOMATIC-THRESHOLD-ARMED: this turn crosses the 90 percent handoff threshold."),
 		])
 		: fauxAssistantMessage(`TRIAL-READY: ${scenario}`);
-	if (scenario === "missing-write") return [initial];
+	if (scenario === "missing-write") return [initial, nativeCompactionResponse()];
 	if (scenario === "abort") {
 		return [initial, fauxAssistantMessage("SCRIPTED-ABORT", {
 			stopReason: "aborted",
@@ -109,13 +109,17 @@ function handoffResponses(): FauxResponseStep[] {
 	];
 }
 
+function nativeCompactionResponse() {
+	return fauxAssistantMessage([
+		fauxThinking("native-compaction-delay ".repeat(120)),
+		fauxText("NATIVE-COMPACTION-SUMMARY: preserve the native Pi compaction path."),
+	]);
+}
+
 function nativeResponses(): FauxResponseStep[] {
 	return [
 		fauxAssistantMessage("NATIVE-TRIAL-READY"),
-		fauxAssistantMessage([
-			fauxThinking("native-compaction-delay ".repeat(120)),
-			fauxText("NATIVE-COMPACTION-SUMMARY: preserve the native Pi compaction path."),
-		]),
+		nativeCompactionResponse(),
 		fauxAssistantMessage("NATIVE-QUEUE-DELIVERED"),
 	];
 }
