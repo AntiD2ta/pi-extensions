@@ -11,7 +11,7 @@
   ],
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "test": "node --experimental-strip-types --test tests/**/*.test.ts"
+    "test": "node --experimental-strip-types --import ./tests/setup.ts --test tests/**/*.test.ts"
   },
   "peerDependencies": {
     "@earendil-works/pi-ai": ">=0.87.0 <1.1.0",

@@ -46,7 +46,13 @@ for (const [mode, source] of [
 		const root = mkdtempSync(join(tmpdir(), "pi-handoff-input-"));
 		const agentDir = join(root, "agent");
 		mkdirSync(agentDir, { recursive: true });
-		t.after(() => rmSync(root, { recursive: true, force: true }));
+		const previousHome = process.env.HOME;
+		process.env.HOME = root;
+		t.after(() => {
+			if (previousHome === undefined) delete process.env.HOME;
+			else process.env.HOME = previousHome;
+			rmSync(root, { recursive: true, force: true });
+		});
 
 		const faux = fauxProvider({
 			provider: `pi-handoff-input-${mode}`,
@@ -75,7 +81,7 @@ for (const [mode, source] of [
 			},
 			() => new Promise(() => {}),
 		]);
-		const settingsManager = SettingsManager.inMemory({ compaction: { enabled: false, keepRecentTokens: 1 } });
+		const settingsManager = SettingsManager.inMemory({ compaction: { enabled: false, keepRecentTokens: 1 } }, { projectTrusted: false });
 		const modelRuntime = await ModelRuntime.create({
 			authPath: join(agentDir, "auth.json"),
 			modelsPath: null,
@@ -178,7 +184,13 @@ for (const [trigger, rejectHandoff, overflowAfterWrite] of [["overflow", false, 
 		const root = mkdtempSync(join(tmpdir(), "pi-handoff-overflow-"));
 		const agentDir = join(root, "agent");
 		mkdirSync(agentDir, { recursive: true });
-		t.after(() => rmSync(root, { recursive: true, force: true }));
+		const previousHome = process.env.HOME;
+		process.env.HOME = root;
+		t.after(() => {
+			if (previousHome === undefined) delete process.env.HOME;
+			else process.env.HOME = previousHome;
+			rmSync(root, { recursive: true, force: true });
+		});
 		let handoffPath: string | undefined;
 		t.after(() => { if (handoffPath) rmSync(handoffPath, { force: true }); });
 
@@ -210,7 +222,7 @@ for (const [trigger, rejectHandoff, overflowAfterWrite] of [["overflow", false, 
 				return fauxAssistantMessage("Task resumed.");
 			},
 		]);
-		const settingsManager = SettingsManager.inMemory({ compaction: { enabled: true, reserveTokens: trigger === "native threshold" ? 3_000 : 1_000, keepRecentTokens: 1 }, retry: { enabled: false } });
+		const settingsManager = SettingsManager.inMemory({ compaction: { enabled: true, reserveTokens: trigger === "native threshold" ? 3_000 : 1_000, keepRecentTokens: 1 }, retry: { enabled: false } }, { projectTrusted: false });
 		const nativeTriggers: Array<{ reason: string; idle: boolean; tokens: number | null | undefined }> = [];
 		const modelRuntime = await ModelRuntime.create({
 			authPath: join(agentDir, "auth.json"),
@@ -294,9 +306,13 @@ test("Powerline persists acknowledged handoff input and delivers it FIFO after c
 	mkdirSync(agentDir, { recursive: true });
 	const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
 	process.env.PI_CODING_AGENT_DIR = agentDir;
+	const previousHome = process.env.HOME;
+	process.env.HOME = root;
 	t.after(() => {
 		if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
 		else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+		if (previousHome === undefined) delete process.env.HOME;
+		else process.env.HOME = previousHome;
 		rmSync(root, { recursive: true, force: true });
 	});
 
@@ -341,7 +357,7 @@ test("Powerline persists acknowledged handoff input and delivers it FIFO after c
 		},
 	]);
 
-	const settingsManager = SettingsManager.inMemory({ compaction: { enabled: false, keepRecentTokens: 1 } });
+	const settingsManager = SettingsManager.inMemory({ compaction: { enabled: false, keepRecentTokens: 1 } }, { projectTrusted: false });
 	const modelRuntime = await ModelRuntime.create({
 		authPath: join(agentDir, "auth.json"),
 		modelsPath: null,
