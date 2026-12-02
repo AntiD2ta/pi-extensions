@@ -21,7 +21,7 @@ const settings = {
 			driver: "pi",
 			displayName: "Pi · Repository",
 			enabled: true,
-			config: { launchArgs: "--tools read,grep,find,ls --no-skills --no-prompt-templates --no-extensions" },
+			config: { launchArgs: "--tools read,grep,find,ls --no-extensions" },
 		},
 	},
 	trailingKey: "kept",
@@ -64,7 +64,8 @@ function run(...args: string[]) {
 	return { code: result.status, stdout: result.stdout, stderr: result.stderr };
 }
 
-const lean = "--no-skills --no-prompt-templates --no-extensions";
+// A T3 child finds skills and prompt templates like any session, so it is fixed only in its tools and extensions.
+const lean = "--no-extensions";
 
 test("dry run prints the instances it would write and writes nothing", (t) => {
 	const s = setup(t);
@@ -223,7 +224,7 @@ test("a settings file that is a symlink stays one: its target is updated, and th
 	assert.deepEqual(readdirSync(dirname(target)).filter((name) => name !== "settings.json"), [], "and no temp file is left beside the target");
 });
 
-test("a T3 instance and a Herdr child get the same capability flags from the same profiles", (t) => {
+test("a T3 instance and a Herdr child get the same tool and extension flags from the same profiles, and only the Herdr child is kept from skills and prompt templates", (t) => {
 	const s = setup(t);
 	const dry = run("--dry-run");
 	assert.equal(dry.code, 0, dry.stderr);
@@ -233,10 +234,14 @@ test("a T3 instance and a Herdr child get the same capability flags from the sam
 	assert.ok(Object.keys(names).length > 1);
 	for (const [id, profiles] of Object.entries(names)) {
 		const { tools, extensions } = resolveProfiles(file, profiles, agentDir());
-		const argv = buildPiArgs({ model: "m", thinking: "off", name: "n", sessionDir: "/d", tools, extensions, skills: [] });
-		// None of these paths has a space, so launchArgs splits on spaces into the same flags a Herdr child is started with.
-		assert.deepEqual(instances[id].config.launchArgs.split(" "), argv.slice(argv.indexOf("--session-dir") + 2), id);
-		assert.deepEqual(instances[id].config.launchArgs.split(" "), capabilityArgs(tools, extensions), id);
+		const argv = buildPiArgs({ model: "m", thinking: "off", name: "n", sessionDir: "/d", approve: false, tools, extensions, skills: [] });
+		const herdr = argv.slice(argv.indexOf("--session-dir") + 2);
+		// None of these paths has a space, so launchArgs splits on spaces into the flags a T3 child is started with.
+		const t3 = instances[id].config.launchArgs.split(" ");
+		assert.deepEqual(t3, capabilityArgs(tools, extensions, { discover: true }), id);
+		assert.deepEqual(herdr.filter((arg) => arg !== "--no-skills" && arg !== "--no-prompt-templates"), t3, id);
+		assert.ok(herdr.includes("--no-skills") && herdr.includes("--no-prompt-templates"), "a Herdr child is given skills per task");
+		assert.ok(!t3.includes("--no-skills") && !t3.includes("--no-prompt-templates"), id);
 	}
 	assert.equal(readFileSync(s.settingsPath, "utf8"), s.text);
 });

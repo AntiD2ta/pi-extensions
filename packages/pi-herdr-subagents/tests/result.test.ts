@@ -4,7 +4,7 @@ import test, { type TestContext } from "node:test";
 import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES } from "@earendil-works/pi-coding-agent";
 
 import { envelope } from "../acceptance.ts";
-import { childOf, fenced, HC_DONE, harness, startParams } from "./harness.ts";
+import { childOf, fenced, HC_DONE, harness, labelOf, startParams } from "./harness.ts";
 import { assistant, toolUse, until, user, writeSession } from "./support.ts";
 
 async function started(t: TestContext, host: "app" | "tui") {
@@ -17,7 +17,7 @@ test("result reads the final reply from the session file, without waiting on the
 	const { h, child } = await started(t, "app");
 	writeSession(child.sessionDir, [user("Review src/x.ts"), toolUse(), assistant("No findings.", "stop")]);
 	const result = await Promise.race([h.call({ action: "result", name: "review" }), sleep(2000).then(() => assert.fail("result blocked"))]);
-	assert.equal(result.content[0].text, `complete: review\n${fenced("review", "No findings.")}`);
+	assert.equal(result.content[0].text, `complete: ${labelOf(child)}\n${fenced("review", "No findings.")}`);
 	assert.equal(result.details.action, "result");
 	assert.equal(result.details.verdict?.status, "complete");
 	assert.equal(childOf(result).status, "complete");
@@ -29,7 +29,7 @@ test("result on a child that is still working says so and tells the parent not t
 	const { h, child } = await started(t, "app");
 	writeSession(child.sessionDir, [user("Review src/x.ts"), toolUse()]);
 	const result = await h.call({ action: "result", name: "review" });
-	assert.equal(result.content[0].text, "pending: review is still working. Its result arrives as a subagent-result message; do not poll.");
+	assert.equal(result.content[0].text, `pending: ${labelOf(child)} is still working. Its result arrives as a subagent-result message; do not poll.`);
 	assert.equal(result.details.verdict?.status, "pending");
 	assert.equal(childOf(result).status, "pending");
 	assert.equal(childOf(result).delivered, false);
@@ -41,7 +41,7 @@ test("a child with no session file yet is pending, not failed", async (t) => {
 	const result = await h.call({ action: "result", name: "review" });
 	assert.equal(result.details.verdict?.status, "pending");
 	assert.notEqual(result.isError, true);
-	assert.match(result.content[0].text, /^pending: review is still working\. It has no session file yet\./);
+	assert.match(result.content[0].text, /^pending: review \(id [\w-]+, round \d+\) is still working\. It has no session file yet\./);
 });
 
 test("a child whose turn was aborted is failed, flagged as an error, and points at its session file", async (t) => {
@@ -51,14 +51,14 @@ test("a child whose turn was aborted is failed, flagged as an error, and points 
 	assert.equal(result.isError, true);
 	assert.equal(result.details.verdict?.status, "failed");
 	assert.equal(childOf(result).status, "failed");
-	assert.equal(result.content[0].text, `failed: review: child turn was aborted\n${fenced("review", "Request was aborted.")}\nSession file: ${file}`);
+	assert.equal(result.content[0].text, `failed: ${labelOf(child)}: child turn was aborted\n${fenced("review", "Request was aborted.")}\nSession file: ${file}`);
 });
 
 test("a provider error Pi may retry is no result yet: result says the child may recover, and does not count it as delivered", async (t) => {
 	const { h, child } = await started(t, "app");
 	writeSession(child.sessionDir, [user("x"), assistant(undefined, "error", { errorMessage: "overloaded" })]);
 	const result = await h.call({ action: "result", name: "review" });
-	assert.match(result.content[0].text, /^pending: review reported an error and may recover\./);
+	assert.match(result.content[0].text, /^pending: review \(id [\w-]+, round \d+\) reported an error and may recover\./);
 	assert.notEqual(result.isError, true);
 	assert.deepEqual([childOf(result).status, childOf(result).delivered], ["pending", false]);
 });
@@ -80,7 +80,7 @@ test("messages sent to the child after its task are listed, parent and human apa
 	]);
 	assert.equal(
 		result.content[0].text,
-		`complete: review\n${fenced("review", "final answer")}\n\nMessages sent to the child after its task (2):\n- parent: also check src/y.ts\n- human: please skip the tests directory`,
+		`complete: ${labelOf(child)}\n${fenced("review", "final answer")}\n\nMessages sent to the child after its task (2):\n- parent: also check src/y.ts\n- human: please skip the tests directory`,
 	);
 });
 
@@ -147,16 +147,15 @@ test("a reply that is one line longer than the limit is cut by bytes, not droppe
 	assert.ok(text.includes(file));
 });
 
-/** Ten steering messages of about 500 characters: the most a report shows. */
-const longSteering = () => Array.from({ length: 10 }, (_, index) => [user(`<hc from="t1w">${"n".repeat(480)} ${index}</hc>`), assistant(`reply ${index}`, "stop")]).flat();
-
 for (const [limit, reply] of [
 	["lines", "line of output\n".repeat(20_000)],
 	["bytes", `${"x".repeat(199)}\n`.repeat(1000)],
 ] as const) {
 	test(`the fence, the steering and the notice count against Pi's limit on ${limit}, so a long reply and the rest still fit`, async (t) => {
 		const { h, child } = await started(t, "app");
-		writeSession(child.sessionDir, [user("task"), assistant("first", "stop"), ...longSteering(), assistant(reply, "stop")]);
+		// Ten steering messages of about 500 characters: the most a report shows.
+		const steering = Array.from({ length: 10 }, (_, index) => [user(`<hc from="t1w">${"n".repeat(480)} ${index}</hc>`), assistant(`reply ${index}`, "stop")]).flat();
+		writeSession(child.sessionDir, [user("task"), assistant("first", "stop"), ...steering, assistant(reply, "stop")]);
 		const text = (await h.call({ action: "result", name: "review" })).content[0].text;
 		assert.ok(Buffer.byteLength(text) <= DEFAULT_MAX_BYTES, `${Buffer.byteLength(text)} bytes`);
 		assert.ok(text.split("\n").length <= DEFAULT_MAX_LINES, `${text.split("\n").length} lines`);
@@ -165,12 +164,37 @@ for (const [limit, reply] of [
 	});
 }
 
+test("steering messages with line breaks are shown on one line each, so ten of them cannot pass Pi's line limit", async (t) => {
+	const { h, child } = await started(t, "app");
+	// Ten messages of 500 characters, half of them line breaks: 2,500 lines if shown as typed.
+	const typed = Array.from({ length: 10 }, (_, index) => [user(`<hc from="t1w">${"a\n".repeat(250)}${index}</hc>`), assistant(`reply ${index}`, "stop")]).flat();
+	writeSession(child.sessionDir, [user("task"), assistant("first", "stop"), ...typed, assistant("a reply\n".repeat(3000), "stop")]);
+
+	const text = (await h.call({ action: "result", name: "review" })).content[0].text;
+
+	assert.ok(text.split("\n").length <= DEFAULT_MAX_LINES, `${text.split("\n").length} lines`);
+	assert.ok(Buffer.byteLength(text) <= DEFAULT_MAX_BYTES);
+	const shown = text.split("\n").filter((line) => line.startsWith("- parent: "));
+	assert.equal(shown.length, 10, "one line for each of the ten");
+	assert.ok(shown.every((line) => line.startsWith("- parent: a a a a")), "the line breaks became spaces");
+});
+
+test("what a child's error and the host said, with line breaks, is one line too, and cut to its size", async (t) => {
+	const { h, child } = await started(t, "app");
+	writeSession(child.sessionDir, [user("x"), assistant(undefined, "aborted", { errorMessage: "first line\nsecond line\n".repeat(100) })]);
+	const text = (await h.call({ action: "result", name: "review" })).content[0].text;
+	const fenced = /<subagent-output name="review">\n([\s\S]*)\n<\/subagent-output>/.exec(text)?.[1] ?? "";
+	assert.ok(!fenced.includes("\n"), "one line");
+	assert.ok(fenced.startsWith("first line second line first line"));
+	assert.ok(fenced.length <= 504, `${fenced.length} characters`);
+});
+
 test("a reply that exactly fills what the limit leaves is not cut, notice or no notice", async (t) => {
 	const { h, child } = await started(t, "app");
-	const reply = "y".repeat(DEFAULT_MAX_BYTES - Buffer.byteLength(`complete: review\n${fenced("review", "")}`));
+	const reply = "y".repeat(DEFAULT_MAX_BYTES - Buffer.byteLength(`complete: ${labelOf(child)}\n${fenced("review", "")}`));
 	writeSession(child.sessionDir, [user("task"), assistant(reply, "stop")]);
 	const text = (await h.call({ action: "result", name: "review" })).content[0].text;
-	assert.equal(text, `complete: review\n${fenced("review", reply)}`);
+	assert.equal(text, `complete: ${labelOf(child)}\n${fenced("review", reply)}`);
 	assert.equal(Buffer.byteLength(text), DEFAULT_MAX_BYTES);
 });
 
@@ -179,7 +203,7 @@ test("a long error text is cut inside its fence, and the steering messages shown
 	const steers = Array.from({ length: 14 }, (_, index) => [user(`<hc from="t1w">note ${index}</hc>`), assistant(`reply ${index}`, "stop")]).flat();
 	writeSession(child.sessionDir, [user("task"), assistant("first", "stop"), ...steers, assistant("x".repeat(1), "length", { errorMessage: "e".repeat(2000) })]);
 	const text = (await h.call({ action: "result", name: "review" })).content[0].text;
-	assert.equal(text.split("\n")[0], "failed: review: child stopped at its output length limit");
+	assert.equal(text.split("\n")[0], `failed: ${labelOf(child)}: child stopped at its output length limit`);
 	const detail = /<subagent-output name="review">\n([\s\S]*)\n<\/subagent-output>/.exec(text)?.[1] ?? "";
 	assert.equal(detail.length, 501, "500 characters and an ellipsis");
 	assert.ok(detail.endsWith("…"));
@@ -206,11 +230,11 @@ test("reading a pending result does not suppress the report that follows", async
 	h.hosts.respond("hc wait|review", { gate, stdout: HC_DONE });
 	const child = childOf(await h.call(startParams));
 	writeSession(child.sessionDir, [user("x"), toolUse()]);
-	assert.match((await h.call({ action: "result", name: "review" })).content[0].text, /^pending: review is still working/);
+	assert.match((await h.call({ action: "result", name: "review" })).content[0].text, /^pending: review \(id [\w-]+, round \d+\) is still working/);
 	writeSession(child.sessionDir, [user("x"), assistant("done", "stop")]);
 	h.hosts.open(gate);
 	await until(() => h.sent.length === 1);
-	assert.match(h.sent[0].message.content, /complete: review\n<subagent-output name="review">\ndone/);
+	assert.match(h.sent[0].message.content, /complete: review \(id [\w-]+, round \d+\)\n<subagent-output name="review">\ndone/);
 	await sleep(300);
 	assert.equal(h.sent.length, 1);
 });
@@ -221,11 +245,11 @@ test("reading a settled result is the parent's copy: the host saying the child s
 	h.hosts.respond("hc wait|review", { gate, stdout: HC_DONE });
 	const child = childOf(await h.call(startParams));
 	writeSession(child.sessionDir, [user("x"), assistant("done", "stop")]);
-	assert.match((await h.call({ action: "result", name: "review" })).content[0].text, /^complete: review/);
+	assert.match((await h.call({ action: "result", name: "review" })).content[0].text, /^complete: review \(id [\w-]+, round \d+\)/);
 	h.hosts.open(gate);
 	await until(() => h.waits().length >= 2);
 	await sleep(300);
-	assert.match((await h.call({ action: "result", name: "review" })).content[0].text, /^complete: review/);
+	assert.match((await h.call({ action: "result", name: "review" })).content[0].text, /^complete: review \(id [\w-]+, round \d+\)/);
 	await sleep(300);
 	assert.equal(h.sent.length, 0);
 });
@@ -237,7 +261,7 @@ test("a stopped child can still be read: its session file holds the result, and 
 	const calls = h.hosts.calls().length;
 	const result = await h.call({ action: "result", name: "review" });
 	assert.equal(h.hosts.calls().length, calls);
-	assert.match(result.content[0].text, /^complete: review\n<subagent-output name="review">\nfinished before the stop/);
+	assert.match(result.content[0].text, /^complete: review \(id [\w-]+, round \d+\)\n<subagent-output name="review">\nfinished before the stop/);
 	assert.equal(childOf(result).status, "stopped");
 });
 
@@ -257,7 +281,7 @@ test("right after a steer the old reply is not the result, until the child has t
 	assert.equal(early.details.verdict?.status, "pending");
 	assert.equal(childOf(early).delivered, false);
 	writeSession(child.sessionDir, [user("task"), assistant("first reply", "stop"), user(`<hc from="t1w">${envelope("steer", "more", 1)}</hc>`), assistant("second reply", "stop")]);
-	assert.match((await h.call({ action: "result", name: "review" })).content[0].text, /^complete: review\n<subagent-output name="review">\nsecond reply/);
+	assert.match((await h.call({ action: "result", name: "review" })).content[0].text, /^complete: review \(id [\w-]+, round \d+\)\n<subagent-output name="review">\nsecond reply/);
 });
 
 test("a child that errored before a steer is not reported failed again until it has taken the steer in", async (t) => {

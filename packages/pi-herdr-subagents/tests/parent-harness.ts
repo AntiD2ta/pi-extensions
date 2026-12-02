@@ -1,8 +1,9 @@
 // Runs the extension the way a Pi parent would, in its own process, so a test can kill it.
-// Usage: node --experimental-strip-types parent-harness.ts <child name> [clean | reload | switch]
-//   clean:  quit after starting the child
-//   reload: reload the extension on the same session after starting the child
-//   switch: move to another session after starting the child
+// Usage: node --experimental-strip-types parent-harness.ts <child name> [clean | reload | switch | creating]
+//   clean:    quit after starting the child
+//   reload:   reload the extension on the same session after starting the child
+//   switch:   move to another session after starting the child
+//   creating: report ready while the child is still being started, which the host may hold up
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 import extension from "../index.ts";
@@ -26,7 +27,8 @@ function load(entries: Entries, id: string) {
 			entries.push({ type: "custom", customType, data });
 		},
 	};
-	extension(pi as unknown as ExtensionAPI);
+	// A short guardian poll keeps the tests that kill this process quick.
+	extension(pi as unknown as ExtensionAPI, { guardMs: 100 });
 	const ctx = { cwd: process.cwd(), sessionManager: { getEntries: () => entries, getSessionId: () => id } };
 	return {
 		start: (reason: string) => handlers.get("session_start")?.({ type: "session_start", reason }, ctx),
@@ -40,7 +42,8 @@ const [name, mode] = process.argv.slice(2);
 const entries: Entries = [];
 const first = load(entries, "session-a");
 await first.start("startup");
-await first.startChild(name);
+if (mode === "creating") void first.startChild(name);
+else await first.startChild(name);
 if (mode === "clean") {
 	await first.shutdown("quit");
 	console.log("ready");

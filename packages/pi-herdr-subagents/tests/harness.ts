@@ -1,16 +1,20 @@
-import { execFileSync, spawn } from "node:child_process";
-import { copyFileSync, mkdirSync, readdirSync, rmSync } from "node:fs";
-import { join } from "node:path";
+import { execFileSync } from "node:child_process";
+import { mkdirSync, readdirSync, readFileSync } from "node:fs";
+import { basename, join } from "node:path";
 import type { TestContext } from "node:test";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 import { CHILD_ENTRY, type Child } from "../children.ts";
-import extension, { type Delivered, type Details, REPORT_INTRO, type Timing } from "../index.ts";
-import { watch } from "../watcher.ts";
-import { type FakeHosts, installFakeHosts, setEnv, tempDir, touch, useProfiles } from "./support.ts";
+import { type ChildRef, hostOps } from "../host.ts";
+import extension, { type Delivered, type Details, type Timing } from "../index.ts";
+import { REPORT_INTRO } from "../report.ts";
+import { type FakeHosts, installFakeHosts, setEnv, tempDir, touch, until, useProfiles } from "./support.ts";
 
 /** What a report starts with: it says once that what follows is a child's output. */
 export const intro = REPORT_INTRO;
+
+/** What a report calls a child: its name, and the id and round that tell it from any other child and any other round. */
+export const labelOf = (child: Pick<Child, "name" | "sessionDir" | "round">) => `${child.name} (id ${basename(child.sessionDir)}, round ${child.round})`;
 
 /** A child's reply as a report shows it, in its fence. */
 export const fenced = (name: string, text: string) => `<subagent-output name="${name}">\n${text}\n</subagent-output>`;
@@ -77,7 +81,7 @@ const hostEnv: Record<HostName, Record<string, string>> = {
 const allHostVariables = ["HC_TERMINAL_ID", "HERDR_ENV", "HERDR_PANE_ID", "HERDR_WORKSPACE_ID", "T3CODE_THREAD_ID"];
 
 /** Delays short enough for tests. A test that needs a wider batch window passes its own. */
-const testTiming: Timing = { batchMs: 400, cycleMs: 50, retryMs: 50 };
+const testTiming: Timing = { batchMs: 400, cycleMs: 50, retryMs: 50, guardMs: 200 };
 
 const isWait = (call: string[]) => (call[0] === "hc" ? call[1] === "wait" : call[1] === "agent" && call[2] === "wait");
 const isProbe = (call: string[]) => (call[0] === "hc" ? call[1] === "get" : call[1] === "agent" && call[2] === "get");
@@ -128,12 +132,12 @@ export interface Harness extends Runtime {
 	probes(): string[][];
 	/** Every child session dir created so far, whichever parent session it belongs to. */
 	sessionDirs(): string[];
-	/** Files the extension keeps for its watcher. */
-	stateFiles(): string[];
-	/** What the watcher would ask of the host if the parent were gone now, given the list it holds. It works on a copy, so the list stays. */
-	endedByWatcher(): Promise<string[][]>;
-	/** Process ids of the watchers running for a state file. */
-	watcherProcesses(stateFile: string): number[];
+	/** The host names of the children that a guardian ends if Pi dies, in name order. */
+	guards(): string[];
+	/** What the guardians would ask of the host for every guarded child if Pi were gone now. The guard files stay. */
+	endedByGuard(): Promise<string[][]>;
+	/** Process ids of the guardian of a child. */
+	guardians(hostName: string): number[];
 }
 
 /** Load the extension for one host against fake `hc`/`herdr` binaries and a temp profile file. */
@@ -252,8 +256,9 @@ export function harness(t: TestContext, host: HostName, options: { timing?: Part
 		}
 	};
 	const sessionsRoot = join(agentDir, "subagents");
-	const watchDir = join(sessionsRoot, ".watch");
-	const stateFiles = () => names(watchDir).filter((name) => name.startsWith("watch-") && name.endsWith(".json")).map((name) => join(watchDir, name));
+	const guardDir = join(sessionsRoot, ".guard");
+	const guardFiles = () => names(guardDir).filter((name) => name.endsWith(".json")).sort().map((name) => join(guardDir, name));
+	const calls = () => hosts.calls().filter((call) => !isWait(call) && !isProbe(call));
 	const first = load();
 	return {
 		get tool() {
@@ -280,33 +285,31 @@ export function harness(t: TestContext, host: HostName, options: { timing?: Part
 		paths,
 		session,
 		load,
-		calls: () => hosts.calls().filter((call) => !isWait(call) && !isProbe(call)),
+		calls,
 		waits: () => hosts.calls().filter(isWait),
 		waitPids: () => hosts.pids().filter((_pid, index) => isWait(hosts.calls()[index])),
 		waitTimes: () => hosts.times().filter((_time, index) => isWait(hosts.calls()[index])),
 		probes: () => hosts.calls().filter(isProbe),
 		sessionDirs: () =>
 			names(sessionsRoot)
-				.filter((parent) => parent !== ".watch")
+				.filter((parent) => parent !== ".guard")
 				.flatMap((parent) => names(join(sessionsRoot, parent)).map((child) => join(sessionsRoot, parent, child))),
-		stateFiles,
-		endedByWatcher: async () => {
-			// The watcher cleans up and then settles its file, so it runs on a copy and the test goes on with the real one.
-			const copy = join(tmp, "watch-copy.json");
-			copyFileSync(stateFiles()[0], copy);
-			const parent = spawn(process.execPath, ["-e", ""], { stdio: "ignore" });
-			await new Promise((resolve) => parent.once("exit", resolve));
-			const before = hosts.calls().filter((call) => !isWait(call) && !isProbe(call)).length;
-			await watch(parent.pid ?? 0, copy, undefined, 5);
-			rmSync(copy, { force: true });
-			return hosts.calls().filter((call) => !isWait(call) && !isProbe(call)).slice(before);
+		guards: () => guardFiles().map((file) => basename(file, ".json")),
+		endedByGuard: async () => {
+			const before = calls().length;
+			for (const file of guardFiles()) {
+				const guard: ChildRef = JSON.parse(readFileSync(file, "utf8"));
+				await hostOps(guard.host).cleanup(guard);
+			}
+			return calls().slice(before);
 		},
-		watcherProcesses: (stateFile) => {
-			// Match the watcher's own command line, not a shell that merely mentions the path.
+		guardians: (hostName) => {
+			// Match the guardian's own command line, not a shell that merely mentions the path.
+			const file = join(guardDir, `${hostName}.json`);
 			const listing = execFileSync("ps", ["-axww", "-o", "pid=,command="], { encoding: "utf8" });
 			return listing
 				.split("\n")
-				.filter((line) => line.includes("watcher.ts") && line.includes(stateFile))
+				.filter((line) => line.includes("guardian.ts") && line.includes(file))
 				.map((line) => Number(line.trim().split(/\s+/)[0]));
 		},
 	};
@@ -336,3 +339,10 @@ export const HC_ERROR = JSON.stringify({ ended: true, reason: "status", status: 
 export const hcExited = (code: number) => JSON.stringify({ ended: true, reason: "exit", exit_code: code, signal: null, status: "done" });
 /** The host's answer to a wait that ran out of time with the child still working. */
 export const HC_TIMEOUT = JSON.stringify({ ended: false, reason: "timeout", status: "working" });
+
+/** Wait until the child has a result that is queued for delivery: settled, but not yet sent. */
+export const untilSettled = (h: Pick<Harness, "call">, name = "review") =>
+	until(async () => {
+		const child = (await h.call({ action: "list" })).details.children?.find((entry) => entry.name === name);
+		return child?.status === "complete" && child.delivered === false;
+	});

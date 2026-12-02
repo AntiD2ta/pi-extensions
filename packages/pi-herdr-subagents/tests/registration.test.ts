@@ -31,6 +31,13 @@ test("the actions are start, result, steer, stop and list, with no wait or timeo
 	assert.ok(!("timeoutSec" in (parameters?.properties ?? {})));
 });
 
+test("start takes no extensions: a child's come from the profile file alone, and skills are still asked for", (t) => {
+	const parameters = harness(t, "app").tool?.parameters as { properties: Record<string, unknown> } | undefined;
+	assert.ok(!("extensions" in (parameters?.properties ?? {})));
+	assert.ok("skills" in (parameters?.properties ?? {}));
+	assert.doesNotMatch(harness(t, "tui").tool?.description ?? "", /extensions/);
+});
+
 test("list takes an optional all flag, so stopped children can be asked for", (t) => {
 	const parameters = harness(t, "app").tool?.parameters as { properties: { all?: { type: string } }; required?: string[] } | undefined;
 	assert.equal(parameters?.properties.all?.type, "boolean");
@@ -43,6 +50,6 @@ test("t3 and unknown hosts register no handlers either", async (t) => {
 		await h.start("startup");
 		await h.shutdown("quit");
 		assert.deepEqual(h.hosts.calls(), []);
-		assert.deepEqual(h.stateFiles(), []);
+		assert.deepEqual(h.guards(), []);
 	}
 });

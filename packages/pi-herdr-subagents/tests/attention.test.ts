@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { setTimeout as sleep } from "node:timers/promises";
 import test from "node:test";
 
-import { childOf, fenced, HC_BLOCKED, HC_DONE, HC_ERROR, HC_TIMEOUT, harness, hcExited, intro, startParams } from "./harness.ts";
+import { childOf, fenced, HC_BLOCKED, HC_DONE, HC_ERROR, HC_TIMEOUT, harness, hcExited, intro, labelOf, startParams } from "./harness.ts";
 import { assistant, toolUse, until, user, writeSession } from "./support.ts";
 
 const hostSaid = "Host said: reason status, status blocked";
@@ -34,7 +34,7 @@ test("App: a blocked child is reported once per blocked episode, and its result 
 	await until(() => h.sent.length === 1);
 	await until(() => h.waits().length === 3);
 	assert.equal(h.sent.length, 1, "the second blocked answer in the same episode says nothing");
-	assert.equal(h.sent[0].message.content, `${intro}\n\nblocked: review needs a person\n${hostSaid}\nSession file: ${file}`);
+	assert.equal(h.sent[0].message.content, `${intro}\n\nblocked: ${labelOf(child)} needs a person\n${hostSaid}\nSession file: ${file}`);
 	assert.deepEqual(h.sent[0].options, { triggerTurn: true, deliverAs: "followUp" });
 	assert.equal(h.sent[0].message.customType, "subagent-result");
 	assert.equal(h.sent[0].message.display, true);
@@ -45,12 +45,12 @@ test("App: a blocked child is reported once per blocked episode, and its result 
 	await until(() => h.sent.length === 2);
 	await until(() => h.waits().length === 6);
 	assert.equal(h.sent.length, 2, "a new episode is reported once more");
-	assert.match(h.sent[1].message.content, new RegExp(`^${intro.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\n\nblocked: review needs a person`));
+	assert.match(h.sent[1].message.content, new RegExp(`^${intro.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\n\nblocked: review \\(id [\\w-]+, round 0\\) needs a person`));
 
 	writeSession(child.sessionDir, [user("task"), toolUse(), assistant("unblocked and done", "stop")]);
 	h.hosts.open(done);
 	await until(() => h.sent.length === 3);
-	assert.equal(h.sent[2].message.content, `${intro}\n\ncomplete: review\n${fenced("review", "unblocked and done")}`);
+	assert.equal(h.sent[2].message.content, `${intro}\n\ncomplete: ${labelOf(child)}\n${fenced("review", "unblocked and done")}`);
 	assert.equal(h.sent[2].message.details.results[0].notice, undefined, "a result is not a notice");
 });
 
@@ -68,8 +68,8 @@ test("a blocked child's notice goes out in the same batch as another child's res
 	h.hosts.open(gates.b);
 	await until(() => h.sent.length === 1);
 	const content = h.sent[0].message.content;
-	assert.match(content, /blocked: a needs a person/);
-	assert.match(content, /complete: b\n<subagent-output name="b">\nb is done/);
+	assert.match(content, /blocked: a \(id [\w-]+, round \d+\) needs a person/);
+	assert.match(content, /complete: b \(id [\w-]+, round \d+\)\n<subagent-output name="b">\nb is done/);
 	assert.ok(content.includes("\n\n---\n\n"));
 	assert.deepEqual(h.sent[0].message.details.results.map((result) => [result.child.name, result.notice]).sort(), [["a", "blocked"], ["b", undefined]]);
 });
@@ -86,7 +86,7 @@ test("a notice that waits out the batch window is replaced by the child's result
 	writeSession(child.sessionDir, [user("x"), assistant("finished at once", "stop")]);
 	h.hosts.open(done);
 	await until(() => h.sent.length === 1, 30_000);
-	assert.equal(h.sent[0].message.content, `${intro}\n\ncomplete: review\n${fenced("review", "finished at once")}`);
+	assert.equal(h.sent[0].message.content, `${intro}\n\ncomplete: ${labelOf(child)}\n${fenced("review", "finished at once")}`);
 	await sleep(500);
 	assert.equal(h.sent.length, 1);
 });
@@ -132,7 +132,7 @@ test("App: a child that exited without a result fails with its exit code and sto
 	const child = childOf(await h.call(startParams));
 	const file = writeSession(child.sessionDir, [user("x"), toolUse()]);
 	await until(() => h.sent.length === 1);
-	assert.equal(h.sent[0].message.content, `${intro}\n\nfailed: review: the child exited with code 137\nSession file: ${file}`);
+	assert.equal(h.sent[0].message.content, `${intro}\n\nfailed: ${labelOf(child)}: the child exited with code 137\nSession file: ${file}`);
 	assert.equal(h.sent[0].message.details.results[0].child.status, "failed");
 	await sleep(300);
 	assert.equal(h.waits().length, 1, "an exited child is over, so the loop ends");
@@ -145,7 +145,7 @@ test("App: a child killed by a signal fails with the signal", async (t) => {
 	const child = childOf(await h.call(startParams));
 	writeSession(child.sessionDir, [user("x"), toolUse()]);
 	await until(() => h.sent.length === 1);
-	assert.match(h.sent[0].message.content, /failed: review: the child was killed by signal SIGKILL/);
+	assert.match(h.sent[0].message.content, /failed: review \(id [\w-]+, round \d+\): the child was killed by signal SIGKILL/);
 });
 
 test("App: a result in the session file beats an exit", async (t) => {
@@ -154,7 +154,7 @@ test("App: a result in the session file beats an exit", async (t) => {
 	const child = childOf(await h.call(startParams));
 	writeSession(child.sessionDir, [user("x"), assistant("it finished, then it exited", "stop")]);
 	await until(() => h.sent.length === 1);
-	assert.equal(h.sent[0].message.content, `${intro}\n\ncomplete: review\n${fenced("review", "it finished, then it exited")}`);
+	assert.equal(h.sent[0].message.content, `${intro}\n\ncomplete: ${labelOf(child)}\n${fenced("review", "it finished, then it exited")}`);
 });
 
 test("App: a terminal the host no longer has fails the child at once, with the host's words", async (t) => {
@@ -164,7 +164,7 @@ test("App: a terminal the host no longer has fails the child at once, with the h
 	const child = childOf(await h.call(startParams));
 	writeSession(child.sessionDir, [user("x"), toolUse()]);
 	await until(() => h.sent.length === 1);
-	assert.match(h.sent[0].message.content, /failed: review: gone \(not found\)/);
+	assert.match(h.sent[0].message.content, /failed: review \(id [\w-]+, round \d+\): gone \(not found\)/);
 	assert.equal(h.waits().length, 1, "no waiting for three failures once the host says the child is gone");
 });
 
@@ -175,7 +175,7 @@ test("App: a terminal that has finished counts as gone", async (t) => {
 	const child = childOf(await h.call(startParams));
 	writeSession(child.sessionDir, [user("x"), toolUse()]);
 	await until(() => h.sent.length === 1);
-	assert.match(h.sent[0].message.content, /failed: review: gone \(the terminal is finished\)/);
+	assert.match(h.sent[0].message.content, /failed: review \(id [\w-]+, round \d+\): gone \(the terminal is finished\)/);
 });
 
 test("TUI: an agent that has gone fails the child at once", async (t) => {
@@ -185,7 +185,7 @@ test("TUI: an agent that has gone fails the child at once", async (t) => {
 	const child = childOf(await h.call(startParams));
 	writeSession(child.sessionDir, [user("x"), toolUse()]);
 	await until(() => h.sent.length === 1);
-	assert.match(h.sent[0].message.content, /failed: review: gone \(.*agent_not_found/);
+	assert.match(h.sent[0].message.content, /failed: review \(id [\w-]+, round \d+\): gone \(.*agent_not_found/);
 	assert.equal(h.waits().length, 1);
 });
 
@@ -198,9 +198,9 @@ test("App: an error is reported once, and the child fails only if it is still in
 	await until(() => h.sent.length === 1);
 	h.hosts.open(next);
 	await until(() => h.sent.length === 2);
-	assert.match(h.sent[0].message.content, /\n\nerror: review reported an error\. Pi retries some errors, so it is still watched/);
+	assert.match(h.sent[0].message.content, /\n\nerror: review \(id [\w-]+, round 0\) reported an error\. Pi retries some errors, so it is still watched/);
 	assert.equal(h.sent[0].message.details.results[0].notice, "error");
-	assert.match(h.sent[1].message.content, /failed: review: the child is in error and not working \(reason status, status error\)/);
+	assert.match(h.sent[1].message.content, /failed: review \(id [\w-]+, round \d+\): the child is in error and not working \(reason status, status error\)/);
 	assert.equal(h.sent[1].message.details.results[0].notice, undefined);
 	await sleep(300);
 	assert.equal(h.sent.length, 2, "the failure is the last word");
@@ -220,7 +220,7 @@ test("App: a child that recovers from an error is not failed", async (t) => {
 	writeSession(child.sessionDir, [user("x"), toolUse(), assistant("retried and done", "stop")]);
 	h.hosts.open(done);
 	await until(() => h.sent.length === 2);
-	assert.equal(h.sent[1].message.content, `${intro}\n\ncomplete: review\n${fenced("review", "retried and done")}`);
+	assert.equal(h.sent[1].message.content, `${intro}\n\ncomplete: ${labelOf(child)}\n${fenced("review", "retried and done")}`);
 });
 
 test("App: a provider error in the child's file is one notice, and the child keeps being watched until it recovers", async (t) => {
@@ -233,14 +233,14 @@ test("App: a provider error in the child's file is one notice, and the child kee
 	writeSession(child.sessionDir, [user("x"), assistant(undefined, "error", { errorMessage: "overloaded" })]);
 
 	await until(() => h.sent.length === 1);
-	assert.match(h.sent[0].message.content, /\n\nerror: review reported an error\./);
+	assert.match(h.sent[0].message.content, /\n\nerror: review \(id [\w-]+, round 0\) reported an error\./);
 	assert.deepEqual(h.sent[0].message.details.results.map((result) => [result.notice, result.verdict.status]), [["error", "failed"]]);
 	h.hosts.open(retrying);
 	await until(() => h.waits().length === 3);
 	writeSession(child.sessionDir, [user("x"), assistant(undefined, "error", { errorMessage: "overloaded" }), assistant("recovered", "stop")]);
 	h.hosts.open(done);
 	await until(() => h.sent.length === 2);
-	assert.equal(h.sent[1].message.content, `${intro}\n\ncomplete: review\n${fenced("review", "recovered")}`);
+	assert.equal(h.sent[1].message.content, `${intro}\n\ncomplete: ${labelOf(child)}\n${fenced("review", "recovered")}`);
 	await sleep(300);
 	assert.equal(h.sent.length, 2, "it was never reported as failed");
 });
@@ -254,8 +254,8 @@ test("App: a provider error that the host no longer shows the child working on f
 	await until(() => h.sent.length === 1);
 	h.hosts.open(next);
 	await until(() => h.sent.length === 2);
-	assert.match(h.sent[0].message.content, /error: review reported an error\./);
-	assert.ok(h.sent[1].message.content.endsWith(`failed: review: child hit an error\n${fenced("review", "context window exceeded")}\nSession file: ${file}`));
+	assert.match(h.sent[0].message.content, /error: review \(id [\w-]+, round \d+\) reported an error\./);
+	assert.ok(h.sent[1].message.content.endsWith(`failed: ${labelOf(child)}: child hit an error\n${fenced("review", "context window exceeded")}\nSession file: ${file}`));
 });
 
 test("TUI: an error with no sign of work is reported once, and when waiting for work times out the child fails", async (t) => {
@@ -263,13 +263,14 @@ test("TUI: an error with no sign of work is reported once, and when waiting for 
 	const timeout = h.hosts.gate("timeout");
 	h.hosts.respond("herdr agent wait|review", { stdout: tuiError });
 	h.hosts.respond("herdr agent wait|working", { gate: timeout, code: 1, stderr: '{"error":{"code":"timeout"}}' });
+	h.hosts.respond("herdr agent get", { stdout: tuiIdle });
 	const child = childOf(await h.call(startParams));
 	writeSession(child.sessionDir, [user("x"), toolUse()]);
 	await until(() => h.sent.length === 1);
 	h.hosts.open(timeout);
 	await until(() => h.sent.length === 2);
-	assert.match(h.sent[0].message.content, /error: review reported an error\./);
-	assert.match(h.sent[1].message.content, /failed: review: the child is in error and not working/);
+	assert.match(h.sent[0].message.content, /error: review \(id [\w-]+, round \d+\) reported an error\./);
+	assert.match(h.sent[1].message.content, /failed: review \(id [\w-]+, round \d+\): the child is in error and not working/);
 });
 
 test("TUI: when waiting for work times out after an error notice, the host is asked once more, and a child it shows working is not failed", async (t) => {
@@ -291,8 +292,7 @@ test("TUI: when waiting for work times out after an error notice, the host is as
 	assert.deepEqual(h.waits()[2], normalWait(child.hostName), "the monitor is back to waiting for the child's stop");
 	await sleep(300);
 	assert.equal(h.sent.length, 1, "no failure");
-	const [listed] = (await h.call({ action: "list" })).details.children ?? [];
-	assert.deepEqual([listed.status, listed.notice], ["pending", undefined], "and the episode is over");
+	assert.match((await h.call({ action: "result", name: "review" })).content[0].text, /^pending: review \(id [\w-]+, round 0\) is still working\./, "and the episode is over: it is working, not in error");
 });
 
 test("TUI: when the host shows the agent not working after the wait for work times out, the child fails", async (t) => {
@@ -306,8 +306,61 @@ test("TUI: when the host shows the agent not working after the wait for work tim
 	await until(() => h.sent.length === 1);
 	h.hosts.open(timeout);
 	await until(() => h.sent.length === 2);
-	assert.match(h.sent[1].message.content, /failed: review: the child is in error and not working/);
+	assert.match(h.sent[1].message.content, /failed: review \(id [\w-]+, round \d+\): the child is in error and not working/);
 	assert.equal(h.probes().length, 1);
+});
+
+test("TUI: a status probe that fails is unknown, not 'not working': the child is not failed on it, and fails once a probe says it is not working", async (t) => {
+	const h = harness(t, "tui", { timing: { cycleMs: 40, batchMs: 100 } });
+	const timeout = h.hosts.gate("timeout");
+	const second = h.hosts.gate("second-probe");
+	h.hosts.respond("herdr agent wait|review", { stdout: tuiError });
+	h.hosts.respond("herdr agent wait|working", { gate: timeout, code: 1, stderr: '{"error":{"code":"timeout"}}' });
+	h.hosts.respond("herdr agent get", [{ code: 1, stderr: "cannot reach the host\n" }, { gate: second, stdout: tuiIdle }]);
+	const child = childOf(await h.call(startParams));
+	writeSession(child.sessionDir, [user("x"), toolUse()]);
+	await until(() => h.sent.length === 1);
+
+	h.hosts.open(timeout);
+	// The first probe failed. The monitor goes back to waiting for work, which times out again, and asks again.
+	await until(() => h.probes().length === 2);
+	assert.equal(h.sent.length, 1, "a probe that failed says nothing, so the child was not failed on it");
+
+	h.hosts.open(second);
+	await until(() => h.sent.length === 2);
+	assert.match(h.sent[1].message.content, /failed: review \(id [\w-]+, round \d+\): the child is in error and not working/);
+	assert.ok(h.waits().filter((call) => call.includes("--until")).length >= 2, "the monitor went on waiting for the agent to work in between");
+});
+
+test("TUI: after a reload in the middle of an error episode the monitor waits for work first, and fails the child only when the host shows it not working", async (t) => {
+	const h = harness(t, "tui", { timing: { cycleMs: 40, batchMs: 100 } });
+	await h.start();
+	h.hosts.respond("herdr agent wait|review", [{ stdout: tuiError }, { sleepMs: 600_000 }]);
+	h.hosts.respond("herdr agent wait|working", { sleepMs: 600_000 });
+	const child = childOf(await h.call(startParams));
+	writeSession(child.sessionDir, [user("x"), toolUse()]);
+	await until(() => h.sent.length === 1);
+	await h.shutdown("reload");
+	// After the reload the host still shows the agent stopped, in error, so a plain wait would answer at once.
+	const timeout = h.hosts.gate("timeout");
+	h.hosts.respond("herdr agent wait|review", { stdout: tuiError });
+	h.hosts.respond("herdr agent wait|working", { gate: timeout, code: 1, stderr: '{"error":{"code":"timeout"}}' });
+	h.hosts.respond("herdr agent get", { stdout: tuiIdle });
+	const waits = h.waits().length;
+
+	const next = h.load({ timing: { cycleMs: 40, batchMs: 100 } });
+	await next.start("reload");
+	try {
+		await until(() => h.waits().length > waits);
+		assert.deepEqual(h.waits()[waits], waitForWork(child.hostName), "the first look is a wait for the agent to work, as in a live episode");
+		await sleep(400);
+		assert.equal(next.sent.length, 0, "nothing fails the child before the host has been asked whether it works");
+	} finally {
+		h.hosts.open(timeout);
+	}
+
+	await until(() => next.sent.length === 1);
+	assert.match(next.sent[0].message.content, /failed: review \(id [\w-]+, round \d+\): the child is in error and not working/);
 });
 
 test("TUI: a provider error in the file is a notice first, then a failure if the agent does not work again", async (t) => {
@@ -315,13 +368,14 @@ test("TUI: a provider error in the file is a notice first, then a failure if the
 	const timeout = h.hosts.gate("timeout");
 	h.hosts.respond("herdr agent wait|review", { stdout: tuiIdle });
 	h.hosts.respond("herdr agent wait|working", { gate: timeout, code: 1, stderr: '{"error":{"code":"timeout"}}' });
+	h.hosts.respond("herdr agent get", { stdout: tuiIdle });
 	const child = childOf(await h.call(startParams));
 	writeSession(child.sessionDir, [user("x"), assistant(undefined, "error", { errorMessage: "overloaded" })]);
 	await until(() => h.sent.length === 1);
 	h.hosts.open(timeout);
 	await until(() => h.sent.length === 2);
-	assert.match(h.sent[0].message.content, /error: review reported an error\./);
-	assert.match(h.sent[1].message.content, /failed: review: child hit an error\n<subagent-output name="review">\noverloaded\n<\/subagent-output>/);
+	assert.match(h.sent[0].message.content, /error: review \(id [\w-]+, round \d+\) reported an error\./);
+	assert.match(h.sent[1].message.content, /failed: review \(id [\w-]+, round \d+\): child hit an error\n<subagent-output name="review">\noverloaded\n<\/subagent-output>/);
 });
 
 test("a reload while the child retries a provider error does not fail it, and the recovered reply arrives", async (t) => {
@@ -341,7 +395,7 @@ test("a reload while the child retries a provider error does not fail it, and th
 	writeSession(child.sessionDir, [user("x"), assistant(undefined, "error", { errorMessage: "overloaded" }), assistant("recovered after the reload", "stop")]);
 	h.hosts.respond("hc wait|review", { stdout: HC_DONE });
 	await until(() => next.sent.length === 1);
-	assert.equal(next.sent[0].message.content, `${intro}\n\ncomplete: review\n${fenced("review", "recovered after the reload")}`);
+	assert.equal(next.sent[0].message.content, `${intro}\n\ncomplete: ${labelOf(child)}\n${fenced("review", "recovered after the reload")}`);
 });
 
 test("a reload after an error notice fails the child on the first look that does not show it working", async (t) => {
@@ -357,7 +411,7 @@ test("a reload after an error notice fails the child on the first look that does
 	const next = h.load({ timing: { cycleMs: 40, batchMs: 100 } });
 	await next.start("reload");
 	await until(() => next.sent.length === 1);
-	assert.match(next.sent[0].message.content, /failed: review: the child is in error and not working/);
+	assert.match(next.sent[0].message.content, /failed: review \(id [\w-]+, round \d+\): the child is in error and not working/);
 	assert.equal(next.sent.length, 1, "the notice was not sent a second time");
 });
 
@@ -409,7 +463,7 @@ test("TUI: a blocked agent is reported, then waited on for work and not polled",
 
 	await until(() => h.sent.length === 1);
 	await sleep(800);
-	assert.equal(h.sent[0].message.content, `${intro}\n\nblocked: review needs a person\nHost said: ${tuiBlocked}\nSession file: ${file}`);
+	assert.equal(h.sent[0].message.content, `${intro}\n\nblocked: ${labelOf(child)} needs a person\nHost said: ${tuiBlocked}\nSession file: ${file}`);
 	assert.deepEqual(h.waits(), [normalWait(child.hostName), waitForWork(child.hostName)], "one wait for the stop, then one wait for work that holds until the agent works");
 
 	// The person answers, the agent works, and the monitor goes back to waiting for its stop.
@@ -419,7 +473,7 @@ test("TUI: a blocked agent is reported, then waited on for work and not polled",
 	writeSession(child.sessionDir, [user("x"), toolUse(), assistant("answered and done", "stop")]);
 	h.hosts.open(done);
 	await until(() => h.sent.length === 2);
-	assert.equal(h.sent[1].message.content, `${intro}\n\ncomplete: review\n${fenced("review", "answered and done")}`);
+	assert.equal(h.sent[1].message.content, `${intro}\n\ncomplete: ${labelOf(child)}\n${fenced("review", "answered and done")}`);
 });
 
 test("TUI: an agent that is idle without a result is waited on for work, with no notice", async (t) => {
@@ -458,7 +512,7 @@ test("TUI: a result that lands while the agent is waited on for work is still de
 	writeSession(child.sessionDir, [user("x"), toolUse(), assistant("quick", "stop")]);
 	h.hosts.open(timedOut);
 	await until(() => h.sent.length === 1);
-	assert.match(h.sent[0].message.content, /complete: review\n<subagent-output name="review">\nquick/);
+	assert.match(h.sent[0].message.content, /complete: review \(id [\w-]+, round \d+\)\n<subagent-output name="review">\nquick/);
 });
 
 test("result on a child that reported an error says so", async (t) => {
@@ -467,7 +521,7 @@ test("result on a child that reported an error says so", async (t) => {
 	const child = childOf(await h.call(startParams));
 	writeSession(child.sessionDir, [user("x"), toolUse()]);
 	await until(() => h.sent.length === 1);
-	assert.match((await h.call({ action: "result", name: "review" })).content[0].text, /^pending: review reported an error and may recover\./);
+	assert.match((await h.call({ action: "result", name: "review" })).content[0].text, /^pending: review \(id [\w-]+, round \d+\) reported an error and may recover\./);
 });
 
 test("App: a stop answer that says the child is working is not a stop", async (t) => {
@@ -498,7 +552,7 @@ test("App: a child that goes from blocked to idle and back to blocked is reporte
 	await until(() => h.waits().length >= 3);
 	h.hosts.open(blocked);
 	await until(() => h.sent.length === 2);
-	assert.match(h.sent[1].message.content, /blocked: review needs a person/);
+	assert.match(h.sent[1].message.content, /blocked: review \(id [\w-]+, round \d+\) needs a person/);
 });
 
 test("a steer starts a new episode: a child that blocks again after it is reported again", async (t) => {
@@ -512,7 +566,7 @@ test("a steer starts a new episode: a child that blocks again after it is report
 	assert.deepEqual([blocked.status, blocked.delivered, blocked.notice], ["pending", false, "blocked"], "a notice is not a result");
 	await h.call({ action: "steer", name: "review", message: "answer the question" });
 	await until(() => h.sent.length === 2);
-	assert.match(h.sent[1].message.content, /blocked: review needs a person/);
+	assert.match(h.sent[1].message.content, /blocked: review \(id [\w-]+, round \d+\) needs a person/);
 });
 
 test("reading a result ends the episode too", async (t) => {
@@ -548,7 +602,7 @@ test("TUI: an agent that goes while it is waited on for work fails the child", a
 	const child = childOf(await h.call(startParams));
 	writeSession(child.sessionDir, [user("x"), toolUse()]);
 	await until(() => h.sent.length === 1);
-	assert.match(h.sent[0].message.content, /failed: review: gone \(.*agent_not_found/);
+	assert.match(h.sent[0].message.content, /failed: review \(id [\w-]+, round \d+\): gone \(.*agent_not_found/);
 });
 
 const workingAnswers: Array<[string, string]> = [
@@ -596,7 +650,7 @@ test("App: an exit with no code is still an exit", async (t) => {
 	const child = childOf(await h.call(startParams));
 	writeSession(child.sessionDir, [user("x"), toolUse()]);
 	await until(() => h.sent.length === 1);
-	assert.match(h.sent[0].message.content, /failed: review: the child exited\n/);
+	assert.match(h.sent[0].message.content, /failed: review \(id [\w-]+, round \d+\): the child exited\n/);
 });
 
 for (const status of ["blocked", { state: "blocked" }]) {
@@ -606,7 +660,7 @@ for (const status of ["blocked", { state: "blocked" }]) {
 		const child = childOf(await h.call(startParams));
 		writeSession(child.sessionDir, [user("x"), toolUse()]);
 		await until(() => h.sent.length === 1);
-		assert.match(h.sent[0].message.content, /blocked: review needs a person/);
+		assert.match(h.sent[0].message.content, /blocked: review \(id [\w-]+, round \d+\) needs a person/);
 	});
 }
 
@@ -617,7 +671,7 @@ test("TUI: the status is the agent's agent_status", async (t) => {
 	const child = childOf(await h.call(startParams));
 	writeSession(child.sessionDir, [user("x"), toolUse()]);
 	await until(() => h.sent.length === 1);
-	assert.match(h.sent[0].message.content, /blocked: review needs a person/);
+	assert.match(h.sent[0].message.content, /blocked: review \(id [\w-]+, round \d+\) needs a person/);
 });
 
 test("TUI: a status anywhere else in the answer is not read", async (t) => {

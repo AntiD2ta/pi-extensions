@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import test from "node:test";
 
 import { envelope } from "../acceptance.ts";
 import { CHILD_ENTRY } from "../children.ts";
-import { childOf, fenced, HC_DONE, harness, hcExited, intro, newSession, startParams } from "./harness.ts";
+import { guardFile, writeGuard } from "../guardian.ts";
+import { childOf, fenced, HC_DONE, harness, hcExited, intro, labelOf, newSession, startParams, untilSettled } from "./harness.ts";
 import { assistant, setEnv, toolUse, until, user, writeSession } from "./support.ts";
 
 function alive(pid: number): boolean {
@@ -22,13 +22,6 @@ const stopCalls = (host: "app" | "tui", hostName: string) =>
 	host === "app"
 		? [["hc", "kill", "t-review"], ["hc", "rm", "t-review"]]
 		: [["herdr", "agent", "send-keys", hostName, "ctrl+d"], ["herdr", "tab", "close", "w1:t-review"]];
-
-/** A state file as an earlier process, with the same pid, would have left it. */
-function staleFile(h: { agentDir: string }) {
-	const dir = join(h.agentDir, "subagents", ".watch");
-	mkdirSync(dir, { recursive: true });
-	return join(dir, `watch-${process.pid}.json`);
-}
 
 for (const host of ["app", "tui"] as const) {
 	test(`${host}: a reload leaves the children running, and the next session start adopts them and watches them again`, async (t) => {
@@ -55,7 +48,7 @@ for (const host of ["app", "tui"] as const) {
 		await next.call({ action: "steer", name: "review", message: "more" });
 		const steer = envelope("steer", "more", 1);
 		assert.deepEqual(h.calls().at(-1), host === "app" ? ["hc", "send", "t-review", steer] : ["herdr", "agent", "prompt", child.hostName, steer]);
-		assert.deepEqual(await h.endedByWatcher(), stopCalls(host, child.hostName), "and the watcher still covers it if Pi dies");
+		assert.deepEqual(await h.endedByGuard(), stopCalls(host, child.hostName), "and its guardian still covers it if Pi dies");
 	});
 }
 
@@ -75,7 +68,7 @@ test("a child that is still working after a reload is delivered once, when it fi
 	writeSession(child.sessionDir, [user("x"), assistant("finished later", "stop")]);
 	h.hosts.open(second);
 	await until(() => next.sent.length === 1);
-	assert.equal(next.sent[0].message.content, `${intro}\n\ncomplete: review\n${fenced("review", "finished later")}`);
+	assert.equal(next.sent[0].message.content, `${intro}\n\ncomplete: ${labelOf(child)}\n${fenced("review", "finished later")}`);
 	assert.equal(h.sent.length, 0);
 	await sleep(300);
 	assert.equal(next.sent.length, 1);
@@ -91,7 +84,7 @@ test("a result that settled while no monitor ran is delivered once after the rel
 	const next = h.load();
 	await next.start("reload");
 	await until(() => next.sent.length === 1);
-	assert.equal(next.sent[0].message.content, `${intro}\n\ncomplete: review\n${fenced("review", "finished in the gap")}`);
+	assert.equal(next.sent[0].message.content, `${intro}\n\ncomplete: ${labelOf(child)}\n${fenced("review", "finished in the gap")}`);
 	assert.deepEqual(next.sent[0].options, { triggerTurn: true, deliverAs: "followUp" });
 	assert.equal(h.sent.length, 0, "the old runtime sent nothing");
 	await sleep(300);
@@ -118,7 +111,7 @@ test("a failure that happened in the gap is delivered after the reload too", asy
 	const next = h.load();
 	await next.start("reload");
 	await until(() => next.sent.length === 1);
-	assert.equal(next.sent[0].message.content, `${intro}\n\nfailed: review: child turn was aborted\n${fenced("review", "stopped by the user")}\nSession file: ${file}`);
+	assert.equal(next.sent[0].message.content, `${intro}\n\nfailed: ${labelOf(child)}: child turn was aborted\n${fenced("review", "stopped by the user")}\nSession file: ${file}`);
 });
 
 test("a result still waiting in the batch window when the session reloads is not lost", async (t) => {
@@ -187,7 +180,7 @@ test("a report that landed in the transcript is not sent again after a resume, e
 	assert.equal(listed.delivered, true);
 });
 
-test("a report recorded as delivered whose message never reached the transcript is sent again once", async (t) => {
+test("a child whose record says delivered, though the message never reached the transcript, is sent again once", async (t) => {
 	const h = harness(t, "app");
 	await h.start();
 	h.hold = true;
@@ -195,10 +188,9 @@ test("a report recorded as delivered whose message never reached the transcript 
 	const child = childOf(await h.call(startParams));
 	writeSession(child.sessionDir, [user("x"), assistant("the reply", "stop")]);
 	await until(() => h.sent.length === 1);
-	// Pi tells the extension the message ended, and writes it to the session just after. It died in between.
-	h.endMessage();
-	const [event, recorded] = h.session.children().at(-1) ?? [];
-	assert.deepEqual([event, recorded?.delivered], ["result", true], "the record says delivered");
+	// What an extension that took Pi's word that the message ended for its delivery left behind: a record that says
+	// delivered, and a transcript without the message, as when Pi died in between.
+	h.session.entries.push({ type: "custom", id: "recorded", customType: CHILD_ENTRY, data: { event: "result", child: { ...child, status: "complete", delivered: true } } });
 	await h.shutdown("resume");
 
 	const next = h.load();
@@ -239,6 +231,114 @@ test("a result the parent read counts as delivered after a resume only while the
 	assert.match(lost.sent[0].message.content, /the reply/);
 });
 
+/** The child is stopped: retired because its program ended, or its terminal went. */
+const untilStopped = (h: { call: (params: Record<string, unknown>) => Promise<{ details: { children?: Array<{ status: string }> } }> }) =>
+	until(async () => (await h.call({ action: "list", all: true })).details.children?.[0]?.status === "stopped");
+
+test("a report of a child that was retired and removed, whose message never reached the transcript, is sent again once after a resume, and the host is not asked", async (t) => {
+	const h = harness(t, "app");
+	await h.start();
+	h.hold = true;
+	h.hosts.respond("hc wait|review", { stdout: hcExited(0) });
+	const child = childOf(await h.call(startParams));
+	writeSession(child.sessionDir, [user("x"), assistant("the reply", "stop")]);
+	await until(() => h.sent.length === 1);
+	await untilStopped(h);
+	// Pi tells the extension the message ended, and dies before it writes the message to the session.
+	h.endMessage();
+	await h.shutdown("resume");
+	const asked = h.hosts.calls().length;
+
+	const next = h.load();
+	await next.start("resume");
+	await until(() => next.sent.length === 1);
+
+	assert.equal(next.sent[0].message.content, `${intro}\n\ncomplete: ${labelOf(child)}\n${fenced("review", "the reply")}`);
+	assert.equal(next.sent[0].message.content, h.sent[0].message.content);
+	assert.equal(h.hosts.calls().length, asked, "the child is stopped and removed, so the host is not asked about it");
+	// This time it lands, so a later resume leaves it alone.
+	await next.shutdown("resume");
+	const third = h.load();
+	await third.start("resume");
+	await sleep(500);
+	assert.equal(third.sent.length, 0);
+});
+
+test("a failure only the host knew, a child gone without a result, is sent again after such a crash with the host's words, which no session file holds", async (t) => {
+	const h = harness(t, "app");
+	await h.start();
+	h.hold = true;
+	h.hosts.respond("hc wait|review", { code: 3, stderr: "no such terminal\n" });
+	h.hosts.respond("hc get", { code: 3, stderr: "terminal t-review is gone" });
+	const child = childOf(await h.call(startParams));
+	writeSession(child.sessionDir, [user("x"), toolUse()]);
+	await until(() => h.sent.length === 1);
+	assert.match(h.sent[0].message.content, /failed: .*: gone \(terminal t-review is gone\)/);
+	await untilStopped(h);
+	await h.shutdown("resume");
+
+	const next = h.load();
+	await next.start("resume");
+	await until(() => next.sent.length === 1);
+
+	assert.equal(next.sent[0].message.content, h.sent[0].message.content);
+	assert.match(next.sent[0].message.content, new RegExp(`failed: ${labelOf(child).replaceAll("(", "\\(").replaceAll(")", "\\)")}: gone \\(terminal t-review is gone\\)`));
+});
+
+test("a stop takes back a report that is not sent yet, for good, even after a resume", async (t) => {
+	const h = harness(t, "app", { timing: { batchMs: 5000 } });
+	await h.start();
+	h.hosts.respond("hc wait|review", { stdout: HC_DONE });
+	const { sessionDir } = childOf(await h.call(startParams));
+	writeSession(sessionDir, [user("x"), assistant("the reply", "stop")]);
+	await untilSettled(h);
+	await h.call({ action: "stop", name: "review" });
+	await h.shutdown("resume");
+
+	const next = h.load({ timing: { batchMs: 100 } });
+	await next.start("resume");
+	await sleep(600);
+
+	assert.equal(h.sent.length + next.sent.length, 0, "the parent asked for the end, so it does not get the report");
+	assert.equal(childOf(await next.call({ action: "result", name: "review" })).status, "stopped");
+});
+
+test("a stop cannot take back a report that was sent, so one that never landed is sent again after a resume", async (t) => {
+	const h = harness(t, "app");
+	await h.start();
+	h.hold = true;
+	h.hosts.respond("hc wait|review", { stdout: HC_DONE });
+	const child = childOf(await h.call(startParams));
+	writeSession(child.sessionDir, [user("x"), assistant("the reply", "stop")]);
+	await until(() => h.sent.length === 1);
+	await h.call({ action: "stop", name: "review" });
+	await h.shutdown("resume");
+
+	const next = h.load();
+	await next.start("resume");
+	await until(() => next.sent.length === 1);
+
+	assert.equal(next.sent[0].message.content, `${intro}\n\ncomplete: ${labelOf(child)}\n${fenced("review", "the reply")}`);
+});
+
+test("a report of an earlier round is not sent again after a resume once a steer has started the next", async (t) => {
+	const h = harness(t, "app");
+	await h.start();
+	h.hold = true;
+	h.hosts.respond("hc wait|review", [{ stdout: HC_DONE }, { sleepMs: 600_000 }]);
+	const { sessionDir } = childOf(await h.call(startParams));
+	writeSession(sessionDir, [user("x"), assistant("first reply", "stop")]);
+	await until(() => h.sent.length === 1);
+	await h.call({ action: "steer", name: "review", message: "more" });
+	await h.shutdown("resume");
+
+	const next = h.load();
+	await next.start("resume");
+	await sleep(600);
+
+	assert.equal(next.sent.length, 0, "round 1 is not answered yet, and round 0's report is not its answer");
+});
+
 test("children adopted together are delivered in one message", async (t) => {
 	const h = harness(t, "app");
 	await h.start();
@@ -265,9 +365,9 @@ for (const host of ["app", "tui"] as const) {
 
 		const after = h.calls().slice(before);
 		assert.deepEqual(after, stopCalls(host, child.hostName), "the non-outlive child is ended and the outlive one is left");
-		assert.deepEqual(h.stateFiles(), []);
+		assert.deepEqual(h.guards(), []);
 		const listed = (await h.call({ action: "list", all: true })).details.children?.map((entry) => [entry.name, entry.status]);
-		assert.deepEqual(listed, [["review", "stopped"], ["keeper", "pending"]]);
+		assert.deepEqual(listed, [["keeper", "pending"], ["review", "stopped"]]);
 	});
 }
 
@@ -348,14 +448,14 @@ test("switching to another session keeps the children running, and a later quit 
 	await other.start("new");
 
 	assert.equal(h.calls().length, before, "the switch ended nothing");
-	assert.equal(h.stateFiles().length, 1, "the child is still on the watcher's list");
+	assert.deepEqual(h.guards(), [child.hostName], "the child is still guarded");
 
 	await other.shutdown("quit");
 	assert.deepEqual(h.calls().slice(before), stopCalls("app", child.hostName));
-	assert.deepEqual(h.stateFiles(), []);
+	assert.deepEqual(h.guards(), []);
 });
 
-test("a second session adds its children to the watcher's list without dropping the first one's", async (t) => {
+test("a second session guards its children without dropping the first one's guard", async (t) => {
 	const h = harness(t, "app");
 	await h.start();
 	await h.call(startParams);
@@ -363,78 +463,80 @@ test("a second session adds its children to the watcher's list without dropping 
 	const other = h.load({ session: newSession("session-2") });
 	await other.start("new");
 	await other.call({ ...startParams, name: "second" });
-	assert.deepEqual((await h.endedByWatcher()).map((call) => call.join(" ")).sort(), ["hc kill t-review", "hc kill t-second", "hc rm t-review", "hc rm t-second"]);
+	assert.equal(h.guards().length, 2);
+	assert.deepEqual((await h.endedByGuard()).map((call) => call.join(" ")).sort(), ["hc kill t-review", "hc kill t-second", "hc rm t-review", "hc rm t-second"]);
 });
 
-test("another session's children stay on the list even when the watcher has died", async (t) => {
+test("a quit ends another session's children even when their guardian has died, because the guard file holds them", async (t) => {
 	const h = harness(t, "app");
 	await h.start();
-	await h.call(startParams);
-	const [file] = h.stateFiles();
-	await until(() => h.watcherProcesses(file).length === 1);
+	const first = childOf(await h.call(startParams));
+	await until(() => h.guardians(first.hostName).length === 1);
 	await h.shutdown("new");
-	for (const pid of h.watcherProcesses(file)) process.kill(pid, "SIGKILL");
-	await until(() => h.watcherProcesses(file).length === 0);
+	for (const pid of h.guardians(first.hostName)) process.kill(pid, "SIGKILL");
+	await until(() => h.guardians(first.hostName).length === 0);
 	const other = h.load({ session: newSession("session-2") });
 	await other.start("new");
-
 	await other.call({ ...startParams, name: "second" });
+	const before = h.calls().length;
 
-	assert.deepEqual((await h.endedByWatcher()).map((call) => call.join(" ")).sort(), ["hc kill t-review", "hc kill t-second", "hc rm t-review", "hc rm t-second"]);
+	await other.shutdown("quit");
+
+	assert.deepEqual(h.calls().slice(before).map((call) => call.join(" ")).sort(), ["hc kill t-review", "hc kill t-second", "hc rm t-review", "hc rm t-second"]);
+	assert.deepEqual(h.guards(), []);
 });
 
-test("one watcher serves the process across reloads", async (t) => {
+test("a reload keeps the same guardian for a child, and adding a child adds a guardian of its own", async (t) => {
 	const h = harness(t, "app");
 	await h.start();
-	await h.call(startParams);
-	const [file] = h.stateFiles();
-	await until(() => h.watcherProcesses(file).length === 1);
+	const first = childOf(await h.call(startParams));
+	await until(() => h.guardians(first.hostName).length === 1);
+	const [guardian] = h.guardians(first.hostName);
 	await h.shutdown("reload");
 	const next = h.load();
 	await next.start("reload");
-	await next.call({ ...startParams, name: "second" });
+	const second = childOf(await next.call({ ...startParams, name: "second" }));
 	await sleep(400);
-	assert.deepEqual(h.stateFiles(), [file], "the same state file");
-	assert.equal(h.watcherProcesses(file).length, 1, "and the same watcher");
+
+	assert.deepEqual(h.guards(), [first.hostName, second.hostName].sort());
+	assert.deepEqual(h.guardians(first.hostName), [guardian], "the same guardian, not a second one");
+	await until(() => h.guardians(second.hostName).length === 1);
 	await next.shutdown("quit");
-	assert.deepEqual(h.stateFiles(), []);
+	assert.deepEqual(h.guards(), []);
 });
 
-test("emptying the list and filling it again at once does not leave two watchers on one file", async (t) => {
+test("a guardian that died is replaced when its child is adopted again", async (t) => {
+	const h = harness(t, "app");
+	await h.start();
+	const child = childOf(await h.call(startParams));
+	await until(() => h.guardians(child.hostName).length === 1);
+	const [old] = h.guardians(child.hostName);
+	await h.shutdown("reload");
+	process.kill(old, "SIGKILL");
+	await until(() => h.guardians(child.hostName).length === 0);
+
+	const next = h.load();
+	await next.start("reload");
+
+	await until(() => h.guardians(child.hostName).length === 1);
+	assert.notEqual(h.guardians(child.hostName)[0], old, "a new guardian");
+	assert.deepEqual(h.guards(), [child.hostName]);
+});
+
+test("a guard that another Pi process owns is left alone by a quit, and is not carried over", async (t) => {
 	const h = harness(t, "app");
 	await h.start();
 	await h.call(startParams);
-	const [file] = h.stateFiles();
-	await until(() => h.watcherProcesses(file).length === 1);
+	// A child of a Pi that is still running: that process's guardian is its only business.
+	const foreign = join(h.agentDir, "subagents", ".guard", "ghost-aaaaaa.json");
+	writeGuard(foreign, { host: "app", name: "ghost", hostName: "ghost-aaaaaa", address: "t-ghost", owner: { pid: process.ppid, start: "Thu Jan  1 00:00:00 1970" } });
+	assert.equal(guardFile("ghost-aaaaaa"), foreign);
+	const before = h.calls().length;
 
-	// The first watcher has not looked since the file went, so it does not know it was replaced.
-	await h.call({ action: "stop", name: "review" });
-	await h.call({ ...startParams, name: "again" });
-
-	await until(() => h.watcherProcesses(file).length === 1, 60_000);
-	await sleep(2500);
-	assert.equal(h.watcherProcesses(file).length, 1, "the old watcher saw it was replaced and ended");
-});
-
-test("a stale state file whose owner is another process is ignored, not acted on", async (t) => {
-	const h = harness(t, "app");
-	await h.start();
-	// A file left by an earlier process with the same pid: its watcher died, so it protects nothing.
-	const stale = staleFile(h);
-	writeFileSync(stale, JSON.stringify({ owner: "another-process", watcher: 2 ** 30, token: "old", children: [{ host: "app", name: "ghost", hostName: "ghost-aaaaaa", address: "t-ghost" }] }));
 	await h.shutdown("quit");
-	assert.deepEqual(h.calls(), [], "no cleanup command for the stale entry");
-	assert.equal(existsSync(stale), false);
-});
 
-test("a stale state file does not keep a new watcher from starting, and its entries are not carried over", async (t) => {
-	const h = harness(t, "app");
-	const stale = staleFile(h);
-	writeFileSync(stale, JSON.stringify({ owner: "another-process", watcher: 2 ** 30, token: "old", children: [{ host: "app", name: "ghost", hostName: "ghost-aaaaaa", address: "t-ghost", session: "old" }] }));
-	await h.start();
-	await h.call(startParams);
-	await until(() => h.watcherProcesses(stale).length === 1);
-	assert.deepEqual((await h.endedByWatcher()).map((call) => call.join(" ")), ["hc kill t-review", "hc rm t-review"], "only this process's child is on the list");
+	assert.deepEqual(h.calls().slice(before).map((call) => call.join(" ")), ["hc kill t-review", "hc rm t-review"], "only this process's child");
+	assert.deepEqual(h.guards(), ["ghost-aaaaaa"], "and the other process's guard is as it was");
 });
 
 test("whatever happened to a child, a reload brings back what list showed, read from entries that went through JSON", async (t) => {
@@ -538,7 +640,7 @@ test("a record written before the current fields is left alone: the host is not 
 	await sleep(300);
 	assert.deepEqual(h.hosts.calls(), [], "no probe, no wait, no cleanup");
 	assert.equal(h.session.entries.length, entries, "and no entry");
-	assert.deepEqual(h.stateFiles(), []);
+	assert.deepEqual(h.guards(), []);
 	assert.equal((await h.call({ action: "list", all: true })).content[0].text, "No subagents started in this session.");
 });
 
@@ -572,23 +674,25 @@ test("a steered child is watched again after a reload, because its new round is 
 	await until(() => h.waits().length > waits);
 });
 
-test("a session resumed in a new process puts its children on a new watcher's list", async (t) => {
+test("a session resumed in a new process guards its children again, with a guardian of that process", async (t) => {
 	const h = harness(t, "app");
 	await h.start();
-	await h.call(startParams);
+	const child = childOf(await h.call(startParams));
+	await until(() => h.guardians(child.hostName).length === 1);
+	const [old] = h.guardians(child.hostName);
 	await h.shutdown("resume");
-	// A new Pi process has no watcher and no state file of its own.
-	const [file] = h.stateFiles();
-	const old = h.watcherProcesses(file);
-	for (const pid of old) process.kill(pid, "SIGKILL");
-	rmSync(file);
+	// The Pi process that started the child is gone, and so is its guardian. Its guard file names it as the owner.
+	process.kill(old, "SIGKILL");
+	await until(() => h.guardians(child.hostName).length === 0);
+	const file = guardFile(child.hostName);
+	writeGuard(file, { host: "app", name: "review", hostName: child.hostName, address: "t-review", owner: { pid: 2 ** 22, start: "Thu Jan  1 00:00:00 1970" } });
 
 	const next = h.load();
 	await next.start("resume");
 
-	await until(() => h.watcherProcesses(file).length === 1);
-	assert.ok(!old.includes(h.watcherProcesses(file)[0]), "a new watcher, not the old one");
-	assert.deepEqual((await h.endedByWatcher()).map((call) => call.join(" ")), ["hc kill t-review", "hc rm t-review"]);
+	await until(() => h.guardians(child.hostName).length === 1);
+	assert.notEqual(h.guardians(child.hostName)[0], old, "a new guardian, not the old one");
+	assert.deepEqual((await h.endedByGuard()).map((call) => call.join(" ")), ["hc kill t-review", "hc rm t-review"]);
 });
 
 for (const host of ["app", "tui"] as const) {

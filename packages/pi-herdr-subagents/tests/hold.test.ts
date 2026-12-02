@@ -1,17 +1,11 @@
 import assert from "node:assert/strict";
+import { basename } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import test from "node:test";
 
 import { envelope } from "../acceptance.ts";
-import { childOf, HC_BLOCKED, HC_DONE, HC_TIMEOUT, harness, intro, startParams } from "./harness.ts";
+import { childOf, HC_BLOCKED, HC_DONE, HC_TIMEOUT, harness, intro, labelOf, startParams, untilSettled } from "./harness.ts";
 import { assistant, toolUse, until, user, writeSession } from "./support.ts";
-
-/** Wait until the child has a result that is queued for delivery: settled, but not yet sent. */
-const untilSettled = (h: ReturnType<typeof harness>, name = "review") =>
-	until(async () => {
-		const child = (await h.call({ action: "list" })).details.children?.find((entry) => entry.name === name);
-		return child?.status === "complete" && child.delivered === false;
-	});
 
 test("a report waits while the parent is in a run, and goes out in one message with the others when it settles", async (t) => {
 	const h = harness(t, "app", { timing: { batchMs: 100 } });
@@ -86,7 +80,7 @@ test("a stop that fails keeps the report waiting for the window, and it is sent 
 
 	assert.equal(failed.isError, true);
 	await until(() => h.sent.length === 1);
-	assert.match(h.sent[0].message.content, /complete: review\n<subagent-output name="review">\nthe reply/);
+	assert.match(h.sent[0].message.content, /complete: review \(id [\w-]+, round \d+\)\n<subagent-output name="review">\nthe reply/);
 	await sleep(500);
 	assert.equal(h.sent.length, 1, "once");
 });
@@ -140,4 +134,33 @@ test("a notice held for a busy parent is dropped if the child works again before
 	await h.endRun();
 
 	assert.equal(h.sent.length, 0, "it was only blocked for a moment");
+});
+
+test("a report of an earlier round that lands after a steer says which round it is, and does not stand for the next round's", async (t) => {
+	const h = harness(t, "app", { timing: { batchMs: 100 } });
+	const second = h.hosts.gate("second");
+	h.hosts.respond("hc wait|review", [{ stdout: HC_DONE }, { gate: second, stdout: HC_DONE }]);
+	h.hold = true;
+	const child = childOf(await h.call(startParams));
+	writeSession(child.sessionDir, [user("x"), assistant("first reply", "stop")]);
+	// Round 0's report is on its way: Pi has it queued, and nothing can take it back.
+	await until(() => h.sent.length === 1);
+
+	const steered = await h.call({ action: "steer", name: "review", message: "more" });
+	assert.equal(
+		steered.content[0].text,
+		`Sent to "review" (id ${basename(child.sessionDir)}, round 1). Its next result will arrive as a subagent-result message; do not poll. A report of an earlier round may still arrive, and is superseded by this round's.`,
+	);
+	h.land(0);
+
+	assert.ok(h.sent[0].message.content.includes(`complete: ${labelOf(child)}\n`), "the old report says it is round 0's");
+	const [listed] = (await h.call({ action: "list" })).details.children ?? [];
+	assert.deepEqual([listed.round, listed.delivered], [1, false], "it did not count as the answer to the steer");
+
+	h.hold = false;
+	writeSession(child.sessionDir, [user("x"), assistant("first reply", "stop"), user(`<hc from="t1w">${envelope("steer", "more", 1)}</hc>`), assistant("second reply", "stop")]);
+	h.hosts.open(second);
+	await until(() => h.sent.length === 2);
+	assert.ok(h.sent[1].message.content.includes(`complete: ${labelOf({ ...child, round: 1 })}\n`));
+	assert.match(h.sent[1].message.content, /second reply/);
 });

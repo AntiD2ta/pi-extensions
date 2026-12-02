@@ -9,6 +9,12 @@ export function isStringArray(value: unknown): value is string[] {
 	return Array.isArray(value) && value.every((item) => typeof item === "string");
 }
 
+/** The text cut to `max` bytes, with an ellipsis, and never in the middle of a character. */
+export function clip(text: string, max: number): string {
+	if (Buffer.byteLength(text) <= max) return text;
+	return `${Buffer.from(text).subarray(0, max).toString().replace(/\uFFFD$/, "")}…`;
+}
+
 export function errorMessage(error: unknown): string {
 	return error instanceof Error ? error.message : String(error);
 }

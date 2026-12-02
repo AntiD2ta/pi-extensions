@@ -69,7 +69,10 @@ export interface HostOps {
 	gone(child: ChildRef, signal?: AbortSignal): Promise<string | undefined>;
 	/** The host can wait for a stopped child to work again, so a stopped child needs no polling. */
 	canWaitForWork: boolean;
-	/** The status the host reports for the child now, when it can be asked at once. A host that cannot has no such call. */
+	/**
+	 * The status the host reports for the child now, when it can be asked at once. A host that cannot has no such call.
+	 * Undefined means unknown: the probe failed or said nothing, which is never "not working".
+	 */
 	status?(child: ChildRef, signal?: AbortSignal): Promise<string | undefined>;
 	/** Wait until the child stops working, or, with `forWork`, until it starts working again. */
 	wait(child: ChildRef, timeoutSec: number, signal?: AbortSignal, forWork?: boolean): Promise<HostWait>;
@@ -161,24 +164,42 @@ function failure(what: string, result: ExecResult): Error {
 }
 
 /**
- * Whether a command failed because what it names does not exist, which only the host's own answer says: hc exits 3, and
- * herdr's JSON error carries `agent_not_found` or `tab_not_found`. Words that merely say so, like a shell's "command not
- * found", are a failure of another kind. A command that succeeded says no.
+ * Whether a command failed because what it names does not exist. Only the host's own answer says so, and each host says it
+ * its own way, so one's is no answer from the other. A command that succeeded says no, and so do words that merely say "not
+ * found", like a shell's "command not found".
  */
-function isMissing(result: ExecResult): boolean {
-	if (result.code === 0) return false;
+const hcMissing = (result: ExecResult) => result.code === 3;
+
+/** herdr has no exit code of its own for it: its JSON error carries a code. */
+function herdrMissing(result: ExecResult): boolean {
 	const code = field(parseJson(result.stderr.trim()) ?? parseJson(result.stdout.trim()), "error", "code");
-	return result.code === 3 || code === "agent_not_found" || code === "tab_not_found";
+	return result.code !== 0 && (code === "agent_not_found" || code === "tab_not_found");
 }
 
 /** Run the cleanup commands in order. A command that finds nothing to clean is no problem. */
-async function runCleanup(steps: Array<[string, () => Promise<ExecResult>]>): Promise<string[]> {
+async function runCleanup(steps: Array<[string, () => Promise<ExecResult>]>, missing: (result: ExecResult) => boolean): Promise<string[]> {
 	const warnings: string[] = [];
 	for (const [what, step] of steps) {
 		const done = await step();
-		if (done.code !== 0 && !isMissing(done)) warnings.push(failure(what, done).message);
+		if (done.code !== 0 && !missing(done)) warnings.push(failure(what, done).message);
 	}
 	return warnings;
+}
+
+/** A start that failed after the host had made something that its rollback could not remove. A guardian keeps trying. */
+export class RollbackFailed extends Error {
+	readonly ref: ChildRef;
+
+	constructor(error: Error, ref: ChildRef, warnings: string[]) {
+		super(`${error.message}. Rolling back left something behind, and a guardian keeps trying to remove it: ${warnings.join("; ")}`);
+		this.ref = ref;
+	}
+}
+
+/** Remove what a failed start made, and fail with the start's error. What cannot be removed is reported, not forgotten. */
+async function rollback(ops: HostOps, ref: ChildRef, error: Error, gone = false): Promise<never> {
+	const warnings = await ops.cleanup(ref, gone);
+	throw warnings.length > 0 ? new RollbackFailed(error, ref, warnings) : error;
 }
 
 /** An App child is found by its terminal address. Only a start that got no address falls back to its name. */
@@ -189,11 +210,8 @@ const appOps: HostOps = {
 		const result = await hc(["run", "--bg", "--json", "--name", hostName, "--cwd", cwd, "--no-notify", ...(outlive ? ["--outlive-parent"] : []), "--", "pi", ...piArgs, task]);
 		if (result.code !== 0) throw failure("hc run", result);
 		const address = field(parseJson(result.stdout), "address");
-		if (typeof address !== "string") {
-			// Nothing came back to find it by, so end and remove whatever may have started under its name.
-			await appOps.cleanup({ host: "app", name, hostName });
-			throw new Error(`hc run returned no address: ${result.stdout.trim()}`);
-		}
+		// Nothing came back to find it by, so end and remove whatever may have started under its name.
+		if (typeof address !== "string") return rollback(appOps, { host: "app", name, hostName }, new Error(`hc run returned no address: ${result.stdout.trim()}`));
 		onCreated({ host: "app", name, hostName, address });
 	},
 
@@ -203,7 +221,7 @@ const appOps: HostOps = {
 			const state = field(parseJson(result.stdout), "state");
 			return typeof state === "string" && state !== "live" ? `the terminal is ${state}` : undefined;
 		}
-		return isMissing(result) ? said(result) : undefined;
+		return hcMissing(result) ? said(result) : undefined;
 	},
 
 	// hc only waits for a stop, so a stopped child is asked about again after a pause.
@@ -229,9 +247,11 @@ const appOps: HostOps = {
 		const steps: Array<[string, () => Promise<ExecResult>]> = [];
 		if (!gone) steps.push(["hc kill", () => hc(["kill", terminal(child)], options)]);
 		steps.push(["hc rm", () => hc(["rm", terminal(child)], options)]);
-		return runCleanup(steps);
+		return runCleanup(steps, hcMissing);
 	},
 };
+
+const agentGet = (child: ChildRef, signal?: AbortSignal) => herdr(["agent", "get", child.hostName], { timeoutMs: PROBE_TIMEOUT_MS, signal });
 
 const tuiOps: HostOps = {
 	async start({ name, hostName, cwd, piArgs, task, retryMs, signal, onCreated }) {
@@ -242,9 +262,10 @@ const tuiOps: HostOps = {
 		const tabId = field(created, "result", "tab", "tab_id");
 		const paneId = field(created, "result", "root_pane", "pane_id");
 		if (typeof tabId !== "string" || typeof paneId !== "string") {
+			const unusable = new Error(`herdr tab create returned no tab and pane ids: ${tab.stdout.trim()}`);
 			// A tab that was made and cannot be used is closed, whatever else the answer lacks.
-			if (typeof tabId === "string") await tuiOps.cleanup({ host: "tui", name, hostName, tabId }, true);
-			throw new Error(`herdr tab create returned no tab and pane ids: ${tab.stdout.trim()}`);
+			if (typeof tabId === "string") return rollback(tuiOps, { host: "tui", name, hostName, tabId }, unusable, true);
+			throw unusable;
 		}
 		const ref: ChildRef = { host: "tui", name, hostName, tabId, paneId };
 		onCreated(ref);
@@ -260,20 +281,20 @@ const tuiOps: HostOps = {
 			const prompted = await herdr(["agent", "prompt", hostName, task]);
 			if (prompted.code !== 0) throw failure("herdr agent prompt", prompted);
 		} catch (error) {
-			await tuiOps.cleanup(ref, true);
-			throw error;
+			return rollback(tuiOps, ref, error instanceof Error ? error : new Error(String(error)), true);
 		}
 	},
 
 	async gone(child, signal) {
-		const result = await herdr(["agent", "get", child.hostName], { timeoutMs: PROBE_TIMEOUT_MS, signal });
-		return isMissing(result) ? said(result) : undefined;
+		const result = await agentGet(child, signal);
+		return herdrMissing(result) ? said(result) : undefined;
 	},
 
 	canWaitForWork: true,
 
+	// A probe that fails, or answers without a status, is unknown: it never says the agent is not working.
 	async status(child, signal) {
-		const result = await herdr(["agent", "get", child.hostName], { timeoutMs: PROBE_TIMEOUT_MS, signal });
+		const result = await agentGet(child, signal);
 		return result.code === 0 ? herdrStatus(parseJson(result.stdout)) : undefined;
 	},
 
@@ -298,7 +319,7 @@ const tuiOps: HostOps = {
 		const steps: Array<[string, () => Promise<ExecResult>]> = [];
 		if (!gone) steps.push(["herdr agent send-keys", () => herdr(["agent", "send-keys", child.hostName, "ctrl+d"], options)]);
 		if (tabId) steps.push(["herdr tab close", () => herdr(["tab", "close", tabId], options)]);
-		return runCleanup(steps);
+		return runCleanup(steps, herdrMissing);
 	},
 };
 

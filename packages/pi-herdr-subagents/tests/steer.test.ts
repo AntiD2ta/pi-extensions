@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { basename } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import test, { type TestContext } from "node:test";
 
@@ -22,11 +23,14 @@ async function started(t: TestContext, host: "app" | "tui") {
 }
 
 test("App: steer sends the text with hc send and records it", async (t) => {
-	const { h } = await started(t, "app");
+	const { h, child } = await started(t, "app");
 	const result = await h.call({ action: "steer", name: "review", message: "also check src/y.ts" });
 	assert.deepEqual(h.calls().at(-1), ["hc", "send", "t-review", envelope("steer", "also check src/y.ts", 1)]);
 	assert.deepEqual(childOf(result).steers, ["also check src/y.ts"]);
-	assert.equal(result.content[0].text, 'Sent to "review". Its next result will arrive as a subagent-result message; do not poll.');
+	assert.equal(
+		result.content[0].text,
+		`Sent to "review" (id ${basename(child.sessionDir)}, round 1). Its next result will arrive as a subagent-result message; do not poll. A report of an earlier round may still arrive, and is superseded by this round's.`,
+	);
 });
 
 test("TUI: steer prompts the agent", async (t) => {

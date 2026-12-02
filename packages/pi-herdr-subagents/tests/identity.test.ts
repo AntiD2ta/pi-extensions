@@ -75,14 +75,14 @@ test("a name used again gives a new record, the old one stays, and a report queu
 	const second = childOf(await h.call(startParams));
 	writeSession(second.sessionDir, [user("x"), assistant("report of the second", "stop")]);
 
-	await until(() => h.sent.length >= 1);
-	await sleep(1800);
+	// Both reports reach the parent, in one message or two, whichever the window made of them.
+	const reports = () => h.sent.map((sent) => sent.message.content).join("\n");
+	await until(() => reports().includes("report of the first") && reports().includes("report of the second"), 60_000);
 
-	const reports = h.sent.map((sent) => sent.message.content).join("\n");
-	assert.match(reports, /report of the first/);
-	assert.match(reports, /report of the second/);
+	assert.match(reports(), /report of the first/);
+	assert.match(reports(), /report of the second/);
 	const listed = (await h.call({ action: "list", all: true })).details.children ?? [];
-	assert.deepEqual(listed.map((child) => child.sessionDir), [first.sessionDir, second.sessionDir], "both records are listed");
+	assert.deepEqual(listed.map((child) => child.sessionDir), [second.sessionDir, first.sessionDir], "both records are listed, the running one first");
 });
 
 test("stop that arrives while the tab is still being made waits for the start, and then ends the child it made", async (t) => {
@@ -103,7 +103,7 @@ test("stop that arrives while the tab is still being made waits for the start, a
 	const child = childOf(started);
 	assert.deepEqual(h.calls().map((call) => call.slice(1, 3).join(" ")), ["tab create", "agent start", "agent prompt", "agent send-keys", "tab close"], "the tab it made is closed, none is left");
 	assert.ok(h.calls().at(-2)?.includes(child.hostName));
-	assert.deepEqual(h.stateFiles(), []);
+	assert.deepEqual(h.guards(), []);
 	await sleep(300);
 	assert.equal(h.waits().length <= 1, true, "and nothing watches it afterwards");
 });
@@ -229,7 +229,8 @@ test("a steer that is still being sent cannot revive a child the monitor has fou
 	const h = harness(t, "app");
 	const exit = h.hosts.gate("exit");
 	const send = h.hosts.gate("send");
-	h.hosts.respond("hc wait|review", [{ gate: exit, stdout: hcExited(137) }, { sleepMs: 600_000 }]);
+	// A terminal that has exited says so every time it is asked.
+	h.hosts.respond("hc wait|review", [{ gate: exit, stdout: hcExited(137) }, { stdout: hcExited(137) }]);
 	h.hosts.respond("hc send", { gate: send });
 	const child = childOf(await h.call(startParams));
 	writeSession(child.sessionDir, [user("x"), toolUse()]);
@@ -248,7 +249,65 @@ test("a steer that is still being sent cannot revive a child the monitor has fou
 	await steering;
 	await until(async () => (await h.call({ action: "list", all: true })).details.children?.[0]?.status === "stopped");
 	assert.ok(h.calls().some((call) => call[1] === "rm"), "then the child is removed");
-	assert.deepEqual(h.stateFiles(), [], "and it is off the watcher's list");
+	assert.deepEqual(h.guards(), [], "and it is not guarded any more");
+});
+
+test("an exit the monitor saw before a steer is not reported as the answer to the steer", async (t) => {
+	const h = harness(t, "app", { timing: { batchMs: 100 } });
+	const exit = h.hosts.gate("exit");
+	const send = h.hosts.gate("send");
+	// The program exits, and a terminal that has exited says so every time it is asked.
+	h.hosts.respond("hc wait|review", [{ gate: exit, stdout: hcExited(0) }, { stdout: hcExited(0) }]);
+	h.hosts.respond("hc send", { gate: send });
+	const child = childOf(await h.call(startParams));
+	writeSession(child.sessionDir, [user("x"), assistant("the first reply", "stop")]);
+	await until(() => h.waits().length === 1);
+	const steering = h.call({ action: "steer", name: "review", message: "more" });
+	await until(() => h.calls().some((call) => call[1] === "send"));
+	h.hosts.open(exit);
+	// The monitor has seen the exit, and what it saw is queued behind the steer.
+	await sleep(300);
+	h.hosts.open(send);
+	await steering;
+	await until(() => h.sent.length >= 1);
+	await sleep(300);
+
+	const reports = h.sent.map((sent) => sent.message.content).join("\n");
+	assert.doesNotMatch(reports, /the first reply/, "the old round's reply is not what the steer got");
+	assert.match(reports, /failed: review \(id [\w-]+, round \d+\): the child exited with code 0/, "the exit is judged again, against the round the child is in now");
+});
+
+test("a retirement queued behind a steer when the runtime shuts down is dropped: nothing touches the host or the session afterwards", async (t) => {
+	const h = harness(t, "app");
+	await h.start();
+	const exit = h.hosts.gate("exit");
+	const send = h.hosts.gate("send");
+	h.hosts.respond("hc wait|review", [{ gate: exit, stdout: hcExited(0) }, { sleepMs: 600_000 }]);
+	h.hosts.respond("hc send", { gate: send });
+	const child = childOf(await h.call(startParams));
+	writeSession(child.sessionDir, [user("x"), toolUse()]);
+	await until(() => h.waits().length === 1);
+	const steering = h.call({ action: "steer", name: "review", message: "more" });
+	await until(() => h.calls().some((call) => call[1] === "send"));
+	h.hosts.open(exit);
+	await sleep(300);
+
+	const shutting = h.shutdown("reload");
+	h.hosts.open(send);
+	await steering;
+	await shutting;
+	const entries = h.session.entries.length;
+	const calls = h.calls().length;
+	await sleep(500);
+
+	assert.ok(!h.calls().some((call) => call[1] === "rm"), "the host's record was not removed by a runtime that is gone");
+	assert.equal(h.calls().length, calls);
+	assert.equal(h.session.entries.length, entries, "and the session was not written to");
+	// The steer finished before the shutdown went on, so the next runtime finds it recorded, and the child still there.
+	const next = h.load();
+	await next.start("reload");
+	const [listed] = (await next.call({ action: "list" })).details.children ?? [];
+	assert.deepEqual([listed.status, listed.round], ["pending", 1]);
 });
 
 test("a stop queued behind a steer is not undone by the retirement queued behind the stop", async (t) => {
@@ -299,6 +358,6 @@ test("a result read while a steer is being sent waits for the steer, and then re
 	}
 	await steering;
 	const result = await reading;
-	assert.match(result.content[0].text, /^pending: review/, "the old reply is not the answer to the new steer");
+	assert.match(result.content[0].text, /^pending: review \(id [\w-]+, round \d+\)/, "the old reply is not the answer to the new steer");
 	assert.equal(childOf(result).round, 1);
 });

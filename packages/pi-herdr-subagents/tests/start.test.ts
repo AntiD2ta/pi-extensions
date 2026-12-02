@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, rmSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import test from "node:test";
 
@@ -7,10 +7,10 @@ import { envelope } from "../acceptance.ts";
 import { childOf, type Harness, harness, newSession, startParams } from "./harness.ts";
 import { setEnv, touch, until, user, writeSession } from "./support.ts";
 
-const piArgs = (sessionDir: string, extra: string[] = [], tools: string[] = ["--tools", "read,grep,find,ls"]) => [
+const piArgs = (sessionDir: string, extra: string[] = [], tools: string[] = ["--tools", "read,grep,find,ls"], approve = "--no-approve") => [
 	"--model", "provider/model",
 	"--thinking", "high",
-	"--approve",
+	approve,
 	"--name", "review",
 	"--session-dir", sessionDir,
 	...tools,
@@ -58,8 +58,8 @@ test("App: the session dir is a fresh dir in the agent dir, named for the child,
 	assert.equal(child.cwd, h.cwd);
 	const second = childOf(await h.call({ ...startParams, name: "other" }));
 	assert.notEqual(second.sessionDir, child.sessionDir);
-	assert.deepEqual(h.stateFiles().map((file) => dirname(file)), [join(h.agentDir, "subagents", ".watch")], "the watcher's state file is in a private dir under the agent dir");
-	assert.equal(statSync(join(h.agentDir, "subagents", ".watch")).mode & 0o777, 0o700);
+	assert.equal(h.guards().length, 2, "each child has a guard file of its own");
+	assert.equal(statSync(join(h.agentDir, "subagents", ".guard")).mode & 0o777, 0o700, "in a private dir under the agent dir");
 });
 
 test("each parent session has its own folder of children, and the same name twice gets two dirs", async (t) => {
@@ -108,23 +108,90 @@ test("App: outlive adds --outlive-parent", async (t) => {
 	assert.deepEqual(h.calls()[0].slice(0, 11), ["hc", "run", "--bg", "--json", "--name", childOf(result).hostName, "--cwd", h.cwd, "--no-notify", "--outlive-parent", "--"]);
 });
 
-test("extensions load in order: child extensions, profile extensions, then requested ones; skills follow", async (t) => {
+test("extensions load in order: child extensions, then profile extensions; skills follow", async (t) => {
 	const h = harness(t, "app");
-	const requested = join(h.cwd, "mine.ts");
 	const skill = join(h.cwd, "skills", "x");
-	touch(requested);
 	touch(join(skill, "SKILL.md"));
-	const child = childOf(await h.call({ ...startParams, profiles: ["repository", "research", "classifier"], extensions: ["mine.ts"], skills: ["skills/x"] }));
+	const child = childOf(await h.call({ ...startParams, profiles: ["repository", "research", "classifier"], skills: ["skills/x"] }));
 	const argv = h.calls()[0];
 	assert.deepEqual(argv.slice(argv.indexOf("--no-extensions") + 1, -1), [
 		"-e", h.paths.childExtension,
 		"-e", h.paths.researchExtension,
 		"-e", "builtin:codemode",
-		"-e", requested,
 		"--skill", skill,
 	]);
 	assert.deepEqual(child.tools, ["read", "grep", "find", "ls", "web_search", "fetch_content", "codemode"]);
 });
+
+test("the extensions a call asks for are not loaded: a child's extensions come from the profile file alone", async (t) => {
+	for (const host of ["app", "tui"] as const) {
+		const h = harness(t, host);
+		const requested = touch(join(h.cwd, `mine-${host}.ts`));
+		await h.call({ ...startParams, extensions: [requested, "/missing/ext.ts"] });
+		const argv = h.calls().flat();
+		assert.ok(!argv.includes(requested) && !argv.includes("/missing/ext.ts"), `${host}: ${argv.join(" ")}`);
+		assert.deepEqual(argv.filter((_arg, index) => argv[index - 1] === "-e"), [h.paths.childExtension], `${host}: only the profile file's`);
+	}
+});
+
+/** Pi's saved decisions, in the agent dir, naming folders by their real paths. */
+const saveTrust = (agentDir: string, decisions: Record<string, boolean | null>) => writeFileSync(join(agentDir, "trust.json"), JSON.stringify(decisions));
+
+for (const host of ["app", "tui"] as const) {
+	test(`${host}: a child is started with --approve in a folder Pi has a saved yes for, and with --no-approve otherwise`, async (t) => {
+		const h = harness(t, host);
+		const cwd = realpathSync(h.cwd);
+		const flag = () => h.calls().flat().filter((arg) => arg === "--approve" || arg === "--no-approve");
+
+		await h.call({ ...startParams, name: "none" });
+		assert.deepEqual(flag(), ["--no-approve"], "no trust.json at all");
+
+		saveTrust(h.agentDir, { [cwd]: true });
+		const before = h.calls().length;
+		await h.call({ ...startParams, name: "yes" });
+		assert.deepEqual(h.calls().slice(before).flat().filter((arg) => arg === "--approve" || arg === "--no-approve"), ["--approve"]);
+
+		saveTrust(h.agentDir, { [cwd]: false });
+		const next = h.calls().length;
+		await h.call({ ...startParams, name: "no" });
+		assert.deepEqual(h.calls().slice(next).flat().filter((arg) => arg === "--approve" || arg === "--no-approve"), ["--no-approve"]);
+	});
+
+	test(`${host}: it is the child's folder that counts, and the closest entry for it or a parent decides`, async (t) => {
+		const h = harness(t, host);
+		const cwd = realpathSync(h.cwd);
+		mkdirSync(join(cwd, "a", "b"), { recursive: true });
+		const decide = async (decisions: Record<string, boolean | null>, child: string) => {
+			saveTrust(h.agentDir, decisions);
+			const before = h.calls().length;
+			await h.call({ ...startParams, name: child, cwd: "a/b" });
+			await h.call({ action: "stop", name: child });
+			return h.calls().slice(before).flat().filter((arg) => arg === "--approve" || arg === "--no-approve")[0];
+		};
+
+		assert.equal(await decide({ [cwd]: true }, "parent"), "--approve", "the caller's folder is a parent of the child's");
+		assert.equal(await decide({ [cwd]: true, [join(cwd, "a")]: false }, "closer"), "--no-approve", "a closer entry says no");
+		assert.equal(await decide({ [cwd]: true, [join(cwd, "a", "b")]: null }, "skipped"), "--approve", "a null entry is skipped");
+		assert.equal(await decide({ [join(cwd, "a", "b")]: true }, "own"), "--approve", "its own entry");
+		assert.equal(await decide({ [join(cwd, "a", "b", "c")]: true }, "below"), "--no-approve", "an entry for a folder below it says nothing");
+	});
+
+	test(`${host}: a trust store that cannot be read, or is malformed, trusts no folder`, async (t) => {
+		const h = harness(t, host);
+		const cwd = realpathSync(h.cwd);
+		const approve = async (store: string, child: string) => {
+			writeFileSync(join(h.agentDir, "trust.json"), store);
+			const before = h.calls().length;
+			await h.call({ ...startParams, name: child });
+			await h.call({ action: "stop", name: child });
+			return h.calls().slice(before).flat().filter((arg) => arg === "--approve" || arg === "--no-approve")[0];
+		};
+		assert.equal(await approve(JSON.stringify({ [cwd]: true }), "good"), "--approve");
+		assert.equal(await approve("{not json", "broken"), "--no-approve");
+		assert.equal(await approve(JSON.stringify({ [cwd]: true, other: "yes" }), "odd"), "--no-approve", "one value that is not yes, no or null spoils the whole store");
+		assert.equal(await approve(JSON.stringify([cwd]), "array"), "--no-approve");
+	});
+}
 
 test("empty profiles start a child with no tools", async (t) => {
 	const h = harness(t, "app");
@@ -211,7 +278,6 @@ const invalid: Array<[string, Record<string, unknown>, RegExp]> = [
 	["no thinking level", { thinking: undefined }, /start requires thinking/],
 	["no profiles", { profiles: undefined }, /start requires profiles \(use \[\] for no tools\)/],
 	["an unknown profile", { profiles: ["repository", "nope"] }, /unknown profile "nope"\. Valid profiles: advisor, repository, research, classifier/],
-	["a missing extension", { extensions: ["/missing/ext.ts"] }, /extension not found: \/missing\/ext\.ts/],
 	["a missing skill", { skills: ["/missing/skill"] }, /skill not found: \/missing\/skill/],
 ];
 
@@ -221,7 +287,7 @@ for (const host of ["app", "tui"] as const) {
 			const h = harness(t, host);
 			await assert.rejects(h.call({ ...startParams, ...change }), message);
 			assert.deepEqual(h.calls(), []);
-			assert.deepEqual(h.stateFiles(), []);
+			assert.deepEqual(h.guards(), []);
 			assert.deepEqual(h.sessionDirs(), [], "no session dir is left behind");
 			assert.match((await h.call({ action: "list" })).content[0].text, /No subagents/);
 		});
@@ -250,7 +316,7 @@ test("App: when hc run fails the error carries its message and no child is left 
 	h.hosts.respond("hc run", { code: 1, stderr: "name already in use\n" });
 	await assert.rejects(h.call(startParams), /hc run failed: name already in use/);
 	assert.deepEqual(h.sessionDirs(), [], "the session dir was empty, so it is removed");
-	assert.deepEqual(h.stateFiles(), []);
+	assert.deepEqual(h.guards(), [], "and the child, which the host never made, is not guarded any more");
 	assert.match((await h.call({ action: "list" })).content[0].text, /No subagents/);
 });
 
@@ -318,31 +384,80 @@ test("TUI: when herdr agent start fails the tab is closed and no child is left b
 	assert.deepEqual(h.calls().map((call) => call.slice(0, 3)).slice(1), [["herdr", "agent", "start"], ["herdr", "tab", "close"]]);
 	assert.deepEqual(h.calls().at(-1), ["herdr", "tab", "close", "w1:t-review"]);
 	assert.deepEqual(h.sessionDirs(), []);
-	assert.deepEqual(h.stateFiles(), []);
+	assert.deepEqual(h.guards(), []);
 });
 
 // The rollback closes the tab through the same cleanup the child's end uses, which never throws and tolerates a tab that is gone.
-for (const [label, close] of [
-	["is already gone", { code: 1, stderr: '{"error":{"code":"tab_not_found"}}' }],
-	["cannot be closed", { code: 1, stderr: "server busy\n" }],
-] as const) {
-	test(`TUI: a tab that ${label} when a failed agent start is rolled back does not hide the start error`, async (t) => {
-		const h = harness(t, "tui");
-		h.hosts.respond("herdr agent start", { code: 1, stderr: '{"error":{"code":"agent_not_ready"}}' });
-		h.hosts.respond("herdr tab close", close);
-		await assert.rejects(h.call(startParams), /herdr agent start failed: .*agent_not_ready/);
-		assert.deepEqual(h.calls().at(-1), ["herdr", "tab", "close", "w1:t-review"]);
-		assert.deepEqual(h.stateFiles(), []);
-	});
+test("TUI: a tab that is already gone when a failed agent start is rolled back does not hide the start error", async (t) => {
+	const h = harness(t, "tui");
+	h.hosts.respond("herdr agent start", { code: 1, stderr: '{"error":{"code":"agent_not_ready"}}' });
+	h.hosts.respond("herdr tab close", { code: 1, stderr: '{"error":{"code":"tab_not_found"}}' });
+	await assert.rejects(h.call(startParams), (error: Error) => /herdr agent start failed: .*agent_not_ready/.test(error.message) && !/guardian/.test(error.message));
+	assert.deepEqual(h.calls().at(-1), ["herdr", "tab", "close", "w1:t-review"]);
+	assert.deepEqual(h.guards(), [], "nothing is left to remove");
+});
 
-	test(`TUI: a tab that ${label} when an unusable tab answer is rolled back does not hide the start error`, async (t) => {
-		const h = harness(t, "tui");
-		h.hosts.respond("herdr tab create", { stdout: JSON.stringify({ result: { tab: { tab_id: "w1:t-review" } } }) });
-		h.hosts.respond("herdr tab close", close);
-		await assert.rejects(h.call(startParams), /herdr tab create returned no tab and pane ids/);
-		assert.deepEqual(h.calls().slice(1), [["herdr", "tab", "close", "w1:t-review"]]);
-	});
-}
+test("TUI: a tab that is already gone when an unusable tab answer is rolled back does not hide the start error", async (t) => {
+	const h = harness(t, "tui");
+	h.hosts.respond("herdr tab create", { stdout: JSON.stringify({ result: { tab: { tab_id: "w1:t-review" } } }) });
+	h.hosts.respond("herdr tab close", { code: 1, stderr: '{"error":{"code":"tab_not_found"}}' });
+	await assert.rejects(h.call(startParams), /herdr tab create returned no tab and pane ids/);
+	assert.deepEqual(h.calls().slice(1), [["herdr", "tab", "close", "w1:t-review"]]);
+	assert.deepEqual(h.guards(), []);
+});
+
+const closes = (h: Harness) => h.calls().filter((call) => call[2] === "close").length;
+const busy = { code: 1, stderr: "server busy\n" };
+
+test("TUI: a tab that cannot be closed when a failed agent start is rolled back stays guarded, and the guardian closes it once the host lets it", async (t) => {
+	const h = harness(t, "tui");
+	h.hosts.respond("herdr agent start", { code: 1, stderr: '{"error":{"code":"agent_not_ready"}}' });
+	h.hosts.respond("herdr tab close", [busy, busy, {}]);
+
+	await assert.rejects(h.call(startParams), /herdr agent start failed: .*agent_not_ready[\s\S]*a guardian keeps trying to remove it[\s\S]*herdr tab close failed: server busy/);
+	assert.equal(h.guards().length, 1, "what the rollback could not remove is still tracked");
+	assert.match((await h.call({ action: "list" })).content[0].text, /No subagents/, "though it is no child of the session");
+
+	await until(() => closes(h) === 3, 30_000);
+	await until(() => h.guards().length === 0);
+	assert.deepEqual(h.sessionDirs(), []);
+});
+
+test("TUI: a tab that cannot be closed when an unusable tab answer is rolled back is guarded and closed the same way", async (t) => {
+	const h = harness(t, "tui");
+	h.hosts.respond("herdr tab create", { stdout: JSON.stringify({ result: { tab: { tab_id: "w1:t-review" } } }) });
+	h.hosts.respond("herdr tab close", [busy, {}]);
+
+	await assert.rejects(h.call(startParams), /herdr tab create returned no tab and pane ids[\s\S]*a guardian keeps trying to remove it[\s\S]*server busy/);
+
+	await until(() => closes(h) === 2, 30_000);
+	assert.deepEqual(h.calls().filter((call) => call[2] === "close"), [["herdr", "tab", "close", "w1:t-review"], ["herdr", "tab", "close", "w1:t-review"]]);
+	await until(() => h.guards().length === 0);
+});
+
+test("TUI: an outlive child whose failed start could not be rolled back is guarded too, since nobody asked for what is left", async (t) => {
+	const h = harness(t, "tui");
+	h.hosts.respond("herdr agent start", { code: 1, stderr: '{"error":{"code":"agent_not_ready"}}' });
+	h.hosts.respond("herdr tab close", [busy, {}]);
+
+	await assert.rejects(h.call({ ...startParams, outlive: true }), /a guardian keeps trying to remove it/);
+
+	await until(() => closes(h) === 2, 30_000);
+	await until(() => h.guards().length === 0);
+});
+
+test("App: a terminal that cannot be removed when a start with no address is rolled back stays guarded, and the guardian removes it by name", async (t) => {
+	const h = harness(t, "app");
+	h.hosts.respond("hc run", { stdout: "started" });
+	h.hosts.respond("hc rm", [{ code: 1, stderr: "the terminal is still running\n" }, {}]);
+
+	await assert.rejects(h.call(startParams), /hc run returned no address: started[\s\S]*a guardian keeps trying to remove it[\s\S]*hc rm failed: the terminal is still running/);
+	const hostName = h.calls()[0][h.calls()[0].indexOf("--name") + 1];
+	assert.deepEqual(h.guards(), [hostName]);
+
+	await until(() => h.guards().length === 0);
+	assert.deepEqual(h.calls().slice(1), [["hc", "kill", hostName], ["hc", "rm", hostName], ["hc", "kill", hostName], ["hc", "rm", hostName]]);
+});
 
 /** What herdr says while the new tab's shell is not ready yet. */
 const paneBusy = (attempt: number) => ({
@@ -363,7 +478,7 @@ test("TUI: a pane whose shell is not ready is asked again, and the child starts 
 		["herdr", "agent", "prompt"],
 	]);
 	assert.equal(child.status, "pending");
-	assert.equal(h.stateFiles().length, 1, "the child is on the watcher's list");
+	assert.equal(h.guards().length, 1, "the child is guarded");
 });
 
 test("TUI: a pane that stays busy fails the start with the last error, and the tab is closed", async (t) => {
@@ -373,7 +488,7 @@ test("TUI: a pane that stays busy fails the start with the last error, and the t
 	assert.equal(startCalls(h), 5, "five attempts and no more");
 	assert.deepEqual(h.calls().at(-1), ["herdr", "tab", "close", "w1:t-review"]);
 	assert.deepEqual(h.sessionDirs(), []);
-	assert.deepEqual(h.stateFiles(), []);
+	assert.deepEqual(h.guards(), []);
 	assert.match((await h.call({ action: "list" })).content[0].text, /No subagents/);
 });
 
@@ -401,7 +516,7 @@ test("TUI: an abort while the pane is busy ends the wait, starts nothing more, a
 	await aborted;
 	assert.equal(startCalls(h), 1);
 	assert.deepEqual(h.calls().at(-1), ["herdr", "tab", "close", "w1:t-review"]);
-	assert.deepEqual(h.stateFiles(), []);
+	assert.deepEqual(h.guards(), []);
 });
 
 test("TUI: when the prompt fails the tab is closed too", async (t) => {
@@ -424,16 +539,3 @@ for (const [label, answer, closed] of [
 		assert.deepEqual(h.calls().slice(1), closed);
 	});
 }
-
-test("a child that is still starting is not on the watcher's list until the host has made it", async (t) => {
-	const h = harness(t, "app");
-	const gate = h.hosts.gate("slow");
-	h.hosts.respond("hc run|slow", { gate, stdout: '{"address":"t-slow"}' });
-	const slow = h.call({ ...startParams, name: "slow" });
-	await until(() => h.calls().length === 1);
-	await h.call({ ...startParams, name: "fast" });
-	assert.deepEqual((await h.endedByWatcher()).map((call) => call.join(" ")), ["hc kill t-fast", "hc rm t-fast"], "only the child the host has made is on the list");
-	h.hosts.open(gate);
-	await slow;
-	assert.deepEqual((await h.endedByWatcher()).map((call) => call.join(" ")).sort(), ["hc kill t-fast", "hc kill t-slow", "hc rm t-fast", "hc rm t-slow"]);
-});

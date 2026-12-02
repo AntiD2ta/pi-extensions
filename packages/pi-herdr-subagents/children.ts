@@ -1,3 +1,4 @@
+import type { Verdict } from "./acceptance.ts";
 import type { ChildRef } from "./host.ts";
 import { isRecord, isStringArray } from "./util.ts";
 
@@ -31,9 +32,22 @@ export interface Child extends ChildRef {
 	hostNote?: string;
 }
 
+/**
+ * What the parent is to be told about one round of a child, kept in the session until the parent's transcript has it: the
+ * result, or the failure with the words only the host had, cut to what a message can show. It outlives the child.
+ */
+export interface Report {
+	round: number;
+	/** How many messages the child was sent after its task. `verdict.steering` holds the last few. */
+	steered: number;
+	verdict: Verdict;
+}
+
 export interface ChildEntry {
-	event: "start" | "steer" | "result" | "notice" | "stop";
+	event: "start" | "steer" | "result" | "notice" | "report" | "stop";
 	child: Child;
+	/** A report to keep until it is delivered, or `null` to take back one that was never sent. Left out when nothing changes. */
+	report?: Report | null;
 }
 
 const text = (value: unknown) => (typeof value === "string" ? value : undefined);
@@ -89,4 +103,25 @@ export function restoreChildren(entries: readonly unknown[]): Child[] {
 		if (child) children.set(child.sessionDir, child);
 	}
 	return [...children.values()];
+}
+
+/** The extension wrote it, and cut it then, so its fields are taken as they are. */
+function isVerdict(value: unknown): value is Verdict {
+	return isRecord(value) && (value.status === "complete" || value.status === "failed") && Array.isArray(value.steering);
+}
+
+/** The report each child is still to be told, by session dir: the last one kept, unless a later entry took it back. */
+export function restoreReports(entries: readonly unknown[]): Map<string, Report> {
+	const reports = new Map<string, Report>();
+	for (const entry of entries) {
+		if (!isRecord(entry) || entry.type !== "custom" || entry.customType !== CHILD_ENTRY || !isRecord(entry.data) || !isRecord(entry.data.child)) continue;
+		const { report } = entry.data;
+		const dir = entry.data.child.sessionDir;
+		if (typeof dir !== "string" || report === undefined) continue;
+		if (report === null) reports.delete(dir);
+		else if (isRecord(report) && typeof report.round === "number" && typeof report.steered === "number" && isVerdict(report.verdict)) {
+			reports.set(dir, { round: report.round, steered: report.steered, verdict: report.verdict });
+		}
+	}
+	return reports;
 }
