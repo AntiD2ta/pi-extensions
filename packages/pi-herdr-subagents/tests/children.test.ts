@@ -5,9 +5,10 @@ import { CHILD_ENTRY, type Child, restoreChildren } from "../children.ts";
 
 const child = (overrides: Partial<Child> & { name: string }): Child => ({
 	host: "app",
+	hostName: `${overrides.name}-1a2b3c`,
 	address: `t-${overrides.name}`,
 	cwd: "/work",
-	sessionDir: "/tmp/session",
+	sessionDir: `/agent/subagents/s1/${overrides.name}-AbCdEf`,
 	outlive: false,
 	tools: ["read"],
 	status: "pending",
@@ -18,6 +19,30 @@ const child = (overrides: Partial<Child> & { name: string }): Child => ({
 });
 
 const entry = (event: string, record: unknown) => ({ type: "custom", customType: CHILD_ENTRY, data: { event, child: record } });
+
+test("children are told apart by their session dir, so two with one name both come back", () => {
+	const restored = restoreChildren([
+		entry("start", child({ name: "review", sessionDir: "/agent/subagents/s1/review-first" })),
+		entry("stop", child({ name: "review", sessionDir: "/agent/subagents/s1/review-first", status: "stopped" })),
+		entry("start", child({ name: "review", sessionDir: "/agent/subagents/s1/review-second" })),
+	]);
+	assert.deepEqual(restored.map((record) => [record.sessionDir, record.status]), [
+		["/agent/subagents/s1/review-first", "stopped"],
+		["/agent/subagents/s1/review-second", "pending"],
+	]);
+});
+
+test("the host name, the owning session and the time of the last steer come back", () => {
+	const [restored] = restoreChildren([entry("steer", child({ name: "a", session: "s1", steerAt: 1234, steers: ["more"], round: 1 }))]);
+	assert.deepEqual([restored.hostName, restored.session, restored.steerAt], ["a-1a2b3c", "s1", 1234]);
+});
+
+test("a record from before host names were unique falls back to the model's name", () => {
+	const { hostName: _hostName, ...legacy } = child({ name: "old" });
+	const [restored] = restoreChildren([entry("start", legacy)]);
+	assert.equal(restored.hostName, "old");
+	assert.equal(restored.session, undefined);
+});
 
 test("the last snapshot of each child wins, in the order the entries were appended", () => {
 	const restored = restoreChildren([

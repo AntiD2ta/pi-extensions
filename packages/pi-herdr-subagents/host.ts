@@ -8,7 +8,10 @@ export type Host = "tui" | "app";
 /** What it takes to find a child again and clean it up. */
 export interface ChildRef {
 	host: Host;
+	/** The name the model gave it, which the TUI tab shows. */
 	name: string;
+	/** The name the host knows it by: the model's name and a random suffix, so no other child's name matches it. */
+	hostName: string;
 	/** App terminal address. */
 	address?: string;
 	/** TUI tab and pane ids. */
@@ -31,8 +34,10 @@ interface ExecOptions {
 
 interface StartInput {
 	name: string;
+	hostName: string;
 	cwd: string;
 	piArgs: string[];
+	/** The text to type into the child as its task. */
 	task: string;
 	outlive: boolean;
 	/** The TUI's pause before it asks again to start an agent in a pane whose shell is not ready. */
@@ -61,12 +66,17 @@ export interface HostOps {
 	 * Why the host no longer has the child, when it says so. Undefined when it still has it, and when the host says
 	 * nothing sure: a command that could not run or failed for another reason.
 	 */
-	gone(child: ChildRef): Promise<string | undefined>;
+	gone(child: ChildRef, signal?: AbortSignal): Promise<string | undefined>;
 	/** The host can wait for a stopped child to work again, so a stopped child needs no polling. */
 	canWaitForWork: boolean;
 	/** Wait until the child stops working, or, with `forWork`, until it starts working again. */
 	wait(child: ChildRef, timeoutSec: number, signal?: AbortSignal, forWork?: boolean): Promise<HostWait>;
 	steer(child: ChildRef, message: string): Promise<void>;
+	/**
+	 * End the child, unless the host already says it is gone, and remove what the host holds for it. What was
+	 * already done is no problem. Returns what went wrong, which is empty once the child is removed. Never throws.
+	 */
+	cleanup(child: ChildRef, gone?: boolean): Promise<string[]>;
 }
 
 const AGENT_START_TIMEOUT_MS = 120_000;
@@ -107,9 +117,6 @@ export function exec(command: string, args: string[], options: ExecOptions = {})
 const hc = (args: string[], options?: ExecOptions) => exec("hc", args, options);
 const herdr = (args: string[], options?: ExecOptions) => exec(process.env.HERDR_BIN_PATH || "herdr", args, options);
 
-/** Text that starts with a dash would read as an option. */
-const literal = (text: string) => (text.startsWith("-") ? ["--", text] : [text]);
-
 function parseJson(text: string): unknown {
 	try {
 		return JSON.parse(text);
@@ -122,27 +129,17 @@ function field(value: unknown, ...path: string[]): unknown {
 	return path.reduce<unknown>((current, key) => (isRecord(current) ? current[key] : undefined), value);
 }
 
-const STATUSES = ["idle", "working", "blocked", "done", "error", "unknown"];
+/** hc reports a status as `status`, or as `status.state`. */
+function hcStatus(answer: unknown): string | undefined {
+	const status = field(answer, "status");
+	const state = typeof status === "string" ? status : field(status, "state");
+	return typeof state === "string" ? state : undefined;
+}
 
-/** The first agent status in a host's JSON answer, wherever it sits. */
-function findStatus(value: unknown): string | undefined {
-	if (Array.isArray(value)) {
-		for (const item of value) {
-			const found = findStatus(item);
-			if (found) return found;
-		}
-		return undefined;
-	}
-	if (!isRecord(value)) return undefined;
-	for (const key of ["status", "agent_status", "state"]) {
-		const candidate = value[key];
-		if (typeof candidate === "string" && STATUSES.includes(candidate.toLowerCase())) return candidate.toLowerCase();
-	}
-	for (const inner of Object.values(value)) {
-		const found = findStatus(inner);
-		if (found) return found;
-	}
-	return undefined;
+/** herdr reports an agent's status at `result.agent.agent_status`. */
+function herdrStatus(answer: unknown): string | undefined {
+	const status = field(answer, "result", "agent", "agent_status");
+	return typeof status === "string" ? status : undefined;
 }
 
 /** How hc says the terminal's program ended. */
@@ -164,24 +161,34 @@ function failure(what: string, result: ExecResult): Error {
 /** Whether a command failed because what it names does not exist: hc exits 3 for that. A command that succeeded says no. */
 const isMissing = ({ code, stderr, stdout }: ExecResult) => code !== 0 && (code === 3 || /not[ _-]?found/i.test(`${stderr}\n${stdout}`));
 
-/** herdr says agent_pane_busy while a new pane's shell is not ready. A start that succeeded is never asked again. */
-const isPaneBusy = ({ code, stderr, stdout }: ExecResult) => code !== 0 && /agent_pane_busy/.test(`${stderr}\n${stdout}`);
+/** Run the cleanup commands in order. A command that finds nothing to clean is no problem. */
+async function runCleanup(steps: Array<[string, () => Promise<ExecResult>]>): Promise<string[]> {
+	const warnings: string[] = [];
+	for (const [what, step] of steps) {
+		const done = await step();
+		if (done.code !== 0 && !isMissing(done)) warnings.push(failure(what, done).message);
+	}
+	return warnings;
+}
+
+/** An App child is found by its terminal address. Only a start that got no address falls back to its name. */
+const terminal = (child: ChildRef) => child.address ?? child.hostName;
 
 const appOps: HostOps = {
-	async start({ name, cwd, piArgs, task, outlive, onCreated }) {
-		const result = await hc(["run", "--bg", "--json", "--name", name, "--cwd", cwd, "--no-notify", ...(outlive ? ["--outlive-parent"] : []), "--", "pi", ...piArgs, ...literal(task)]);
+	async start({ name, hostName, cwd, piArgs, task, outlive, onCreated }) {
+		const result = await hc(["run", "--bg", "--json", "--name", hostName, "--cwd", cwd, "--no-notify", ...(outlive ? ["--outlive-parent"] : []), "--", "pi", ...piArgs, task]);
 		if (result.code !== 0) throw failure("hc run", result);
 		const address = field(parseJson(result.stdout), "address");
 		if (typeof address !== "string") {
 			// Nothing came back to find it by, so end and remove whatever may have started under its name.
-			await cleanupChild({ host: "app", name });
+			await appOps.cleanup({ host: "app", name, hostName });
 			throw new Error(`hc run returned no address: ${result.stdout.trim()}`);
 		}
-		onCreated({ host: "app", name, address });
+		onCreated({ host: "app", name, hostName, address });
 	},
 
-	async gone(child) {
-		const result = await hc(["get", child.address ?? child.name, "--json"], { timeoutMs: PROBE_TIMEOUT_MS });
+	async gone(child, signal) {
+		const result = await hc(["get", terminal(child), "--json"], { timeoutMs: PROBE_TIMEOUT_MS, signal });
 		if (result.code === 0) {
 			const state = field(parseJson(result.stdout), "state");
 			return typeof state === "string" && state !== "live" ? `the terminal is ${state}` : undefined;
@@ -193,23 +200,31 @@ const appOps: HostOps = {
 	canWaitForWork: false,
 
 	async wait(child, timeoutSec, signal) {
-		const result = await hc(["wait", child.name, "--json", "--timeout", String(timeoutSec)], { signal });
+		const result = await hc(["wait", terminal(child), "--json", "--timeout", String(timeoutSec)], { signal });
 		const answer = parseJson(result.stdout);
 		const reason = field(answer, "reason");
 		const status = field(answer, "status");
 		if (typeof reason !== "string" && result.code !== 0) return { timedOut: false, error: failure("hc wait", result).message };
 		const note = [typeof reason === "string" ? `reason ${reason}` : "", typeof status === "string" ? `status ${status}` : ""].filter(Boolean).join(", ");
-		return { timedOut: reason === "timeout", note, status: findStatus(answer), exited: exitOf(answer) };
+		return { timedOut: reason === "timeout", note, status: hcStatus(answer), exited: exitOf(answer) };
 	},
 
 	async steer(child, message) {
-		const result = await hc(["send", child.name, ...literal(message)]);
+		const result = await hc(["send", terminal(child), message]);
 		if (result.code !== 0) throw failure("hc send", result);
+	},
+
+	cleanup(child, gone = false) {
+		const options = { timeoutMs: CLEANUP_TIMEOUT_MS };
+		const steps: Array<[string, () => Promise<ExecResult>]> = [];
+		if (!gone) steps.push(["hc kill", () => hc(["kill", terminal(child)], options)]);
+		steps.push(["hc rm", () => hc(["rm", terminal(child)], options)]);
+		return runCleanup(steps);
 	},
 };
 
 const tuiOps: HostOps = {
-	async start({ name, cwd, piArgs, task, retryMs, signal, onCreated }) {
+	async start({ name, hostName, cwd, piArgs, task, retryMs, signal, onCreated }) {
 		const workspace = process.env.HERDR_WORKSPACE_ID;
 		const tab = await herdr(["tab", "create", ...(workspace ? ["--workspace", workspace] : []), "--cwd", cwd, "--label", name, "--no-focus"]);
 		if (tab.code !== 0) throw failure("herdr tab create", tab);
@@ -217,18 +232,21 @@ const tuiOps: HostOps = {
 		const tabId = field(created, "result", "tab", "tab_id");
 		const paneId = field(created, "result", "root_pane", "pane_id");
 		if (typeof tabId !== "string" || typeof paneId !== "string") {
+			// A tab that was made and cannot be used is closed, whatever else the answer lacks.
+			if (typeof tabId === "string") await herdr(["tab", "close", tabId]);
 			throw new Error(`herdr tab create returned no tab and pane ids: ${tab.stdout.trim()}`);
 		}
-		onCreated({ host: "tui", name, tabId, paneId });
+		onCreated({ host: "tui", name, hostName, tabId, paneId });
 		try {
-			const args = ["agent", "start", name, "--kind", "pi", "--pane", paneId, "--timeout", String(AGENT_START_TIMEOUT_MS), "--", ...piArgs];
+			const args = ["agent", "start", hostName, "--kind", "pi", "--pane", paneId, "--timeout", String(AGENT_START_TIMEOUT_MS), "--", ...piArgs];
 			let started = await herdr(args, { signal });
-			for (let attempt = 1; attempt < AGENT_START_ATTEMPTS && isPaneBusy(started); attempt++) {
+			// herdr says agent_pane_busy while a new pane's shell is not ready. A start that succeeded is never asked again.
+			for (let attempt = 1; attempt < AGENT_START_ATTEMPTS && started.code !== 0 && /agent_pane_busy/.test(`${started.stderr}\n${started.stdout}`); attempt++) {
 				await sleep(retryMs, undefined, { signal });
 				started = await herdr(args, { signal });
 			}
 			if (started.code !== 0) throw failure("herdr agent start", started);
-			const prompted = await herdr(["agent", "prompt", name, ...literal(task)]);
+			const prompted = await herdr(["agent", "prompt", hostName, task]);
 			if (prompted.code !== 0) throw failure("herdr agent prompt", prompted);
 		} catch (error) {
 			await herdr(["tab", "close", tabId]);
@@ -236,8 +254,8 @@ const tuiOps: HostOps = {
 		}
 	},
 
-	async gone(child) {
-		const result = await herdr(["agent", "get", child.name], { timeoutMs: PROBE_TIMEOUT_MS });
+	async gone(child, signal) {
+		const result = await herdr(["agent", "get", child.hostName], { timeoutMs: PROBE_TIMEOUT_MS, signal });
 		return isMissing(result) ? said(result) : undefined;
 	},
 
@@ -245,41 +263,29 @@ const tuiOps: HostOps = {
 
 	async wait(child, timeoutSec, signal, forWork = false) {
 		const result = await herdr(
-			["agent", "wait", child.name, ...(forWork ? ["--until", "working"] : []), "--timeout", String(Math.round(timeoutSec * 1000))],
+			["agent", "wait", child.hostName, ...(forWork ? ["--until", "working"] : []), "--timeout", String(Math.round(timeoutSec * 1000))],
 			{ signal },
 		);
-		if (result.code === 0) return { timedOut: false, note: result.stdout.trim(), status: findStatus(parseJson(result.stdout)) };
+		if (result.code === 0) return { timedOut: false, note: result.stdout.trim(), status: herdrStatus(parseJson(result.stdout)) };
 		if (/time[d _-]*out/i.test(`${result.stdout}\n${result.stderr}`)) return { timedOut: true };
 		return { timedOut: false, error: failure("herdr agent wait", result).message };
 	},
 
 	async steer(child, message) {
-		const result = await herdr(["agent", "prompt", child.name, ...literal(message)]);
+		const result = await herdr(["agent", "prompt", child.hostName, message]);
 		if (result.code !== 0) throw failure("herdr agent prompt", result);
+	},
+
+	cleanup(child, gone = false) {
+		const options = { timeoutMs: CLEANUP_TIMEOUT_MS };
+		const { tabId } = child;
+		const steps: Array<[string, () => Promise<ExecResult>]> = [];
+		if (!gone) steps.push(["herdr agent send-keys", () => herdr(["agent", "send-keys", child.hostName, "ctrl+d"], options)]);
+		if (tabId) steps.push(["herdr tab close", () => herdr(["tab", "close", tabId], options)]);
+		return runCleanup(steps);
 	},
 };
 
 export function hostOps(host: Host): HostOps {
 	return host === "app" ? appOps : tuiOps;
-}
-
-/**
- * End a child and remove what the host holds for it. A child the host says is gone is not asked to end, and a
- * record that is already removed is no problem. Returns what went wrong; never throws.
- */
-export async function cleanupChild(child: ChildRef, gone = false): Promise<string[]> {
-	const warnings: string[] = [];
-	const run = async (what: string, result: Promise<ExecResult>, removal = false) => {
-		const done = await result;
-		if (done.code !== 0 && !(removal && isMissing(done))) warnings.push(failure(what, done).message);
-	};
-	const options = { timeoutMs: CLEANUP_TIMEOUT_MS };
-	if (child.host === "app") {
-		if (!gone) await run("hc kill", hc(["kill", child.name], options));
-		await run("hc rm", hc(["rm", child.address ?? child.name], options), true);
-	} else {
-		if (!gone) await run("herdr agent send-keys", herdr(["agent", "send-keys", child.name, "ctrl+d"], options));
-		if (child.tabId) await run("herdr tab close", herdr(["tab", "close", child.tabId], options), true);
-	}
-	return warnings;
 }

@@ -1,12 +1,19 @@
-import { execFileSync } from "node:child_process";
-import { mkdirSync, readdirSync, readFileSync } from "node:fs";
+import { execFileSync, spawn } from "node:child_process";
+import { mkdirSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import type { TestContext } from "node:test";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 import { CHILD_ENTRY, type Child } from "../children.ts";
-import extension, { type Delivered, type Details, type Timing } from "../index.ts";
+import extension, { type Delivered, type Details, REPORT_INTRO, type Timing } from "../index.ts";
+import { watch } from "../watcher.ts";
 import { type FakeHosts, installFakeHosts, setEnv, tempDir, touch, useProfiles } from "./support.ts";
+
+/** What a report starts with: it says once that what follows is a child's output. */
+export const intro = REPORT_INTRO;
+
+/** A child's reply as a report shows it, in its fence. */
+export const fenced = (name: string, text: string) => `<subagent-output name="${name}">\n${text}\n</subagent-output>`;
 
 export interface ToolResult {
 	content: Array<{ type: "text"; text: string }>;
@@ -80,6 +87,10 @@ export interface Runtime {
 	tool: RegisteredTool | undefined;
 	/** Messages this runtime sent to the parent. */
 	sent: Sent[];
+	/** Hold messages as Pi's queue does while the parent is busy: they land only when `land` says so. */
+	hold: boolean;
+	/** Land a sent message in the parent's transcript, as Pi does when it takes the message from its queue. */
+	land(index?: number): void;
 	call(params: Record<string, unknown>, signal?: AbortSignal): Promise<ToolResult>;
 	/** Fire `session_start` the way Pi does. */
 	start(reason?: StartReason): Promise<void>;
@@ -90,7 +101,7 @@ export interface Runtime {
 export interface Harness extends Runtime {
 	/** Working directory handed to the tool. */
 	cwd: string;
-	/** Temp root that holds the watcher's state file (TMPDIR). */
+	/** Temp root (TMPDIR). */
 	tmp: string;
 	/** The agent dir: it holds the profile file, and the children's session dirs under `subagents/<parent session id>/`. */
 	agentDir: string;
@@ -113,8 +124,8 @@ export interface Harness extends Runtime {
 	sessionDirs(): string[];
 	/** Files the extension keeps for its watcher. */
 	stateFiles(): string[];
-	/** The state file's children, or undefined when there is no state file. */
-	watched(): Array<Record<string, string>> | undefined;
+	/** What the watcher would ask of the host if the parent were gone now, given the list it holds. */
+	endedByWatcher(): Promise<string[][]>;
 	/** Process ids of the watchers running for a state file. */
 	watcherProcesses(stateFile: string): number[];
 }
@@ -157,6 +168,16 @@ export function harness(t: TestContext, host: HostName, options: { timing?: Part
 		let tool: RegisteredTool | undefined;
 		const handlers = new Map<string, (event: unknown, ctx: unknown) => Promise<void> | void>();
 		const sent: Sent[] = [];
+		const landed = new Set<number>();
+		const state = { hold: false };
+		const ctx = { cwd, sessionManager: { getEntries: () => target.entries, getSessionId: () => target.id } };
+		const land = (index = sent.length - 1) => {
+			const { message } = sent[index];
+			if (landed.has(index)) return;
+			landed.add(index);
+			target.entries.push({ type: "custom_message", id: `message-${target.entries.length}`, customType: message.customType, content: message.content, display: message.display, details: message.details });
+			handlers.get("message_end")?.({ type: "message_end", message: { role: "custom", ...message, timestamp: Date.now() } }, ctx);
+		};
 		const pi = {
 			registerTool(registered: RegisteredTool) {
 				tool = registered;
@@ -166,6 +187,7 @@ export function harness(t: TestContext, host: HostName, options: { timing?: Part
 			},
 			sendMessage(message: Sent["message"], sendOptions: Sent["options"]) {
 				sent.push({ message, options: sendOptions });
+				if (!state.hold) land();
 			},
 			appendEntry(customType: string, data: unknown) {
 				// Like Pi's session manager, keep the object itself: a later change to it shows in the entry.
@@ -173,12 +195,18 @@ export function harness(t: TestContext, host: HostName, options: { timing?: Part
 			},
 		};
 		extension(pi as unknown as ExtensionAPI, { ...(options.realTiming ? {} : testTiming), ...options.timing, ...loadOptions.timing });
-		const ctx = { cwd, sessionManager: { getEntries: () => target.entries, getSessionId: () => target.id } };
 		const runtime: Runtime = {
 			get tool() {
 				return tool;
 			},
 			sent,
+			get hold() {
+				return state.hold;
+			},
+			set hold(value: boolean) {
+				state.hold = value;
+			},
+			land,
 			call: async (params, signal) => {
 				if (!tool) throw new Error("the extension registered no tool");
 				return tool.execute("call-1", params, signal, undefined, ctx);
@@ -202,15 +230,22 @@ export function harness(t: TestContext, host: HostName, options: { timing?: Part
 			return [];
 		}
 	};
-	const packageTmp = join(tmp, "pi-herdr-subagents");
-	const stateFiles = () => names(packageTmp).filter((name) => name.startsWith("watch-")).map((name) => join(packageTmp, name));
 	const sessionsRoot = join(agentDir, "subagents");
+	const watchDir = join(sessionsRoot, ".watch");
+	const stateFiles = () => names(watchDir).filter((name) => name.startsWith("watch-") && name.endsWith(".json")).map((name) => join(watchDir, name));
 	const first = load();
 	return {
 		get tool() {
 			return first.tool;
 		},
 		sent: first.sent,
+		get hold() {
+			return first.hold;
+		},
+		set hold(value: boolean) {
+			first.hold = value;
+		},
+		land: first.land,
 		call: first.call,
 		start: first.start,
 		shutdown: first.shutdown,
@@ -226,11 +261,18 @@ export function harness(t: TestContext, host: HostName, options: { timing?: Part
 		waitPids: () => hosts.pids().filter((_pid, index) => isWait(hosts.calls()[index])),
 		waitTimes: () => hosts.times().filter((_time, index) => isWait(hosts.calls()[index])),
 		probes: () => hosts.calls().filter(isProbe),
-		sessionDirs: () => names(sessionsRoot).flatMap((parent) => names(join(sessionsRoot, parent)).map((child) => join(sessionsRoot, parent, child))),
+		sessionDirs: () =>
+			names(sessionsRoot)
+				.filter((parent) => parent !== ".watch")
+				.flatMap((parent) => names(join(sessionsRoot, parent)).map((child) => join(sessionsRoot, parent, child))),
 		stateFiles,
-		watched: () => {
+		endedByWatcher: async () => {
 			const [file] = stateFiles();
-			return file ? (JSON.parse(readFileSync(file, "utf8")) as { children: Array<Record<string, string>> }).children : undefined;
+			const parent = spawn(process.execPath, ["-e", ""], { stdio: "ignore" });
+			await new Promise((resolve) => parent.once("exit", resolve));
+			const before = hosts.calls().filter((call) => !isWait(call) && !isProbe(call)).length;
+			await watch(parent.pid ?? 0, file, undefined, 5);
+			return hosts.calls().filter((call) => !isWait(call) && !isProbe(call)).slice(before);
 		},
 		watcherProcesses: (stateFile) => {
 			// Match the watcher's own command line, not a shell that merely mentions the path.

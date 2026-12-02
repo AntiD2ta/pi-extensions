@@ -26,13 +26,13 @@ test("when the parent is killed outright, the detached watcher ends its non-outl
 	const h = harness(t, "app");
 	const { parent, exited } = await startParent(t);
 	assert.deepEqual(h.calls().map((call) => call.slice(0, 2)), [["hc", "run"]]);
-	assert.equal(h.watched()?.length, 1, "the parent left its child on the watcher's list");
+	assert.equal(h.stateFiles().length, 1, "the parent left its child on the watcher's list");
 
 	parent.kill("SIGKILL");
 	await exited;
 	await until(() => h.calls().some((call) => call[1] === "rm"), 60_000);
 
-	assert.deepEqual(h.calls().slice(1), [["hc", "kill", "orphan"], ["hc", "rm", "t-orphan"]]);
+	assert.deepEqual(h.calls().slice(1), [["hc", "kill", "t-orphan"], ["hc", "rm", "t-orphan"]]);
 	await until(() => h.stateFiles().length === 0);
 });
 
@@ -41,7 +41,7 @@ test("after a clean shutdown the watcher stands down: the parent's exit triggers
 	const { exited } = await startParent(t, "clean");
 	await exited;
 	await sleep(4500);
-	assert.deepEqual(h.calls().slice(1), [["hc", "kill", "orphan"], ["hc", "rm", "t-orphan"]]);
+	assert.deepEqual(h.calls().slice(1), [["hc", "kill", "t-orphan"], ["hc", "rm", "t-orphan"]]);
 	assert.deepEqual(h.stateFiles(), []);
 });
 
@@ -50,13 +50,13 @@ for (const mode of ["reload", "switch"] as const) {
 		const h = harness(t, "app");
 		const { parent, exited } = await startParent(t, mode);
 		assert.deepEqual(h.calls().slice(1), [], "the reload or switch ended nothing");
-		assert.equal(h.watched()?.length, 1);
+		assert.equal(h.stateFiles().length, 1);
 
 		parent.kill("SIGKILL");
 		await exited;
 		await until(() => h.calls().some((call) => call[1] === "rm"), 60_000);
 
-		assert.deepEqual(h.calls().slice(1), [["hc", "kill", "orphan"], ["hc", "rm", "t-orphan"]]);
+		assert.deepEqual(h.calls().slice(1), [["hc", "kill", "t-orphan"], ["hc", "rm", "t-orphan"]]);
 		await until(() => h.stateFiles().length === 0);
 	});
 }

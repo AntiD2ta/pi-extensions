@@ -3,7 +3,7 @@ import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 
-import { agentDir, buildPiArgs, loadProfileFile, resolvePaths, resolveProfiles, type ProfileFile } from "../profiles.ts";
+import { agentDir, buildPiArgs, capabilityArgs, loadProfileFile, resolvePaths, resolveProfiles, type ProfileFile } from "../profiles.ts";
 import { setEnv, tempDir, touch, useProfiles } from "./support.ts";
 
 const file: ProfileFile = {
@@ -102,6 +102,14 @@ test("pi argv carries the fixed flags, then tools, then extensions, then skills"
 			"--skill", "/s/a",
 		],
 	);
+});
+
+test("Herdr children and T3 instances share one builder for the flags that fix what a child can use", () => {
+	const flags = capabilityArgs(["read", "grep"], ["/e/one.ts", "builtin:codemode"]);
+	assert.deepEqual(flags, ["--tools", "read,grep", "--no-skills", "--no-prompt-templates", "--no-extensions", "-e", "/e/one.ts", "-e", "builtin:codemode"]);
+	const argv = buildPiArgs({ model: "m", thinking: "off", name: "n", sessionDir: "/d", tools: ["read", "grep"], extensions: ["/e/one.ts", "builtin:codemode"], skills: [] });
+	assert.deepEqual(argv.slice(argv.indexOf("--session-dir") + 2), flags);
+	assert.deepEqual(capabilityArgs([], []).slice(0, 1), ["--no-tools"]);
 });
 
 test("an empty tool list becomes --no-tools", () => {

@@ -5,8 +5,8 @@ import test from "node:test";
 import { childOf, harness, startParams } from "./harness.ts";
 import { assistant, toolUse, until, user, writeSession } from "./support.ts";
 
-const appStop = (name: string) => [["hc", "kill", name], ["hc", "rm", `t-${name}`]];
-const tuiStop = (name: string) => [["herdr", "agent", "send-keys", name, "ctrl+d"], ["herdr", "tab", "close", `w1:t-${name}`]];
+const appStop = [["hc", "kill", "t-review"], ["hc", "rm", "t-review"]];
+const tuiStop = (hostName: string) => [["herdr", "agent", "send-keys", hostName, "ctrl+d"], ["herdr", "tab", "close", "w1:t-review"]];
 
 test("App: stop kills the terminal, removes it, and keeps the session dir", async (t) => {
 	const h = harness(t, "app");
@@ -15,7 +15,7 @@ test("App: stop kills the terminal, removes it, and keeps the session dir", asyn
 
 	const result = await h.call({ action: "stop", name: "review" });
 
-	assert.deepEqual(h.calls().slice(before), appStop("review"));
+	assert.deepEqual(h.calls().slice(before), appStop);
 	assert.equal(childOf(result).status, "stopped");
 	assert.ok(existsSync(child.sessionDir), "the session dir holds the result and stays");
 	assert.match(result.content[0].text, /Stopped "review"/);
@@ -24,10 +24,10 @@ test("App: stop kills the terminal, removes it, and keeps the session dir", asyn
 
 test("TUI: stop sends ctrl+d, then closes the tab", async (t) => {
 	const h = harness(t, "tui");
-	await h.call(startParams);
+	const child = childOf(await h.call(startParams));
 	const before = h.calls().length;
 	const result = await h.call({ action: "stop", name: "review" });
-	assert.deepEqual(h.calls().slice(before), tuiStop("review"));
+	assert.deepEqual(h.calls().slice(before), tuiStop(child.hostName));
 	assert.equal(childOf(result).status, "stopped");
 });
 
@@ -59,17 +59,7 @@ test("stop ends an outlive child too, because the parent asked", async (t) => {
 	await h.call({ ...startParams, outlive: true });
 	const before = h.calls().length;
 	await h.call({ action: "stop", name: "review" });
-	assert.deepEqual(h.calls().slice(before), appStop("review"));
-});
-
-test("stop still marks the child stopped when a cleanup command fails, and says what failed", async (t) => {
-	const h = harness(t, "app");
-	await h.call(startParams);
-	h.hosts.respond("hc kill", { code: 1, stderr: "no such terminal\n" });
-	const result = await h.call({ action: "stop", name: "review" });
-	assert.equal(childOf(result).status, "stopped");
-	assert.match(result.content[0].text, /hc kill failed: no such terminal/);
-	assert.deepEqual(h.calls().slice(-1), [["hc", "rm", "t-review"]]);
+	assert.deepEqual(h.calls().slice(before), appStop);
 });
 
 const removal = {
@@ -77,23 +67,56 @@ const removal = {
 	tui: { command: "herdr tab close", missing: { code: 1, stderr: '{"error":{"code":"tab_not_found"}}' }, other: { code: 1, stderr: "server busy\n" } },
 } as const;
 
+const ending = {
+	app: { command: "hc kill", missing: { code: 3, stderr: "not found\n" } },
+	tui: { command: "herdr agent send-keys", missing: { code: 1, stderr: '{"error":{"code":"agent_not_found"}}' } },
+} as const;
+
 for (const host of ["app", "tui"] as const) {
-	test(`${host}: stop is silent about a record the host has already removed`, async (t) => {
+	test(`${host}: stop is silent about a record the host has already removed, and about a child that already ended`, async (t) => {
 		const h = harness(t, host);
 		await h.call(startParams);
 		h.hosts.respond(removal[host].command, removal[host].missing);
+		h.hosts.respond(ending[host].command, ending[host].missing);
 		const result = await h.call({ action: "stop", name: "review" });
 		assert.equal(childOf(result).status, "stopped");
-		assert.doesNotMatch(result.content[0].text, /Cleanup problems/);
+		assert.doesNotMatch(result.content[0].text, /problems|Could not/);
+		assert.equal(result.isError, undefined);
 	});
 
-	test(`${host}: stop reports a removal that failed for another reason`, async (t) => {
+	test(`${host}: a stop whose removal failed does not count: the child stays running and listed, and stop tries again`, async (t) => {
 		const h = harness(t, host);
 		await h.call(startParams);
 		h.hosts.respond(removal[host].command, removal[host].other);
-		const result = await h.call({ action: "stop", name: "review" });
-		assert.equal(childOf(result).status, "stopped");
-		assert.match(result.content[0].text, new RegExp(`Cleanup problems:\\n- ${removal[host].command} failed: `));
+
+		const failed = await h.call({ action: "stop", name: "review" });
+
+		assert.equal(failed.isError, true);
+		assert.match(failed.content[0].text, new RegExp(`Could not stop "review"[\\s\\S]*- ${removal[host].command} failed: `));
+		assert.equal(childOf(failed).status, "pending", "still running");
+		assert.match((await h.call({ action: "list" })).content[0].text, /^- review: pending/);
+		assert.ok((await h.endedByWatcher()).length > 0, "and still on the watcher's list, so a dead parent cannot leave it running");
+
+		// The host is better now.
+		h.hosts.respond(removal[host].command, {});
+		const again = await h.call({ action: "stop", name: "review" });
+		assert.equal(childOf(again).status, "stopped");
+		assert.match((await h.call({ action: "list" })).content[0].text, /No running subagents/);
+		assert.deepEqual(h.stateFiles(), [], "nothing left for the watcher");
+	});
+
+	test(`${host}: a quit whose removal failed leaves the child on the watcher's list for it to finish`, async (t) => {
+		const h = harness(t, host);
+		await h.call(startParams);
+		await h.call({ ...startParams, name: "second" });
+		h.hosts.respond(host === "app" ? "hc rm|second" : "herdr tab close|w1:t-second", removal[host].other);
+
+		await h.shutdown("quit");
+
+		// Only the child that could not be removed is still listed, and the watcher ends it once Pi is gone.
+		const cleaned = await h.endedByWatcher();
+		assert.ok(cleaned.length > 0 && cleaned.every((call) => call.join(" ").includes("second") || call.includes("w1:t-second")), JSON.stringify(cleaned));
+		assert.deepEqual(h.stateFiles(), []);
 	});
 }
 
@@ -140,11 +163,21 @@ test("list names the TUI tab and pane", async (t) => {
 	);
 });
 
-for (const [host, stop] of [["app", appStop], ["tui", tuiStop]] as const) {
+test("list shows at most the last twenty children, and says how many are left out", async (t) => {
+	const h = harness(t, "app");
+	for (let index = 0; index < 22; index++) await h.call({ ...startParams, name: `child${String(index).padStart(2, "0")}` });
+	const listed = (await h.call({ action: "list" })).content[0].text.split("\n");
+	assert.equal(listed.length, 21);
+	assert.match(listed[0], /^- child02:/);
+	assert.match(listed[19], /^- child21:/);
+	assert.equal(listed[20], "(2 older not shown)");
+});
+
+for (const host of ["app", "tui"] as const) {
 	test(`${host}: ending the session cleans up every child except the outlive one`, async (t) => {
 		const h = harness(t, host);
-		await h.call(startParams);
-		await h.call({ ...startParams, name: "second" });
+		const first = childOf(await h.call(startParams));
+		const second = childOf(await h.call({ ...startParams, name: "second" }));
 		await h.call({ ...startParams, name: "keeper", outlive: true });
 		const before = h.calls().length;
 
@@ -152,9 +185,10 @@ for (const [host, stop] of [["app", appStop], ["tui", tuiStop]] as const) {
 
 		const calls = h.calls().slice(before);
 		assert.equal(calls.length, 4, "two commands for each of the two children, none for the outlive one");
-		for (const name of ["review", "second"]) {
-			assert.deepEqual(calls.filter((call) => call.includes(name) || call.some((arg) => arg.endsWith(`-${name}`))), stop(name));
-		}
+		const forChild = (name: string, hostName: string) => calls.filter((call) => call.some((arg) => arg === hostName || arg === `t-${name}` || arg === `w1:t-${name}`));
+		const stop = (name: string, hostName: string) => (host === "app" ? [["hc", "kill", `t-${name}`], ["hc", "rm", `t-${name}`]] : [["herdr", "agent", "send-keys", hostName, "ctrl+d"], ["herdr", "tab", "close", `w1:t-${name}`]]);
+		assert.deepEqual(forChild("review", first.hostName), stop("review", first.hostName));
+		assert.deepEqual(forChild("second", second.hostName), stop("second", second.hostName));
 		assert.deepEqual(h.stateFiles(), []);
 		const listed = (await h.call({ action: "list", all: true })).details.children?.map((child) => [child.name, child.status]);
 		assert.deepEqual(listed, [["review", "stopped"], ["second", "stopped"], ["keeper", "pending"]]);
@@ -171,38 +205,40 @@ for (const [host, stop] of [["app", appStop], ["tui", tuiStop]] as const) {
 	});
 }
 
-test("ending the session survives a cleanup command that fails", async (t) => {
+test("ending the session survives a cleanup command that fails, and the child that could not be ended stays listed", async (t) => {
 	const h = harness(t, "app");
 	await h.call(startParams);
-	h.hosts.respond("hc kill", { code: 1, stderr: "gone" });
+	h.hosts.respond("hc kill", { code: 1, stderr: "the core is restarting" });
 	await h.shutdown();
-	assert.deepEqual(h.calls().slice(-2), appStop("review"));
+	assert.deepEqual(h.calls().slice(-2), appStop);
+	assert.deepEqual((await h.endedByWatcher()).slice(0, 1), [["hc", "kill", "t-review"]], "it is still the watcher's to end");
 });
 
-test("the watcher's state file lists the non-outlive children and follows the child set", async (t) => {
+test("the watcher is given exactly the running children it must end: not the outlive ones, and not the stopped ones", async (t) => {
 	const h = harness(t, "app");
-	assert.equal(h.watched(), undefined, "nothing watched before the first child");
+	assert.deepEqual(h.stateFiles(), [], "nothing is watched before the first child");
 	await h.call({ ...startParams, name: "keeper", outlive: true });
 	assert.deepEqual(h.stateFiles(), [], "an outlive child is never watched");
-
 	await h.call(startParams);
-	assert.deepEqual(h.watched(), [{ host: "app", name: "review", address: "t-review", session: "session-1" }]);
-	const [file] = h.stateFiles();
-
 	await h.call({ ...startParams, name: "second" });
+	const [file] = h.stateFiles();
 	assert.deepEqual(h.stateFiles(), [file], "one state file, and so one watcher, per process");
-	assert.deepEqual(h.watched()?.map((child) => child.name), ["review", "second"]);
-
 	await h.call({ action: "stop", name: "review" });
-	assert.deepEqual(h.watched()?.map((child) => child.name), ["second"]);
-	await h.call({ action: "stop", name: "second" });
-	assert.deepEqual(h.stateFiles(), [], "the state file goes when the last watched child does");
+
+	assert.deepEqual(await h.endedByWatcher(), [["hc", "kill", "t-second"], ["hc", "rm", "t-second"]]);
 });
 
-test("the TUI state file carries the tab and pane to close", async (t) => {
-	const h = harness(t, "tui");
+test("the state file goes when the last watched child does", async (t) => {
+	const h = harness(t, "app");
 	await h.call(startParams);
-	assert.deepEqual(h.watched(), [{ host: "tui", name: "review", tabId: "w1:t-review", paneId: "w1:p-review", session: "session-1" }]);
+	await h.call({ action: "stop", name: "review" });
+	assert.deepEqual(h.stateFiles(), []);
+});
+
+test("TUI: the watcher closes the tab and exits the agent of a child it must end", async (t) => {
+	const h = harness(t, "tui");
+	const child = childOf(await h.call(startParams));
+	assert.deepEqual(await h.endedByWatcher(), tuiStop(child.hostName));
 });
 
 test("a child is on the watcher's list before the TUI agent is ready", async (t) => {
@@ -210,11 +246,11 @@ test("a child is on the watcher's list before the TUI agent is ready", async (t)
 	const gate = h.hosts.gate("start");
 	h.hosts.respond("herdr agent start", { gate });
 	const starting = h.call(startParams);
-	await until(() => h.watched() !== undefined);
-	assert.deepEqual(h.watched()?.map((child) => child.name), ["review"]);
+	await until(() => h.stateFiles().length === 1);
 	assert.ok(!h.calls().some((call) => call[2] === "prompt"), "the task has not been sent yet");
+	assert.deepEqual((await h.endedByWatcher()).map((call) => call[2]), ["send-keys", "close"], "the tab it opened is on the list");
 	h.hosts.open(gate);
-	await starting;
+	await starting.catch(() => undefined);
 });
 
 test("reading a pending result leaves the child watched", async (t) => {
@@ -222,5 +258,5 @@ test("reading a pending result leaves the child watched", async (t) => {
 	const child = childOf(await h.call(startParams));
 	writeSession(child.sessionDir, [user("x"), toolUse()]);
 	await h.call({ action: "result", name: "review" });
-	assert.deepEqual(h.watched()?.map((entry) => entry.name), ["review"]);
+	assert.equal(h.stateFiles().length, 1);
 });

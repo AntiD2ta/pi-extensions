@@ -104,13 +104,16 @@ try { responses = JSON.parse(fs.readFileSync(process.env.FAKE_HOST_RESPONSES, "u
 const flag = (name) => argv[argv.indexOf(name) + 1];
 const words = bin === "hc" ? 1 : 2;
 const command = bin === "hc" ? "hc " + argv[0] : "herdr " + argv[0] + " " + argv[1];
+// The host sees names with a random suffix (review-1a2b3c) and addresses made from them (t-review-1a2b3c). A canned
+// answer is keyed by the plain name, so it also matches those.
+const plain = (arg) => arg.replace(/-[0-9a-f]{6}$/, "").replace(/^t-/, "");
 // The last argument that has an answer wins, so a key ending in working beats one ending in the child name.
-let response = [...argv.slice(words).reverse().map((arg) => command + "|" + arg), command].map((key) => responses[key]).find((found) => found !== undefined);
+let response = [...argv.slice(words).reverse().flatMap((arg) => [command + "|" + arg, command + "|" + plain(arg)]), command].map((key) => responses[key]).find((found) => found !== undefined);
 if (Array.isArray(response)) response = response[Math.min(calls - 1, response.length - 1)];
 if (!response) {
 	response = {};
 	if (command === "hc run") {
-		response.stdout = JSON.stringify({ address: "t-" + flag("--name"), agent: "pi", name: flag("--name"), parent: "t1w", state: "live", turn: 0 });
+		response.stdout = JSON.stringify({ address: "t-" + plain(flag("--name")), agent: "pi", name: flag("--name"), parent: "t1w", state: "live", turn: 0 });
 	} else if (command === "hc get") {
 		response.stdout = JSON.stringify({ address: argv[1], state: "live" });
 	} else if (command === "herdr agent get") {
@@ -213,9 +216,9 @@ export function writeSession(dir: string, entries: Entry[]): string {
 }
 
 /** Poll until the condition holds, or fail after `ms`. The default is long, because a slow machine only costs time. */
-export async function until(condition: () => boolean, ms = 30_000): Promise<void> {
+export async function until(condition: () => boolean | Promise<boolean>, ms = 30_000): Promise<void> {
 	const deadline = Date.now() + ms;
-	while (!condition()) {
+	while (!(await condition())) {
 		if (Date.now() > deadline) throw new Error("condition not met in time");
 		await sleep(20);
 	}

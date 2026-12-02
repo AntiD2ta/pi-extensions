@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
-import { existsSync, rmSync } from "node:fs";
+import { existsSync, rmSync, statSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import test from "node:test";
 
+import { envelope } from "../acceptance.ts";
 import { childOf, type Harness, harness, newSession, startParams } from "./harness.ts";
 import { setEnv, touch, until, user, writeSession } from "./support.ts";
 
@@ -23,9 +24,9 @@ test("App: start runs a background child under the caller and records its addres
 	const child = childOf(result);
 
 	assert.deepEqual(h.calls(), [[
-		"hc", "run", "--bg", "--json", "--name", "review", "--cwd", h.cwd, "--no-notify", "--",
+		"hc", "run", "--bg", "--json", "--name", child.hostName, "--cwd", h.cwd, "--no-notify", "--",
 		"pi", ...piArgs(child.sessionDir, ["-e", h.paths.childExtension]),
-		"Review src/x.ts",
+		envelope("task", "Review src/x.ts"),
 	]]);
 	assert.equal(child.host, "app");
 	assert.equal(child.address, "t-review");
@@ -57,7 +58,8 @@ test("App: the session dir is a fresh dir in the agent dir, named for the child,
 	assert.equal(child.cwd, h.cwd);
 	const second = childOf(await h.call({ ...startParams, name: "other" }));
 	assert.notEqual(second.sessionDir, child.sessionDir);
-	assert.deepEqual(h.stateFiles().map((file) => dirname(file)), [join(h.tmp, "pi-herdr-subagents")], "the watcher's state file stays in the temp dir");
+	assert.deepEqual(h.stateFiles().map((file) => dirname(file)), [join(h.agentDir, "subagents", ".watch")], "the watcher's state file is in a private dir under the agent dir");
+	assert.equal(statSync(join(h.agentDir, "subagents", ".watch")).mode & 0o777, 0o700);
 });
 
 test("each parent session has its own folder of children, and the same name twice gets two dirs", async (t) => {
@@ -96,14 +98,14 @@ test("start hands the child to a background monitor right away", async (t) => {
 	const h = harness(t, "app");
 	await h.call(startParams);
 	await until(() => h.waits().length >= 1);
-	assert.deepEqual(h.waits()[0], ["hc", "wait", "review", "--json", "--timeout", "240"]);
+	assert.deepEqual(h.waits()[0], ["hc", "wait", "t-review", "--json", "--timeout", "240"]);
 });
 
 test("App: outlive adds --outlive-parent", async (t) => {
 	const h = harness(t, "app");
 	const result = await h.call({ ...startParams, outlive: true });
 	assert.equal(childOf(result).outlive, true);
-	assert.deepEqual(h.calls()[0].slice(0, 11), ["hc", "run", "--bg", "--json", "--name", "review", "--cwd", h.cwd, "--no-notify", "--outlive-parent", "--"]);
+	assert.deepEqual(h.calls()[0].slice(0, 11), ["hc", "run", "--bg", "--json", "--name", childOf(result).hostName, "--cwd", h.cwd, "--no-notify", "--outlive-parent", "--"]);
 });
 
 test("extensions load in order: child extensions, profile extensions, then requested ones; skills follow", async (t) => {
@@ -134,11 +136,24 @@ test("empty profiles start a child with no tools", async (t) => {
 	assert.match((await h.call({ action: "list" })).content[0].text, /tools: none/);
 });
 
-test("a task or message that starts with a dash is passed after --", async (t) => {
-	const h = harness(t, "app");
-	await h.call({ ...startParams, task: "- check the list\n- then report" });
-	assert.deepEqual(h.calls()[0].slice(-2), ["--", "- check the list\n- then report"]);
-});
+// Text a child's input would act on if it came first: a bullet or option, a file, a bash command, a slash command.
+const risky = ["- check the list\n- then report", "--help", "@/etc/passwd", "!rm -rf /", "/new"];
+
+for (const task of risky) {
+	test(`App: the task ${JSON.stringify(task)} reaches the child inside the envelope, so it is read as text`, async (t) => {
+		const h = harness(t, "app");
+		await h.call({ ...startParams, task });
+		assert.equal(h.calls()[0].at(-1), `<subagent-task from="parent">${task}</subagent-task>`);
+		assert.notEqual(h.calls()[0].at(-2), "--", "the dash rule is no longer needed");
+	});
+
+	test(`TUI: the task ${JSON.stringify(task)} is typed inside the envelope, so it is not a command`, async (t) => {
+		const h = harness(t, "tui");
+		await h.call({ ...startParams, task });
+		assert.equal(h.calls()[2].at(-1), `<subagent-task from="parent">${task}</subagent-task>`);
+		assert.equal(h.calls()[2].length, 5, "no -- before the text either");
+	});
+}
 
 test("TUI: start opens an unfocused tab, starts pi in its pane, then prompts the task", async (t) => {
 	const h = harness(t, "tui");
@@ -147,8 +162,8 @@ test("TUI: start opens an unfocused tab, starts pi in its pane, then prompts the
 
 	assert.deepEqual(h.calls(), [
 		["herdr", "tab", "create", "--workspace", "w1", "--cwd", h.cwd, "--label", "review", "--no-focus"],
-		["herdr", "agent", "start", "review", "--kind", "pi", "--pane", "w1:p-review", "--timeout", "120000", "--", ...piArgs(child.sessionDir, ["-e", h.paths.childExtension])],
-		["herdr", "agent", "prompt", "review", "Review src/x.ts"],
+		["herdr", "agent", "start", child.hostName, "--kind", "pi", "--pane", "w1:p-review", "--timeout", "120000", "--", ...piArgs(child.sessionDir, ["-e", h.paths.childExtension])],
+		["herdr", "agent", "prompt", child.hostName, envelope("task", "Review src/x.ts")],
 	]);
 	assert.equal(child.host, "tui");
 	assert.equal(child.tabId, "w1:t-review");
@@ -162,12 +177,6 @@ test("TUI: outlive changes nothing on the command line", async (t) => {
 	const child = childOf(await h.call({ ...startParams, outlive: true }));
 	assert.equal(child.outlive, true);
 	assert.equal(h.calls().length, 3);
-});
-
-test("TUI: a dash-leading task is passed after --", async (t) => {
-	const h = harness(t, "tui");
-	await h.call({ ...startParams, task: "-1 is not a flag" });
-	assert.deepEqual(h.calls()[2], ["herdr", "agent", "prompt", "review", "--", "-1 is not a flag"]);
 });
 
 test("TUI: HERDR_BIN_PATH picks the herdr binary and no workspace flag is sent without HERDR_WORKSPACE_ID", async (t) => {
@@ -259,7 +268,9 @@ test("App: an answer without an address kills and removes the possibly started t
 	const h = harness(t, "app");
 	h.hosts.respond("hc run", { stdout: "started" });
 	await assert.rejects(h.call(startParams), /returned no address/);
-	assert.deepEqual(h.calls().slice(1), [["hc", "kill", "review"], ["hc", "rm", "review"]]);
+	const hostName = h.calls()[0][h.calls()[0].indexOf("--name") + 1];
+	assert.match(hostName, /^review-[0-9a-f]{6}$/);
+	assert.deepEqual(h.calls().slice(1), [["hc", "kill", hostName], ["hc", "rm", hostName]]);
 	assert.deepEqual(h.sessionDirs(), []);
 });
 
@@ -269,7 +280,8 @@ test("App: a terminal the cleanup does not find does not hide the start error", 
 	h.hosts.respond("hc kill", { code: 3, stderr: "not found\n" });
 	h.hosts.respond("hc rm", { code: 3, stderr: "not found\n" });
 	await assert.rejects(h.call(startParams), (error: Error) => error.message === "hc run returned no address: started");
-	assert.deepEqual(h.calls().slice(1), [["hc", "kill", "review"], ["hc", "rm", "review"]], "the removal is tried even when the kill found nothing");
+	const hostName = h.calls()[0][h.calls()[0].indexOf("--name") + 1];
+	assert.deepEqual(h.calls().slice(1), [["hc", "kill", hostName], ["hc", "rm", hostName]], "the removal is tried even when the kill found nothing");
 });
 
 test("App: a failed start keeps a session dir that holds a partial session", async (t) => {
@@ -328,7 +340,7 @@ test("TUI: a pane whose shell is not ready is asked again, and the child starts 
 		["herdr", "agent", "prompt"],
 	]);
 	assert.equal(child.status, "pending");
-	assert.deepEqual(h.watched()?.map((entry) => entry.name), ["review"]);
+	assert.equal(h.stateFiles().length, 1, "the child is on the watcher's list");
 });
 
 test("TUI: a pane that stays busy fails the start with the last error, and the tab is closed", async (t) => {
@@ -376,16 +388,17 @@ test("TUI: when the prompt fails the tab is closed too", async (t) => {
 	assert.deepEqual(h.calls().at(-1), ["herdr", "tab", "close", "w1:t-review"]);
 });
 
-for (const [label, answer] of [
-	["no ids", {}],
-	["no pane id", { result: { tab: { tab_id: "w1:t-review" } } }],
-	["no tab id", { result: { root_pane: { pane_id: "w1:p-review" } } }],
+for (const [label, answer, closed] of [
+	["no ids", {}, []],
+	["no pane id", { result: { tab: { tab_id: "w1:t-review" } } }, [["herdr", "tab", "close", "w1:t-review"]]],
+	["no tab id", { result: { root_pane: { pane_id: "w1:p-review" } } }, []],
 ] as const) {
-	test(`TUI: a tab answer with ${label} stops the start before any agent runs`, async (t) => {
+	test(`TUI: a tab answer with ${label} stops the start before any agent runs, and closes a tab that was made`, async (t) => {
 		const h = harness(t, "tui");
 		h.hosts.respond("herdr tab create", { stdout: JSON.stringify(answer) });
 		await assert.rejects(h.call(startParams), /herdr tab create returned no tab and pane ids/);
-		assert.equal(h.calls().length, 1);
+		assert.equal(h.calls().filter((call) => call[2] === "start").length, 0, "no agent runs");
+		assert.deepEqual(h.calls().slice(1), closed);
 	});
 }
 
@@ -396,8 +409,8 @@ test("a child that is still starting is not on the watcher's list until the host
 	const slow = h.call({ ...startParams, name: "slow" });
 	await until(() => h.calls().length === 1);
 	await h.call({ ...startParams, name: "fast" });
-	assert.deepEqual(h.watched()?.map((child) => child.name), ["fast"]);
+	assert.deepEqual((await h.endedByWatcher()).map((call) => call.join(" ")), ["hc kill t-fast", "hc rm t-fast"], "only the child the host has made is on the list");
 	h.hosts.open(gate);
 	await slow;
-	assert.deepEqual(h.watched()?.map((child) => child.name).sort(), ["fast", "slow"]);
+	assert.deepEqual((await h.endedByWatcher()).map((call) => call.join(" ")).sort(), ["hc kill t-fast", "hc kill t-slow", "hc rm t-fast", "hc rm t-slow"]);
 });

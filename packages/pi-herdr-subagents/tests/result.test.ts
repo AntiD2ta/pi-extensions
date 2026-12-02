@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import { setTimeout as sleep } from "node:timers/promises";
 import test, { type TestContext } from "node:test";
 
-import { childOf, harness, startParams } from "./harness.ts";
+import { envelope } from "../acceptance.ts";
+import { childOf, fenced, harness, startParams } from "./harness.ts";
 import { assistant, toolUse, until, user, writeSession } from "./support.ts";
 
 async function started(t: TestContext, host: "app" | "tui") {
@@ -15,7 +16,7 @@ test("result reads the final reply from the session file, without waiting on the
 	const { h, child } = await started(t, "app");
 	writeSession(child.sessionDir, [user("Review src/x.ts"), toolUse(), assistant("No findings.", "stop")]);
 	const result = await Promise.race([h.call({ action: "result", name: "review" }), sleep(2000).then(() => assert.fail("result blocked"))]);
-	assert.equal(result.content[0].text, "complete: review\n\nNo findings.");
+	assert.equal(result.content[0].text, `complete: review\n${fenced("review", "No findings.")}`);
 	assert.equal(result.details.action, "result");
 	assert.equal(result.details.verdict?.status, "complete");
 	assert.equal(childOf(result).status, "complete");
@@ -42,22 +43,31 @@ test("a child with no session file yet is pending, not failed", async (t) => {
 	assert.match(result.content[0].text, /^pending: review is still working\. It has no session file yet\./);
 });
 
-test("a child that errored is failed, flagged as an error, and points at its session file", async (t) => {
+test("a child whose turn was aborted is failed, flagged as an error, and points at its session file", async (t) => {
 	const { h, child } = await started(t, "app");
-	const file = writeSession(child.sessionDir, [user("x"), assistant(undefined, "error", { errorMessage: "Request timed out." })]);
+	const file = writeSession(child.sessionDir, [user("x"), assistant(undefined, "aborted", { errorMessage: "Request was aborted." })]);
 	const result = await h.call({ action: "result", name: "review" });
 	assert.equal(result.isError, true);
 	assert.equal(result.details.verdict?.status, "failed");
 	assert.equal(childOf(result).status, "failed");
-	assert.equal(result.content[0].text, `failed: review: child hit an error: Request timed out.\nSession file: ${file}`);
+	assert.equal(result.content[0].text, `failed: review: child turn was aborted: Request was aborted.\nSession file: ${file}`);
+});
+
+test("a provider error Pi may retry is no result yet: result says the child may recover, and does not count it as delivered", async (t) => {
+	const { h, child } = await started(t, "app");
+	writeSession(child.sessionDir, [user("x"), assistant(undefined, "error", { errorMessage: "overloaded" })]);
+	const result = await h.call({ action: "result", name: "review" });
+	assert.match(result.content[0].text, /^pending: review reported an error and may recover\./);
+	assert.notEqual(result.isError, true);
+	assert.deepEqual([childOf(result).status, childOf(result).delivered], ["pending", false]);
 });
 
 test("messages sent to the child after its task are listed, parent and human apart", async (t) => {
 	const { h, child } = await started(t, "app");
 	writeSession(child.sessionDir, [
-		user("Review src/x.ts"),
+		user(envelope("task", "Review src/x.ts")),
 		assistant("first pass", "stop"),
-		user('<hc from="t1w">also check src/y.ts</hc>'),
+		user(`<hc from="t1w">${envelope("steer", "also check src/y.ts")}</hc>`),
 		assistant("second pass", "stop"),
 		user("please skip the tests directory"),
 		assistant("final answer", "stop"),
@@ -69,17 +79,17 @@ test("messages sent to the child after its task are listed, parent and human apa
 	]);
 	assert.equal(
 		result.content[0].text,
-		"complete: review\n\nfinal answer\n\nMessages sent to the child after its task (2):\n- parent: also check src/y.ts\n- human: please skip the tests directory",
+		`complete: review\n${fenced("review", "final answer")}\n\nMessages sent to the child after its task (2):\n- parent: also check src/y.ts\n- human: please skip the tests directory`,
 	);
 });
 
-test("TUI: steering is told apart by the texts this session sent", async (t) => {
+test("TUI: steering is told apart by the envelope the parent's steers carry", async (t) => {
 	const { h, child } = await started(t, "tui");
 	await h.call({ action: "steer", name: "review", message: "also check src/y.ts" });
 	writeSession(child.sessionDir, [
-		user("Review src/x.ts"),
+		user(envelope("task", "Review src/x.ts")),
 		assistant("first pass", "stop"),
-		user("also check src/y.ts"),
+		user(envelope("steer", "also check src/y.ts")),
 		assistant("second pass", "stop"),
 		user("typed in the tab by a person"),
 		assistant("final answer", "stop"),
@@ -123,6 +133,28 @@ test("a long final reply is truncated for the model with a pointer to the full t
 	assert.ok(text.includes(file));
 });
 
+test("a reply that is one line longer than the limit is cut by bytes, not dropped", async (t) => {
+	const { h, child } = await started(t, "app");
+	const file = writeSession(child.sessionDir, [user("x"), assistant("q".repeat(120_000), "stop")]);
+	const text = (await h.call({ action: "result", name: "review" })).content[0].text;
+	assert.ok(text.includes("q".repeat(1000)), "the start of the reply is there");
+	assert.ok(text.length < 60_000, `text is ${text.length} characters`);
+	assert.match(text, /\[Output truncated: showing the first \d+ bytes of a 120000 byte reply\. Full reply in /);
+	assert.ok(text.includes(file));
+});
+
+test("a long failure reason is cut, and the steering messages shown are the last few", async (t) => {
+	const { h, child } = await started(t, "app");
+	const steers = Array.from({ length: 14 }, (_, index) => [user(`<hc from="t1w">note ${index}</hc>`), assistant(`reply ${index}`, "stop")]).flat();
+	writeSession(child.sessionDir, [user("task"), assistant("first", "stop"), ...steers, assistant("x".repeat(1), "length", { errorMessage: "e".repeat(2000) })]);
+	const text = (await h.call({ action: "result", name: "review" })).content[0].text;
+	const reason = text.split("\n")[0].slice("failed: review: ".length);
+	assert.equal(reason.length, 501, "500 characters and an ellipsis");
+	assert.ok(reason.endsWith("…"));
+	assert.match(text, /Messages sent to the child after its task \(14, the last 10 shown\):/);
+	assert.ok(text.includes("note 13") && !text.includes("note 3\n") && !text.includes("note 3 "), "the oldest are the ones left out");
+});
+
 test("the reply is not copied into details", async (t) => {
 	const { h, child } = await started(t, "app");
 	writeSession(child.sessionDir, [user("x"), assistant("a".repeat(5000), "stop")]);
@@ -142,9 +174,7 @@ test("reading a settled result marks it delivered, and reading a pending one doe
 	assert.equal(childOf(await h.call({ action: "result", name: "review" })).delivered, false);
 	writeSession(child.sessionDir, [user("x"), assistant("done", "stop")]);
 	assert.equal(childOf(await h.call({ action: "result", name: "review" })).delivered, true);
-	assert.equal(h.session.children().filter(([event]) => event === "result").length, 1);
-	await h.call({ action: "result", name: "review" });
-	assert.equal(h.session.children().filter(([event]) => event === "result").length, 1, "a second read adds nothing");
+	assert.equal(childOf(await h.call({ action: "result", name: "review" })).delivered, true, "and it stays read");
 });
 
 test("a stopped child can still be read: its session file holds the result, and the host is not asked", async (t) => {
@@ -152,11 +182,9 @@ test("a stopped child can still be read: its session file holds the result, and 
 	writeSession(child.sessionDir, [user("x"), assistant("finished before the stop", "stop")]);
 	await h.call({ action: "stop", name: "review" });
 	const calls = h.hosts.calls().length;
-	const recorded = h.session.entries.length;
 	const result = await h.call({ action: "result", name: "review" });
 	assert.equal(h.hosts.calls().length, calls);
-	assert.equal(h.session.entries.length, recorded, "reading a stopped child changes nothing on record");
-	assert.match(result.content[0].text, /^complete: review\n\nfinished before the stop/);
+	assert.match(result.content[0].text, /^complete: review\n<subagent-output name="review">\nfinished before the stop/);
 	assert.equal(childOf(result).status, "stopped");
 });
 
@@ -175,8 +203,8 @@ test("right after a steer the old reply is not the result, until the child has t
 	const early = await h.call({ action: "result", name: "review" });
 	assert.equal(early.details.verdict?.status, "pending");
 	assert.equal(childOf(early).delivered, false);
-	writeSession(child.sessionDir, [user("task"), assistant("first reply", "stop"), user('<hc from="t1w">more</hc>'), assistant("second reply", "stop")]);
-	assert.match((await h.call({ action: "result", name: "review" })).content[0].text, /^complete: review\n\nsecond reply/);
+	writeSession(child.sessionDir, [user("task"), assistant("first reply", "stop"), user(`<hc from="t1w">${envelope("steer", "more")}</hc>`), assistant("second reply", "stop")]);
+	assert.match((await h.call({ action: "result", name: "review" })).content[0].text, /^complete: review\n<subagent-output name="review">\nsecond reply/);
 });
 
 test("a child that errored before a steer is not reported failed again until it has taken the steer in", async (t) => {

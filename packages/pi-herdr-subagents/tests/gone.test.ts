@@ -3,10 +3,8 @@ import { existsSync } from "node:fs";
 import { setTimeout as sleep } from "node:timers/promises";
 import test from "node:test";
 
-import { childOf, HC_BLOCKED, type Harness, harness, hcExited, type Runtime, startParams } from "./harness.ts";
+import { childOf, fenced, HC_BLOCKED, HC_DONE as HC_DONE_APP, type Harness, harness, hcExited, intro, type Runtime, startParams } from "./harness.ts";
 import { assistant, toolUse, until, user, writeSession } from "./support.ts";
-
-const intro = "Subagent report (automatic, not from the user):";
 
 /** The command that removes what the host holds for the child. */
 const removal = {
@@ -22,6 +20,10 @@ const probe = { app: "hc get", tui: "herdr agent get" };
 const waitFor = { app: "hc wait|review", tui: "herdr agent wait|review" };
 
 const hasRemoval = (h: Harness, host: "app" | "tui") => h.calls().some((call) => call.join(" ") === removal[host].join(" "));
+
+/** The child is stopped once the removal has finished, which is a little after the host is asked for it. */
+const untilStopped = (h: Harness | Runtime, name = "review") =>
+	until(async () => (await h.call({ action: "list", all: true })).details.children?.some((child) => child.name === name && child.status === "stopped") === true);
 
 /** Nothing asks a child that is gone to end. */
 const asksToEnd = (h: Harness) => h.calls().some((call) => call.includes("kill") || call.includes("send-keys"));
@@ -42,14 +44,12 @@ for (const host of ["app", "tui"] as const) {
 		assert.deepEqual(h.calls().slice(before), [removal[host]], "the host's record is gone by the time the session has started, and the child is not asked to end");
 		await until(() => next.sent.length === 1);
 
-		assert.equal(next.sent[0].message.content, `${intro}\n\ncomplete: review\n\nit finished`);
+		assert.equal(next.sent[0].message.content, `${intro}\n\ncomplete: review\n${fenced("review", "it finished")}`);
 		assert.equal(h.waits().length, waits, "no monitor for a child that is gone");
 		assert.deepEqual(h.stateFiles(), [], "and it is not on the watcher's list");
 		assert.ok(existsSync(child.sessionDir), "the session dir stays, because it holds the result");
-		const [event, record] = h.session.children().at(-1) ?? [];
-		assert.deepEqual([event, record?.status, record?.delivered], ["result", "stopped", true]);
 
-		// It is on record as delivered and stopped, so another reload says nothing and asks nothing.
+		// The parent has the report, and the child is stopped, so another reload says nothing and asks nothing.
 		await next.shutdown("reload");
 		const asked = h.probes().length;
 		const third = h.load();
@@ -94,8 +94,8 @@ for (const host of ["app", "tui"] as const) {
 
 		assert.equal(next.sent.length, 0);
 		assert.deepEqual(h.calls().slice(before), [removal[host]]);
-		const [event, record] = h.session.children().at(-1) ?? [];
-		assert.deepEqual([event, record?.status, record?.delivered], ["stop", "stopped", true]);
+		const [listed] = (await next.call({ action: "list", all: true })).details.children ?? [];
+		assert.deepEqual([listed.status, listed.delivered], ["stopped", true]);
 	});
 
 	test(`${host}: a probe that fails for another reason keeps the child, and removes nothing`, async (t) => {
@@ -113,7 +113,7 @@ for (const host of ["app", "tui"] as const) {
 		await until(() => h.waits().length > waits);
 		assert.deepEqual(h.calls().slice(before), []);
 		assert.match((await next.call({ action: "list" })).content[0].text, /^- review: pending/);
-		assert.deepEqual(h.watched()?.map((entry) => entry.name), ["review"]);
+		assert.ok((await h.endedByWatcher()).length > 0, "it is still the watcher's to end");
 	});
 
 	test(`${host}: a probe that succeeds says the child is there, whatever its output says`, async (t) => {
@@ -144,13 +144,12 @@ for (const host of ["app", "tui"] as const) {
 		const steering = "\n\nMessages sent to the child after its task (1):\n- human: typed by a person";
 		assert.equal(h.sent[0].message.content, `${intro}\n\nfailed: review: gone (${missing[host].stderr.trim()})\nSession file: ${file}${steering}`);
 		await until(() => hasRemoval(h, host));
+		await untilStopped(h);
 		assert.ok(!asksToEnd(h));
 		assert.equal(h.waits().length, 1, "the loop ends");
 		assert.deepEqual(h.stateFiles(), [], "the child is off the watcher's list");
 		const [listed] = (await h.call({ action: "list", all: true })).details.children ?? [];
 		assert.deepEqual([listed.status, listed.delivered], ["stopped", true]);
-		const [event, record] = h.session.children().at(-1) ?? [];
-		assert.deepEqual([event, record?.status, record?.delivered], ["result", "stopped", true]);
 	});
 
 	test(`${host}: a child that goes while it is watched has its result delivered when the file holds one`, async (t) => {
@@ -160,7 +159,7 @@ for (const host of ["app", "tui"] as const) {
 		const child = childOf(await h.call(startParams));
 		writeSession(child.sessionDir, [user("x"), assistant("done, then gone", "stop")]);
 		await until(() => h.sent.length === 1);
-		assert.equal(h.sent[0].message.content, `${intro}\n\ncomplete: review\n\ndone, then gone`);
+		assert.equal(h.sent[0].message.content, `${intro}\n\ncomplete: review\n${fenced("review", "done, then gone")}`);
 		await until(() => hasRemoval(h, host));
 	});
 }
@@ -177,7 +176,7 @@ test("App: exit code 3 means gone, whatever the text says", async (t) => {
 	assert.match(next.sent[0].message.content, /failed: review: gone \(unknown terminal t-review\)/);
 });
 
-test("App: a child that was blocked and then goes has no notice left on record", async (t) => {
+test("App: a child that was blocked and then goes is not still blocked afterwards", async (t) => {
 	const h = harness(t, "app");
 	const exit = h.hosts.gate("exit");
 	h.hosts.respond("hc wait|review", [{ stdout: HC_BLOCKED }, { gate: exit, stdout: hcExited(137) }]);
@@ -186,9 +185,10 @@ test("App: a child that was blocked and then goes has no notice left on record",
 	await until(() => h.sent.length === 1);
 	h.hosts.open(exit);
 	await until(() => h.sent.length === 2);
-	const [event, record] = h.session.children().at(-1) ?? [];
-	assert.deepEqual([event, record?.status, record?.notice], ["result", "stopped", undefined]);
 	assert.equal(h.sent[1].message.details.results[0].child.notice, undefined, "the report does not still say blocked");
+	await untilStopped(h);
+	const [listed] = (await h.call({ action: "list", all: true })).details.children ?? [];
+	assert.deepEqual([listed.status, listed.notice], ["stopped", undefined]);
 });
 
 test("App: a finished terminal counts as gone, and the reason says so", async (t) => {
@@ -201,7 +201,7 @@ test("App: a finished terminal counts as gone, and the reason says so", async (t
 	const next = h.load();
 	await next.start("reload");
 	await until(() => next.sent.length === 1);
-	assert.match(next.sent[0].message.content, /^Subagent report \(automatic, not from the user\):\n\nfailed: review: gone \(the terminal is finished\)/);
+	assert.ok(next.sent[0].message.content.startsWith(`${intro}\n\nfailed: review: gone (the terminal is finished)`));
 	assert.ok(hasRemoval(h, "app"));
 });
 
@@ -213,9 +213,8 @@ test("App: a child whose program exited is delivered as failed, then stopped and
 	await until(() => h.sent.length === 1);
 	assert.equal(h.sent[0].message.content, `${intro}\n\nfailed: review: the child exited with code 137\nSession file: ${file}`);
 	await until(() => hasRemoval(h, "app"));
+	await untilStopped(h);
 	assert.ok(!asksToEnd(h));
-	const [listed] = (await h.call({ action: "list", all: true })).details.children ?? [];
-	assert.equal(listed.status, "stopped");
 	assert.deepEqual(h.stateFiles(), []);
 });
 
@@ -225,11 +224,10 @@ test("App: a child that finished and then exited has its result delivered, and i
 	const child = childOf(await h.call(startParams));
 	writeSession(child.sessionDir, [user("x"), assistant("it finished, then it exited", "stop")]);
 	await until(() => h.sent.length === 1);
-	assert.equal(h.sent[0].message.content, `${intro}\n\ncomplete: review\n\nit finished, then it exited`);
+	assert.equal(h.sent[0].message.content, `${intro}\n\ncomplete: review\n${fenced("review", "it finished, then it exited")}`);
 	await until(() => hasRemoval(h, "app"));
+	await untilStopped(h);
 	assert.ok(!asksToEnd(h));
-	const [listed] = (await h.call({ action: "list", all: true })).details.children ?? [];
-	assert.equal(listed.status, "stopped");
 });
 
 test("a host that merely fails is not a child that is gone: it is kept, and not removed", async (t) => {
@@ -270,8 +268,8 @@ test("reading the result of a gone child before its report goes out replaces the
 	const child = childOf(await h.call(startParams));
 	writeSession(child.sessionDir, [user("x"), assistant("read in time", "stop")]);
 	await until(() => hasRemoval(h, "app"));
-	assert.match((await h.call({ action: "result", name: "review" })).content[0].text, /^complete: review\n\nread in time/);
-	assert.equal(h.session.children().at(-1)?.[1].delivered, true);
+	await untilStopped(h);
+	assert.match((await h.call({ action: "result", name: "review" })).content[0].text, /^complete: review\n<subagent-output name="review">\nread in time/);
 	await sleep(3500);
 	assert.equal(h.sent.length, 0, "the parent already has it");
 });
@@ -284,7 +282,7 @@ test("result still works on a stopped child, and says plainly that one without a
 	await h.call({ action: "stop", name: "review" });
 	await h.call({ action: "stop", name: "cut" });
 
-	assert.match((await h.call({ action: "result", name: "review" })).content[0].text, /^complete: review\n\nthe reply/);
+	assert.match((await h.call({ action: "result", name: "review" })).content[0].text, /^complete: review\n<subagent-output name="review">\nthe reply/);
 	assert.equal((await h.call({ action: "result", name: "cut" })).content[0].text, "stopped: cut ended without a final reply.");
 });
 
@@ -321,7 +319,10 @@ for (const how of ["stop", "gone", "quit"] as const) {
 		const first = childOf(await h.call(startParams));
 		let runtime: Runtime = h;
 		if (how === "stop") await h.call({ action: "stop", name: "review" });
-		if (how === "gone") await until(() => hasRemoval(h, "app"));
+		if (how === "gone") {
+			await until(() => hasRemoval(h, "app"));
+			await untilStopped(h);
+		}
 		if (how === "quit") {
 			await h.shutdown("quit");
 			runtime = h.load();
@@ -333,12 +334,14 @@ for (const how of ["stop", "gone", "quit"] as const) {
 		if (how === "gone") await until(() => h.sent.length === 1);
 
 		assert.notEqual(second.sessionDir, first.sessionDir, "a new child with its own session dir");
+		// The name is free again, and the record of the child that had it is still there.
 		const listed = (await runtime.call({ action: "list", all: true })).details.children ?? [];
-		assert.deepEqual(listed.map((child) => [child.name, child.status]), [["review", "pending"]]);
+		assert.deepEqual(listed.map((child) => [child.name, child.status]), [["review", "stopped"], ["review", "pending"]]);
+		assert.deepEqual(listed.map((child) => child.sessionDir), [first.sessionDir, second.sessionDir]);
 	});
 }
 
-test("a start that fails on a name that was used keeps the stopped child's record", async (t) => {
+test("a start that fails on a name that was used leaves the stopped child's record as it was", async (t) => {
 	const h = harness(t, "app");
 	await h.call(startParams);
 	await h.call({ action: "stop", name: "review" });
@@ -348,15 +351,53 @@ test("a start that fails on a name that was used keeps the stopped child's recor
 	assert.deepEqual(listed.map((child) => [child.name, child.status]), [["review", "stopped"]]);
 });
 
-test("no drop is ever recorded: every end of a child leaves it on record as stopped", async (t) => {
+for (const host of ["app", "tui"] as const) {
+	test(`${host}: a child that ends after its result was delivered is stopped and its record removed, with no second report`, async (t) => {
+		const h = harness(t, host);
+		const first = h.hosts.gate("first");
+		const ends = h.hosts.gate("ends");
+		if (host === "app") {
+			h.hosts.respond("hc wait|review", [{ gate: first, stdout: HC_DONE_APP }, { gate: ends, stdout: hcExited(0) }]);
+		} else {
+			h.hosts.respond("herdr agent wait|review", { gate: first, stdout: "{}" });
+			h.hosts.respond("herdr agent wait|working", { gate: ends, ...missing.tui });
+			h.hosts.respond("herdr agent get", missing.tui);
+		}
+		const child = childOf(await h.call(startParams));
+		writeSession(child.sessionDir, [user("x"), assistant("reported", "stop")]);
+		h.hosts.open(first);
+		await until(() => h.sent.length === 1);
+		assert.ok(!hasRemoval(h, host), "the child is still there");
+
+		h.hosts.open(ends);
+		await until(() => hasRemoval(h, host));
+		await untilStopped(h);
+
+		assert.equal(h.sent.length, 1, "nothing more is sent");
+		assert.ok(!asksToEnd(h));
+		assert.deepEqual(h.stateFiles(), []);
+	});
+}
+
+test("a removal that fails leaves the child running, listed and on the watcher's list, and the next reload tries again", async (t) => {
 	const h = harness(t, "app");
 	await h.start();
-	await h.call(startParams);
+	h.hosts.respond("hc wait|review", { stdout: hcExited(0) });
+	h.hosts.respond("hc rm", { code: 1, stderr: "the terminal is still running\n" });
+	const child = childOf(await h.call(startParams));
+	writeSession(child.sessionDir, [user("x"), assistant("done", "stop")]);
+	await until(() => h.sent.length === 1);
+	await until(() => hasRemoval(h, "app"));
+
+	const [listed] = (await h.call({ action: "list" })).details.children ?? [];
+	assert.notEqual(listed.status, "stopped", "the record is still there, so the child is not stopped");
+	assert.equal(h.stateFiles().length, 1, "and the watcher still has it");
+
 	await h.shutdown("reload");
-	h.hosts.respond("hc get", missing.app);
+	h.hosts.respond("hc rm", {});
 	const next = h.load();
 	await next.start("reload");
-	await until(() => next.sent.length === 1);
-	assert.ok(h.session.children().every(([event]) => ["start", "steer", "result", "notice", "stop"].includes(event)));
-	assert.equal(h.session.children().at(-1)?.[1].status, "stopped");
+	await until(async () => (await next.call({ action: "list", all: true })).details.children?.[0].status === "stopped");
+	assert.deepEqual(h.stateFiles(), []);
+	assert.equal(next.sent.length, 0, "the result is not sent again");
 });

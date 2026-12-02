@@ -1,7 +1,6 @@
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
-import type { Host } from "./host.ts";
 import { errorMessage, isRecord } from "./util.ts";
 
 export interface Steering {
@@ -17,6 +16,12 @@ export interface Verdict {
 	reason?: string;
 	/** Failed only because the child has written no session file yet. */
 	noSession?: boolean;
+	/** Failed on a provider error, which Pi may retry. */
+	transient?: boolean;
+	/** When the final reply was written, in milliseconds. */
+	repliedAt?: number;
+	/** Settled by a reply written after a steer that the child's session never recorded. */
+	unconfirmed?: boolean;
 	/** User messages after the first, in order. */
 	steering: Steering[];
 	sessionFile?: string;
@@ -27,6 +32,7 @@ interface Message {
 	text: string;
 	stopReason?: string;
 	errorMessage?: string;
+	at?: number;
 }
 
 const failed = (reason: string, noSession = false): Verdict => ({ status: "failed", reason, noSession, steering: [] });
@@ -39,27 +45,36 @@ export const failedWith = (verdict: Verdict, reason: string): Verdict => ({
 	sessionFile: verdict.sessionFile,
 });
 
-const normalize = (text: string) => text.replace(/\r\n?/g, "\n").trim();
-
 function textOf(content: unknown): string {
 	if (typeof content === "string") return content;
 	if (!Array.isArray(content)) return "";
 	return content.flatMap((part) => (isRecord(part) && part.type === "text" && typeof part.text === "string" ? [part.text] : [])).join("\n");
 }
 
-/** App notes arrive wrapped in `<hc from=...>`. A TUI steer is known by the text the parent sent. */
-function classify(text: string, host: Host, steers: readonly string[]): Steering {
-	if (host === "app") {
-		if (!/^\s*<hc\s+from=/.test(text)) return { source: "human", text: text.trim() };
-		const inner = /^\s*<hc\b[^>]*>([\s\S]*)<\/hc>\s*$/.exec(text)?.[1];
-		return { source: "parent", text: (inner ?? text).trim() };
-	}
-	const known = steers.some((steer) => normalize(steer) === normalize(text));
-	return { source: known ? "parent" : "human", text: text.trim() };
+/**
+ * Everything the extension types into a child, in either host, goes in an envelope that starts with `<`. The child's
+ * input then never reads it as a shell command (`!`), a slash command (`/`), a file (`@`) or an option (`-`).
+ */
+export const envelope = (kind: "task" | "steer", text: string) => `<subagent-${kind} from="parent">${text}</subagent-${kind}>`;
+
+/** A steer carries the envelope. hc also wraps what it sends in `<hc from=...>`, so any such message is the parent's too. */
+function classify(text: string): Steering {
+	const wrapped = /^\s*<hc\s+from=[^>]*>([\s\S]*)<\/hc>\s*$/.exec(text);
+	const inner = (wrapped?.[1] ?? text).trim();
+	const steer = /^<subagent-steer from="parent">([\s\S]*)<\/subagent-steer>$/.exec(inner)?.[1];
+	if (steer !== undefined) return { source: "parent", text: steer.trim() };
+	return wrapped ? { source: "parent", text: inner } : { source: "human", text: text.trim() };
+}
+
+/** When a session entry was written, in milliseconds. */
+function writtenAt(entry: Record<string, unknown>, message: Record<string, unknown>): number | undefined {
+	const stamp = typeof entry.timestamp === "string" ? Date.parse(entry.timestamp) : Number.NaN;
+	if (!Number.isNaN(stamp)) return stamp;
+	return typeof message.timestamp === "number" ? message.timestamp : undefined;
 }
 
 /** Judge a child from the text of its session JSONL. Pure. */
-function evaluateSession(jsonl: string, host: Host, steers: readonly string[] = []): Verdict {
+function evaluateSession(jsonl: string): Verdict {
 	// A complete append always ends in a newline, so a last line without one is still being written.
 	const lines = jsonl.slice(0, jsonl.lastIndexOf("\n") + 1).split("\n");
 	const messages: Message[] = [];
@@ -78,34 +93,37 @@ function evaluateSession(jsonl: string, host: Host, steers: readonly string[] = 
 			text: textOf(content),
 			stopReason: typeof stopReason === "string" ? stopReason : undefined,
 			errorMessage: typeof error === "string" ? error : undefined,
+			at: writtenAt(entry, entry.message),
 		});
 	}
 
 	const userAt = messages.flatMap((message, index) => (message.role === "user" ? [index] : []));
-	if (userAt.length === 0) return failed("session file has no user message");
-	const steering = userAt.slice(1).map((index) => classify(messages[index].text, host, steers));
+	// Pi writes the file a line at a time, so one with no user message yet is a child that has just begun.
+	if (userAt.length === 0) return { status: "pending", steering: [] };
+	const steering = userAt.slice(1).map((index) => classify(messages[index].text));
 	const last = messages.at(-1);
 
 	if (last?.role !== "assistant") return { status: "pending", steering };
 	const detail = last.errorMessage ? `: ${last.errorMessage}` : "";
+	const repliedAt = last.at;
 	switch (last.stopReason) {
 		case "stop":
 			return last.text.trim() === ""
-				? { status: "failed", reason: "final reply has no text", steering }
-				: { status: "complete", text: last.text, steering };
+				? { status: "failed", reason: "final reply has no text", steering, repliedAt }
+				: { status: "complete", text: last.text, steering, repliedAt };
 		case "error":
-			return { status: "failed", reason: `child hit an error${detail}`, steering };
+			return { status: "failed", reason: `child hit an error${detail}`, transient: true, steering, repliedAt };
 		case "aborted":
-			return { status: "failed", reason: `child turn was aborted${detail}`, steering };
+			return { status: "failed", reason: `child turn was aborted${detail}`, steering, repliedAt };
 		case "length":
-			return { status: "failed", reason: `child stopped at its output length limit${detail}`, steering };
+			return { status: "failed", reason: `child stopped at its output length limit${detail}`, steering, repliedAt };
 		default:
 			return { status: "pending", steering };
 	}
 }
 
 /** Read the child's single session JSONL and judge it. A missing or unreadable file is a failure, never a throw. */
-export function checkSession(sessionDir: string, host: Host, steers: readonly string[] = []): Verdict {
+export function checkSession(sessionDir: string): Verdict {
 	let file: string | undefined;
 	try {
 		file = readdirSync(sessionDir).filter((name) => name.endsWith(".jsonl")).sort().at(-1);
@@ -115,7 +133,7 @@ export function checkSession(sessionDir: string, host: Host, steers: readonly st
 	if (!file) return failed(`no session file in ${sessionDir}`, true);
 	const sessionFile = join(sessionDir, file);
 	try {
-		return { ...evaluateSession(readFileSync(sessionFile, "utf8"), host, steers), sessionFile };
+		return { ...evaluateSession(readFileSync(sessionFile, "utf8")), sessionFile };
 	} catch (error) {
 		return failed(`cannot read ${sessionFile}: ${errorMessage(error)}`);
 	}

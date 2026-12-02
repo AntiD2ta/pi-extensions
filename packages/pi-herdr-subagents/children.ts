@@ -9,13 +9,18 @@ export type Notice = "blocked" | "error";
 
 export interface Child extends ChildRef {
 	cwd: string;
+	/** The child's session dir. It is unique to the child, so it is the child's id. */
 	sessionDir: string;
+	/** The id of the parent session that started the child. A fork copies the entries, but not the ownership. */
+	session?: string;
 	outlive: boolean;
 	tools: string[];
 	/** The last status seen: pending until a result says otherwise. */
 	status: "pending" | "complete" | "failed" | "stopped";
 	/** Messages this session sent with steer. */
 	steers: string[];
+	/** When the latest steer was sent, in milliseconds. */
+	steerAt?: number;
 	/** Steering rounds so far. Each steer starts a new one. */
 	round: number;
 	/** Whether the parent has this round's result. */
@@ -31,8 +36,6 @@ export interface ChildEntry {
 	child: Child;
 }
 
-const isStatus = (value: unknown): value is Child["status"] =>
-	value === "pending" || value === "complete" || value === "failed" || value === "stopped";
 const text = (value: unknown) => (typeof value === "string" ? value : undefined);
 
 /** A persisted record, or undefined when it is not one. */
@@ -46,7 +49,7 @@ function parseChild(value: unknown): Child | undefined {
 		typeof sessionDir !== "string" ||
 		typeof outlive !== "boolean" ||
 		!isStringArray(tools) ||
-		!isStatus(status) ||
+		(status !== "pending" && status !== "complete" && status !== "failed" && status !== "stopped") ||
 		!isStringArray(steers) ||
 		typeof round !== "number" ||
 		typeof delivered !== "boolean"
@@ -56,6 +59,9 @@ function parseChild(value: unknown): Child | undefined {
 	return {
 		host,
 		name,
+		// Records from before host names were unique have only the name.
+		hostName: text(value.hostName) ?? name,
+		session: text(value.session),
 		address: text(value.address),
 		tabId: text(value.tabId),
 		paneId: text(value.paneId),
@@ -65,19 +71,20 @@ function parseChild(value: unknown): Child | undefined {
 		tools,
 		status,
 		steers,
+		steerAt: typeof value.steerAt === "number" ? value.steerAt : undefined,
 		round,
 		delivered,
 		notice: value.notice === "blocked" || value.notice === "error" ? value.notice : undefined,
 	};
 }
 
-/** Replay the session's child entries in order. The last snapshot of each name wins. */
+/** Replay the session's child entries in order. The last snapshot of each child wins. */
 export function restoreChildren(entries: readonly unknown[]): Child[] {
 	const children = new Map<string, Child>();
 	for (const entry of entries) {
 		if (!isRecord(entry) || entry.type !== "custom" || entry.customType !== CHILD_ENTRY || !isRecord(entry.data)) continue;
 		const child = parseChild(entry.data.child);
-		if (child) children.set(child.name, child);
+		if (child) children.set(child.sessionDir, child);
 	}
 	return [...children.values()];
 }

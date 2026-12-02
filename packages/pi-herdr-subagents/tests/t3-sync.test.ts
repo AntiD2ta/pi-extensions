@@ -156,6 +156,42 @@ test("a second sync finds nothing to change and leaves no second backup", (t) =>
 	assert.equal(s.backups().length, 1);
 });
 
+test("a path with a space or a quote is double-quoted in launchArgs, the way T3 splits the string", (t) => {
+	const spaced = touch(join(tempDir(t), 'with space "and" quote', "index.ts"));
+	const s = setup(t, { extension: spaced });
+	const dry = run("--dry-run");
+	assert.equal(dry.code, 0, dry.stderr);
+	const quoted = `"${spaced.replaceAll('"', '\\"')}"`;
+	assert.equal(JSON.parse(dry.stdout)["pi-research"].config.launchArgs, `--tools read,grep,find,ls,web_search,fetch_content,source_check,get_search_content ${lean} -e ${quoted}`);
+	assert.equal(readFileSync(s.settingsPath, "utf8"), s.text);
+});
+
+test("settings that differ only in formatting are not rewritten, and no backup is made", (t) => {
+	const s = setup(t);
+	assert.equal(run().code, 0);
+	const synced = JSON.parse(readFileSync(s.settingsPath, "utf8"));
+	// Same values, different indentation, key order and trailing newline: T3 or a person reformatted the file.
+	const reformatted = JSON.stringify({ trailingKey: synced.trailingKey, providerInstances: synced.providerInstances, defaultModelSelection: synced.defaultModelSelection, projectSettingsFolded: true }, null, 4);
+	writeFileSync(s.settingsPath, reformatted);
+	const before = statSync(s.settingsPath);
+
+	const again = run();
+
+	assert.equal(again.code, 0, again.stderr);
+	assert.match(again.stdout, /Up to date/);
+	assert.equal(readFileSync(s.settingsPath, "utf8"), reformatted);
+	assert.equal(statSync(s.settingsPath).ino, before.ino);
+	assert.equal(s.backups().length, 1, "only the first sync made a backup");
+});
+
+test("the new settings are renamed over the old file in one step, so T3 never reads half of them, and no temp file is left", (t) => {
+	const s = setup(t);
+	const before = statSync(s.settingsPath).ino;
+	assert.equal(run().code, 0);
+	assert.notEqual(statSync(s.settingsPath).ino, before, "a new file took the old one's place");
+	assert.deepEqual(readdirSync(join(s.t3Home, "userdata")).filter((name) => name !== "settings.json" && !name.startsWith("settings.json.bak-")), []);
+});
+
 test("the settings file keeps its permissions", (t) => {
 	const s = setup(t);
 	chmodSync(s.settingsPath, 0o600);
@@ -195,7 +231,6 @@ const failures: Array<[string, (t: TestContext) => ReturnType<typeof setup>, Reg
 	],
 	["the base instance is not in the settings", (t) => setup(t, { settings: { providerInstances: { other: { driver: "pi" } } } }), /T3 base instance "pi" is not in/],
 	["an extension path is missing", (t) => setup(t, { extension: "/missing/pi-web-access/index.ts" }), /extension not found: \/missing\/pi-web-access\/index\.ts/],
-	["an extension path has whitespace", (t) => setup(t, { extension: touch(join(tempDir(t), "with space", "index.ts")) }), /whitespace/],
 ];
 
 for (const [label, prepare, message] of failures) {

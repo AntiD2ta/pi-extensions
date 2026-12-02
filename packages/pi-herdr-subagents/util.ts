@@ -1,4 +1,4 @@
-import { homedir, tmpdir } from "node:os";
+import { homedir } from "node:os";
 import { join } from "node:path";
 
 export function isRecord(value: unknown): value is Record<string, unknown> {
@@ -21,6 +21,3 @@ export function unique<T>(items: readonly T[]): T[] {
 export function expandHome(path: string): string {
 	return path.startsWith("~/") ? join(homedir(), path.slice(2)) : path;
 }
-
-/** Where the watcher's state file lives. */
-export const packageTmpDir = () => join(tmpdir(), "pi-herdr-subagents");

@@ -94,6 +94,15 @@ export function resolveProfiles(file: ProfileFile, names: readonly string[], bas
 	};
 }
 
+/** The flags that fix what a child can use. Herdr children and T3 provider instances both start from these. */
+export function capabilityArgs(tools: readonly string[], extensions: readonly string[]): string[] {
+	return [
+		...(tools.length > 0 ? ["--tools", tools.join(",")] : ["--no-tools"]),
+		"--no-skills", "--no-prompt-templates", "--no-extensions",
+		...extensions.flatMap((path) => ["-e", path]),
+	];
+}
+
 export function buildPiArgs(launch: PiLaunch): string[] {
 	return [
 		"--model", launch.model,
@@ -101,9 +110,7 @@ export function buildPiArgs(launch: PiLaunch): string[] {
 		"--approve",
 		"--name", launch.name,
 		"--session-dir", launch.sessionDir,
-		...(launch.tools.length > 0 ? ["--tools", launch.tools.join(",")] : ["--no-tools"]),
-		"--no-skills", "--no-prompt-templates", "--no-extensions",
-		...launch.extensions.flatMap((path) => ["-e", path]),
+		...capabilityArgs(launch.tools, launch.extensions),
 		...launch.skills.flatMap((path) => ["--skill", path]),
 	];
 }

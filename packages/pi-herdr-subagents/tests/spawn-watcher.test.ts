@@ -13,7 +13,7 @@ const script = fileURLToPath(new URL("./spawn-watcher-script.ts", import.meta.ur
 test("the watcher leads its own process group, frees its parent's stdout, and lets the parent end", async (t) => {
 	const hosts = installFakeHosts(t);
 	const stateFile = join(tempDir(t), "watch.json");
-	writeWatchState(stateFile, { children: [{ host: "app", name: "review", address: "t-review" }] });
+	writeWatchState(stateFile, { token: "token", children: [{ host: "app", name: "review", hostName: "review-1a2b3c", address: "t-review" }] });
 	const parent = spawn(process.execPath, ["--experimental-strip-types", script, stateFile], { stdio: ["ignore", "pipe", "inherit"] });
 	t.after(() => {
 		parent.kill("SIGKILL");
@@ -31,7 +31,7 @@ test("the watcher leads its own process group, frees its parent's stdout, and le
 
 	// The parent is gone, so the watcher, which was handed its pid, now cleans up.
 	await until(() => hosts.calls().some((call) => call[1] === "rm"), 60_000);
-	assert.deepEqual(hosts.calls(), [["hc", "kill", "review"], ["hc", "rm", "t-review"]]);
+	assert.deepEqual(hosts.calls(), [["hc", "kill", "t-review"], ["hc", "rm", "t-review"]]);
 });
 
 test("the watcher runs under node even when Pi is a compiled binary", () => {
@@ -43,6 +43,6 @@ test("the watcher runs under node even when Pi is a compiled binary", () => {
 
 test("a watcher that cannot start does not crash the extension", async (t) => {
 	const stateFile = join(tempDir(t), "watch.json");
-	assert.equal(spawnWatcher(stateFile, "/no/such/node"), undefined);
+	assert.equal(spawnWatcher(stateFile, "token", "/no/such/node"), undefined);
 	await sleep(200);
 });

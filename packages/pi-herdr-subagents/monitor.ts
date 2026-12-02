@@ -21,23 +21,26 @@ interface Watch {
 	signal: AbortSignal;
 	/** The notice already sent for the child's current stop, so a reload does not send it again. */
 	notice: Notice | undefined;
+	/** The child's result is already out (queued, sent or read), so only the end of the child still matters. */
+	finished(): boolean;
 	/** What the host said when it reported the child stopped, for a child with no result yet. */
 	onNote(note: string | undefined): void;
 	/** The child is blocked or in error. Called once per episode. */
 	onNotice(notice: Notice, note: string | undefined, verdict: Verdict): void;
 	/** The child works again, which ends the episode. */
 	onWorking(): void;
-	/** Called once, with a complete or failed verdict, unless the signal aborts first. The child itself is still there. */
+	/** The child has a result, or is lost to the host. Called once with a complete or failed verdict. */
 	onSettled(verdict: Verdict): void;
 	/** The host says the child's program is over: it exited, or the host no longer has it. Called once like `onSettled`. */
 	onGone(verdict: Verdict): void;
 }
 
 /**
- * Watch one child until it has a result, without ever holding a tool call open. The host wait returns when the
- * child stops working or after WAIT_SEC. A stop that settles nothing is not polled: the TUI waits for the child
- * to work again, and the App asks again after a growing pause. A child that is blocked or in error is reported
- * once. One that exited or is gone is over, and settles with its result, or as failed when it has none.
+ * Watch one child without ever holding a tool call open. The host wait returns when the child stops working or
+ * after WAIT_SEC. A stop that settles nothing is not polled: the TUI waits for the child to work again, and the App
+ * asks again after a growing pause. A child that is blocked or in error is reported once. One in error fails when
+ * the host no longer shows it working after that. One that exited or is gone is over, and settles with its result,
+ * or as failed when it has none. After a result, the watch goes on for the end of the child alone.
  */
 export async function watchChild(watch: Watch): Promise<void> {
 	let failures = 0;
@@ -75,48 +78,59 @@ export async function watchChild(watch: Watch): Promise<void> {
 		if (!unchanged) watch.onNote(hostWait.note);
 		failures = hostWait.error ? failures + 1 : 0;
 		const verdict = watch.judge();
+		let finished = watch.finished();
 
 		// The program is over when the host says it exited, or answers a failed wait with "no such child". A result in the file still wins.
 		let over = hostWait.exited ? `the child ${hostWait.exited}` : undefined;
 		if (hostWait.error) {
-			const reason = await watch.ops.gone(watch.child);
+			const reason = await watch.ops.gone(watch.child, watch.signal);
 			if (watch.signal.aborted) return;
 			if (reason !== undefined) over = `gone (${reason})`;
 		}
 		if (over) return watch.onGone(verdict.status === "pending" ? failedWith(verdict, over) : verdict);
-		if (verdict.status !== "pending") return watch.onSettled(verdict);
+
+		// A provider error Pi may retry shows in the file before Pi retries it, so it is not a result yet.
+		const retrying = verdict.status === "failed" && verdict.transient === true;
+		// A result in the file is the child's result, whatever the host manages to say.
+		if (!finished && verdict.status !== "pending" && !retrying) {
+			watch.onSettled(verdict);
+			finished = true;
+		}
 
 		if (hostWait.error) {
-			if (failures >= MAX_HOST_FAILURES) return watch.onSettled(failedWith(verdict, `lost contact with the host (${hostWait.error})`));
-			await gap();
-			continue;
-		}
-		if (unchanged) {
+			if (failures >= MAX_HOST_FAILURES) return finished ? undefined : watch.onSettled(failedWith(verdict, `lost contact with the host (${hostWait.error})`));
 			await gap();
 			continue;
 		}
 
 		const { status } = hostWait;
-		if (status !== lastStatus) {
-			lastStatus = status;
-			step = 0;
-		}
-		// The episode the parent was told about is over once the status is something else.
-		if (notice && status !== notice) {
-			notice = undefined;
-			watch.onWorking();
-		}
-		if (status === "blocked" && notice !== "blocked") {
-			notice = "blocked";
-			watch.onNotice("blocked", hostWait.note, verdict);
-		} else if (status === "error") {
-			// Pi retries transient provider errors, so a first error report is only a notice. Still in error on the next look, it failed.
-			if (notice === "error") return watch.onSettled(failedWith(verdict, `the child is in error and not working${hostWait.note ? ` (${hostWait.note})` : ""}`));
-			notice = "error";
-			watch.onNotice("error", hostWait.note, verdict);
+		if (!finished) {
+			if (notice === "error") {
+				// The notice said the child may recover. It has not worked since, so it did not.
+				watch.onSettled(retrying ? verdict : failedWith(verdict, `the child is in error and not working${hostWait.note ? ` (${hostWait.note})` : ""}`));
+			} else if (!unchanged) {
+				if (status !== lastStatus) {
+					lastStatus = status;
+					step = 0;
+				}
+				// The episode the parent was told about is over once the status is something else.
+				if (notice && status !== notice) {
+					notice = undefined;
+					watch.onWorking();
+				}
+				if (status === "error" || retrying) {
+					notice = "error";
+					watch.onNotice("error", hostWait.note, verdict);
+				} else if (status === "blocked" && notice !== "blocked") {
+					notice = "blocked";
+					watch.onNotice("blocked", hostWait.note, verdict);
+				}
+			}
 		}
 
-		if (watch.ops.canWaitForWork) {
+		if (unchanged) {
+			await gap();
+		} else if (watch.ops.canWaitForWork) {
 			forWork = true;
 		} else {
 			await pause(BACKOFF[Math.min(step, BACKOFF.length - 1)] * watch.cycleMs);

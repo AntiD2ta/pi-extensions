@@ -3,7 +3,7 @@ import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 
-import { checkSession } from "../acceptance.ts";
+import { checkSession, envelope } from "../acceptance.ts";
 import { assistant, type Entry, jsonl, message, sessionHeader as header, tempDir, toolResult, toolUse, user } from "./support.ts";
 
 function session(t: TestContext, content: string): string {
@@ -12,8 +12,8 @@ function session(t: TestContext, content: string): string {
 	return dir;
 }
 
-function check(t: TestContext, entries: Entry[], host: "app" | "tui" = "app", steers: string[] = []) {
-	return checkSession(session(t, jsonl([header, ...entries])), host, steers);
+function check(t: TestContext, entries: Entry[]) {
+	return checkSession(session(t, jsonl([header, ...entries])));
 }
 
 test("a final assistant reply after the last user message is complete", (t) => {
@@ -45,10 +45,11 @@ test("only the last message line counts: anything after the stop reply keeps it 
 	assert.equal(check(t, [user("do it"), assistant("done", "stop"), toolResult()]).status, "pending");
 });
 
-test("a provider error with nothing after it is failed and carries the error text", (t) => {
+test("a provider error with nothing after it is failed, carries the error text, and may be retried", (t) => {
 	const verdict = check(t, [user("do it"), assistant(undefined, "error", { errorMessage: "Request timed out." })]);
 	assert.equal(verdict.status, "failed");
 	assert.match(verdict.reason ?? "", /Request timed out\./);
+	assert.equal(verdict.transient, true, "Pi may retry a provider error");
 });
 
 test("an aborted turn and a length cutoff are failed", (t) => {
@@ -58,6 +59,7 @@ test("an aborted turn and a length cutoff are failed", (t) => {
 	const length = check(t, [user("do it"), assistant("partial", "length")]);
 	assert.equal(length.status, "failed");
 	assert.match(length.reason ?? "", /length/);
+	assert.equal(aborted.transient ?? length.transient, undefined, "neither is retried");
 });
 
 test("a transient provider error before a good reply is still complete", (t) => {
@@ -92,11 +94,11 @@ test("a finished child that is steered again is pending until it replies", (t) =
 	assert.deepEqual(verdict.steering, [{ source: "human", text: "one more thing" }]);
 });
 
-test("App: messages wrapped in <hc from=...> are the parent, anything else is the human", (t) => {
+test("a steer in the extension's envelope is the parent in either host, and anything else is the human", (t) => {
 	const verdict = check(t, [
-		user("task"),
+		user(envelope("task", "the task")),
 		assistant("first", "stop"),
-		user('<hc from="t1w">also check src/x.ts</hc>'),
+		user(envelope("steer", "also check src/x.ts")),
 		assistant("second", "stop"),
 		user("please stop touching tests"),
 		assistant("third", "stop"),
@@ -107,36 +109,49 @@ test("App: messages wrapped in <hc from=...> are the parent, anything else is th
 	]);
 });
 
-test("App: the first user message is the task, wrapped or not", (t) => {
-	const verdict = check(t, [user('<hc from="t1w">the task</hc>'), assistant("done", "stop")]);
-	assert.deepEqual(verdict.steering, []);
-});
-
-test("TUI: a message matching a recorded steer is the parent, ignoring surrounding whitespace", (t) => {
-	const verdict = check(
-		t,
-		[
-			user("task"),
-			assistant("first", "stop"),
-			user("also check src/x.ts"),
-			assistant("second", "stop"),
-			user("typed by a person"),
-			assistant("third", "stop"),
-			user('<hc from="t1w">looks like an App note</hc>'),
-		],
-		"tui",
-		["  also check src/x.ts\n"],
-	);
+test("hc's own wrapper marks the parent too, with or without the envelope inside it", (t) => {
+	const verdict = check(t, [
+		user("task"),
+		assistant("first", "stop"),
+		user(`<hc from="t1w">${envelope("steer", "more")}</hc>`),
+		assistant("second", "stop"),
+		user('<hc from="t1w">a note from another terminal</hc>'),
+		assistant("third", "stop"),
+	]);
 	assert.deepEqual(verdict.steering, [
-		{ source: "parent", text: "also check src/x.ts" },
-		{ source: "human", text: "typed by a person" },
-		{ source: "human", text: '<hc from="t1w">looks like an App note</hc>' },
+		{ source: "parent", text: "more" },
+		{ source: "parent", text: "a note from another terminal" },
 	]);
 });
 
-test("App: a plain message is the human even when its text equals a recorded steer", (t) => {
-	const verdict = check(t, [user("task"), assistant("first", "stop"), user("same text")], "app", ["same text"]);
-	assert.deepEqual(verdict.steering, [{ source: "human", text: "same text" }]);
+test("text a person typed is the human even when it repeats a steer word for word", (t) => {
+	const verdict = check(t, [user("task"), assistant("first", "stop"), user(envelope("steer", "same text")), assistant("second", "stop"), user("same text")]);
+	assert.deepEqual(verdict.steering, [
+		{ source: "parent", text: "same text" },
+		{ source: "human", text: "same text" },
+	]);
+});
+
+test("the first user message is the task, enveloped or not", (t) => {
+	assert.deepEqual(check(t, [user(envelope("task", "the task")), assistant("done", "stop")]).steering, []);
+	assert.deepEqual(check(t, [user('<hc from="t1w">the task</hc>'), assistant("done", "stop")]).steering, []);
+});
+
+test("the envelope starts with < whatever the text starts with, so no input reads it as bash, a slash command, a file or an option", () => {
+	for (const text of ["!rm -rf /", "/new", "@/etc/passwd", "-x", " leading space"]) {
+		assert.ok(envelope("task", text).startsWith("<"), text);
+		assert.equal(envelope("steer", text), `<subagent-steer from="parent">${text}</subagent-steer>`);
+	}
+});
+
+test("the final reply carries when it was written, so a steer that never landed can be told from an old reply", (t) => {
+	const early = assistant("old", "stop", {});
+	const late = assistant("new", "stop", {});
+	early.timestamp = "2026-01-01T00:00:10.000Z";
+	late.timestamp = "2026-01-01T00:05:00.000Z";
+	assert.equal(check(t, [user("q"), early]).repliedAt, Date.parse("2026-01-01T00:00:10.000Z"));
+	assert.equal(check(t, [user("q"), early, late]).repliedAt, Date.parse("2026-01-01T00:05:00.000Z"));
+	assert.equal(check(t, [user("q")]).repliedAt, undefined);
 });
 
 test("unrelated entries are ignored and string content is accepted", (t) => {
@@ -152,32 +167,34 @@ test("unrelated entries are ignored and string content is accepted", (t) => {
 
 test("a complete line that is not JSON is a malformed session, reported as failed", (t) => {
 	const dir = session(t, `${JSON.stringify(header)}\nthis is not json\n${JSON.stringify(user("q"))}\n`);
-	const verdict = checkSession(dir, "app", []);
+	const verdict = checkSession(dir);
 	assert.equal(verdict.status, "failed");
 	assert.match(verdict.reason ?? "", /malformed.*line 2/);
 });
 
 test("a line still being written (no trailing newline) is ignored, not a failure", (t) => {
 	const dir = session(t, `${jsonl([header, user("q")])}{"type":"message","message":{"role":"assis`);
-	assert.equal(checkSession(dir, "app", []).status, "pending");
+	assert.equal(checkSession(dir).status, "pending");
 });
 
-test("a session with no user message is failed", (t) => {
-	const verdict = check(t, [assistant("hello", "stop")]);
-	assert.equal(verdict.status, "failed");
-	assert.match(verdict.reason ?? "", /no user message/);
+test("a session file with no user message yet is pending: the child has only just begun to write it", (t) => {
+	for (const entries of [[], [assistant("hello", "stop")]]) {
+		const verdict = check(t, entries);
+		assert.equal(verdict.status, "pending");
+		assert.equal(verdict.noSession, undefined);
+	}
 });
 
 test("a missing session dir, an empty one, and garbage are failed with a reason and never throw", (t) => {
-	const missing = checkSession(join(tempDir(t), "gone"), "app", []);
+	const missing = checkSession(join(tempDir(t), "gone"));
 	assert.equal(missing.status, "failed");
 	assert.match(missing.reason ?? "", /cannot read session dir/);
-	const empty = checkSession(tempDir(t), "app", []);
+	const empty = checkSession(tempDir(t));
 	assert.equal(empty.status, "failed");
 	assert.match(empty.reason ?? "", /no session file/);
 	assert.equal(empty.noSession, true);
-	assert.equal(checkSession(session(t, "{broken"), "app", []).status, "failed");
-	assert.equal(checkSession(session(t, "\u0000\u0001\n"), "app", []).status, "failed");
+	assert.equal(checkSession(session(t, "{broken\n")).status, "failed");
+	assert.equal(checkSession(session(t, "\u0000\u0001\n")).status, "failed");
 });
 
 test("with several session files the newest by name is used, and its path is reported", (t) => {
@@ -185,7 +202,7 @@ test("with several session files the newest by name is used, and its path is rep
 	writeFileSync(join(dir, "2026-01-01T00-00-00-000Z_old.jsonl"), jsonl([header, user("q")]));
 	const newest = join(dir, "2026-01-02T00-00-00-000Z_new.jsonl");
 	writeFileSync(newest, jsonl([header, user("q"), assistant("fresh", "stop")]));
-	const verdict = checkSession(dir, "app", []);
+	const verdict = checkSession(dir);
 	assert.equal(verdict.status, "complete");
 	assert.equal(verdict.sessionFile, newest);
 });

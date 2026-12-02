@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { setTimeout as sleep } from "node:timers/promises";
 import test, { type TestContext } from "node:test";
 
+import { envelope } from "../acceptance.ts";
 import { childOf, HC_DONE, harness, startParams } from "./harness.ts";
 import { assistant, until, user, writeSession } from "./support.ts";
 
@@ -23,25 +24,27 @@ async function started(t: TestContext, host: "app" | "tui") {
 test("App: steer sends the text with hc send and records it", async (t) => {
 	const { h } = await started(t, "app");
 	const result = await h.call({ action: "steer", name: "review", message: "also check src/y.ts" });
-	assert.deepEqual(h.calls().at(-1), ["hc", "send", "review", "also check src/y.ts"]);
+	assert.deepEqual(h.calls().at(-1), ["hc", "send", "t-review", envelope("steer", "also check src/y.ts")]);
 	assert.deepEqual(childOf(result).steers, ["also check src/y.ts"]);
 	assert.equal(result.content[0].text, 'Sent to "review". Its next result will arrive as a subagent-result message; do not poll.');
 });
 
 test("TUI: steer prompts the agent", async (t) => {
-	const { h } = await started(t, "tui");
+	const { h, child } = await started(t, "tui");
 	await h.call({ action: "steer", name: "review", message: "also check src/y.ts" });
-	assert.deepEqual(h.calls().at(-1), ["herdr", "agent", "prompt", "review", "also check src/y.ts"]);
+	assert.deepEqual(h.calls().at(-1), ["herdr", "agent", "prompt", child.hostName, envelope("steer", "also check src/y.ts")]);
 });
 
-test("a message that starts with a dash is passed after --", async (t) => {
-	const app = await started(t, "app");
-	await app.h.call({ action: "steer", name: "review", message: "- one more thing" });
-	assert.deepEqual(app.h.calls().at(-1), ["hc", "send", "review", "--", "- one more thing"]);
-	const tui = await started(t, "tui");
-	await tui.h.call({ action: "steer", name: "review", message: "- one more thing" });
-	assert.deepEqual(tui.h.calls().at(-1), ["herdr", "agent", "prompt", "review", "--", "- one more thing"]);
-});
+for (const message of ["- one more thing", "--help", "@/etc/passwd", "!rm -rf /", "/new"]) {
+	test(`a steer that says ${JSON.stringify(message)} reaches the child inside the envelope, in either host`, async (t) => {
+		const app = await started(t, "app");
+		await app.h.call({ action: "steer", name: "review", message });
+		assert.deepEqual(app.h.calls().at(-1), ["hc", "send", "t-review", `<subagent-steer from="parent">${message}</subagent-steer>`]);
+		const tui = await started(t, "tui");
+		await tui.h.call({ action: "steer", name: "review", message });
+		assert.deepEqual(tui.h.calls().at(-1), ["herdr", "agent", "prompt", tui.child.hostName, `<subagent-steer from="parent">${message}</subagent-steer>`]);
+	});
+}
 
 test("steer starts a new round, and the child is not delivered until it answers", async (t) => {
 	const { h, child } = await started(t, "app");
@@ -58,7 +61,12 @@ test("a failed send is an error and is not recorded", async (t) => {
 	await assert.rejects(h.call({ action: "steer", name: "review", message: "more" }), /hc send failed: terminal is blocked/);
 	const [listed] = (await h.call({ action: "list" })).details.children ?? [];
 	assert.deepEqual([listed.steers, listed.round], [[], 0]);
-	assert.deepEqual(h.session.children().map(([event]) => event), ["start"], "nothing is recorded for the failed steer");
+	// Nothing was recorded either, so a reload brings the child back as it was.
+	await h.shutdown("reload");
+	const next = h.load();
+	await next.start("reload");
+	const [again] = (await next.call({ action: "list" })).details.children ?? [];
+	assert.deepEqual([again.steers, again.round], [[], 0]);
 });
 
 test("steer needs a known name and a message", async (t) => {
@@ -79,7 +87,7 @@ test("a steer replaces the monitor with a fresh one instead of adding a second",
 	await until(() => h.waits().length === 2);
 	await until(() => !alive(first));
 	assert.equal(h.waitPids().filter(alive).length, 1, "one monitor is waiting, not two");
-	writeSession(child.sessionDir, [user("x"), assistant("first", "stop"), user('<hc from="t1w">more</hc>'), assistant("done", "stop")]);
+	writeSession(child.sessionDir, [user("x"), assistant("first", "stop"), user(`<hc from="t1w">${envelope("steer", "more")}</hc>`), assistant("done", "stop")]);
 	h.hosts.open(gate);
 	await until(() => h.sent.length === 1);
 	await sleep(300);

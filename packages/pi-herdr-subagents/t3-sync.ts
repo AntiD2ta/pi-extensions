@@ -1,24 +1,12 @@
 // Writes one T3 provider instance per profile combination, from the same profile file the subagent tool reads.
 // Usage: node --experimental-strip-types t3-sync.ts [--dry-run]
-import { constants, copyFileSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { chmodSync, constants, copyFileSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
+import { isDeepStrictEqual } from "node:util";
 
-import { agentDir, loadProfileFile, resolveProfiles } from "./profiles.ts";
+import { agentDir, capabilityArgs, loadProfileFile, resolveProfiles } from "./profiles.ts";
 import { errorMessage, expandHome, isRecord } from "./util.ts";
-
-const title = (name: string) => name.charAt(0).toUpperCase() + name.slice(1);
-
-/** T3 holds launchArgs as one space-separated string. T3 has no TUI, so only profile tools and extensions go in. */
-function launchArgs(tools: readonly string[], extensions: readonly string[]): string {
-	const spaced = extensions.find((path) => /\s/.test(path));
-	if (spaced) throw new Error(`extension path has whitespace, which T3 launchArgs cannot hold: ${spaced}`);
-	return [
-		...(tools.length > 0 ? ["--tools", tools.join(",")] : ["--no-tools"]),
-		"--no-skills", "--no-prompt-templates", "--no-extensions",
-		...extensions.flatMap((path) => ["-e", path]),
-	].join(" ");
-}
 
 function syncT3(options: { dryRun?: boolean } = {}) {
 	const dir = agentDir();
@@ -50,17 +38,24 @@ function syncT3(options: { dryRun?: boolean } = {}) {
 		const { tools, extensions } = resolveProfiles(profileFile, names, dir);
 		instances[id] = {
 			driver: "pi",
-			displayName: `Pi · ${names.map(title).join(" + ")}`,
+			displayName: `Pi · ${names.map((name) => name.charAt(0).toUpperCase() + name.slice(1)).join(" + ")}`,
 			enabled: true,
-			config: { ...baseConfig, launchArgs: launchArgs(tools, extensions) },
+			// T3 holds launchArgs as one string and splits it like a shell, so an argument with a space or quote is double-quoted.
+			config: { ...baseConfig, launchArgs: capabilityArgs(tools, extensions).map((arg) => (/[\s"'\\]/.test(arg) ? `"${arg.replace(/(["\\])/g, "\\$1")}"` : arg)).join(" ") },
 		};
 	}
 
-	const next = `${JSON.stringify({ ...settings, providerInstances: { ...existing, ...instances } }, null, 2)}\n`;
-	if (options.dryRun || next === original) return { settingsPath, instances, changed: next !== original };
+	const next = { ...settings, providerInstances: { ...existing, ...instances } };
+	// Formatting is not a change: only the parsed values decide.
+	const changed = !isDeepStrictEqual(settings, next);
+	if (options.dryRun || !changed) return { settingsPath, instances, changed };
 	const backupPath = `${settingsPath}.bak-${new Date().toISOString().replace(/\D/g, "")}`;
 	copyFileSync(settingsPath, backupPath, constants.COPYFILE_EXCL);
-	writeFileSync(settingsPath, next);
+	// T3 reloads this file on its own, so it is replaced in one rename and never seen half written.
+	const temp = join(dirname(settingsPath), `.settings.json.tmp-${process.pid}`);
+	writeFileSync(temp, `${JSON.stringify(next, null, 2)}\n`);
+	chmodSync(temp, statSync(settingsPath).mode & 0o7777);
+	renameSync(temp, settingsPath);
 	return { settingsPath, instances, changed: true, backupPath };
 }
 
