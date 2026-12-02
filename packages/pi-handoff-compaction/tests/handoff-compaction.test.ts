@@ -570,35 +570,245 @@ test("a failed automatic attempt does not block Pi's compaction once the write t
 	assert.equal(messages.length, 1, "the failed attempt must still suppress a retry");
 });
 
-for (const [label, allTools] of [["inactive", [{ name: "write" }]], ["unavailable", []]] as const) {
-	test(`handoff compaction reports a write tool that becomes ${label} after cancellation`, async () => {
-		const handlers = new Map<string, (event: never, ctx: never) => unknown>();
-		const notifications: Array<{ message: string; type?: string }> = [];
-		let activeTools = ["write"];
-		const pi = {
-			on(event: string, handler: (event: never, ctx: never) => unknown) { handlers.set(event, handler); },
-			getActiveTools: () => activeTools,
-			getAllTools: () => allTools,
-			sendUserMessage() { assert.fail("must not generate a handoff without an active write tool"); },
-			appendEntry() {},
-		} as unknown as ExtensionAPI;
-		const ctx = {
-			isIdle: () => true,
-			hasUI: true,
-			ui: { notify(message: string, type?: string) { notifications.push({ message, type }); } },
-		};
+type Compaction = { customInstructions?: string; onComplete?: () => void; onError?: (error: Error) => void };
 
-		handoffCompaction(pi);
-		const beforeCompact = handlers.get("session_before_compact");
-		const compactFailed = handlers.get("session_compact_failed");
-		assert.ok(beforeCompact);
-		assert.ok(compactFailed);
+// A handoff session whose active tools the test can change. It records what Powerline would see and what Pi was asked to do.
+function handoffSession(options: { idle?: boolean; compactThrows?: boolean } = {}) {
+	const handlers = new Map<string, (event: never, ctx: never) => unknown>();
+	const state = {
+		tools: ["read", "write"],
+		idle: options.idle ?? true,
+		messages: [] as string[],
+		compactions: [] as Compaction[],
+		events: [] as Array<{ kind: string; sessionId: string; orchestrationId: string; reason?: string }>,
+		notifications: [] as Array<{ message: string; type?: string }>,
+		entries: [] as Array<{ type: string; data: unknown }>,
+	};
+	const pi = {
+		on(event: string, handler: (event: never, ctx: never) => unknown) { handlers.set(event, handler); },
+		getActiveTools: () => state.tools,
+		sendUserMessage(message: string) { state.messages.push(message); },
+		appendEntry(type: string, data: unknown) { state.entries.push({ type, data }); },
+		events: { emit(_channel: string, data: never) { state.events.push(data); } },
+	} as unknown as ExtensionAPI;
+	const ctx = {
+		isIdle: () => state.idle,
+		hasUI: true,
+		ui: { notify(message: string, type?: string) { state.notifications.push({ message, type }); } },
+		compact(compaction: Compaction) {
+			if (options.compactThrows) throw new Error("stale context");
+			state.compactions.push(compaction);
+		},
+		sessionManager: { getLeafId: () => "handoff-boundary", getSessionId: () => "session-1" },
+	};
 
-		assert.deepEqual(await beforeCompact({ reason: "manual", branchEntries: [] } as never, ctx as never), { cancel: true });
-		activeTools = ["read"];
-		await compactFailed({ reason: "manual", aborted: true } as never, ctx as never);
-		const message = `Handoff compaction failed before context replacement: the write tool is ${label}. The conversation was not compacted.`;
-		assert.deepEqual(notifications, [{ message, type: "error" }]);
+	handoffCompaction(pi);
+	const hook = (name: string) => {
+		const handler = handlers.get(name);
+		assert.ok(handler, name);
+		return async (event: object = {}) => handler(event as never, ctx as never);
+	};
+	return {
+		state,
+		beforeCompact: hook("session_before_compact"),
+		compactFailed: hook("session_compact_failed"),
+		toolResult: hook("tool_result"),
+		agentEnd: hook("agent_end"),
+		beforeAgentStart: hook("before_agent_start"),
+		settled: hook("agent_settled"),
+		input: hook("input"),
+		handoffPath: () => state.messages[0]?.match(/^.*\n\n## Handoff path\n\n(.+)$/m)?.[1],
+		// Pi's compaction starts one macrotask after the fallback is chosen.
+		compactionStarted: () => new Promise<void>((resolve) => setTimeout(resolve, 0)),
+	};
+}
+
+// The orchestration held Powerline once and released it once, without a failure.
+function assertReleased(state: ReturnType<typeof handoffSession>["state"]) {
+	assert.deepEqual(state.events.map((event) => event.kind), ["hold", "release"]);
+	assert.equal(state.events[1]?.orchestrationId, state.events[0]?.orchestrationId);
+	assert.deepEqual(state.notifications, []);
+	assert.deepEqual(state.entries.filter((entry) => entry.type === "handoff-compaction-failure"), []);
+}
+
+test("handoff compaction falls back to Pi's built-in compaction when the write tool becomes inactive after cancellation", async () => {
+	const { state, beforeCompact, compactFailed, compactionStarted, input } = handoffSession();
+
+	assert.deepEqual(await beforeCompact({ reason: "manual", branchEntries: [], customInstructions: " Keep the API stable " }), { cancel: true });
+	state.tools = ["read"];
+	await compactFailed({ reason: "manual", aborted: true });
+	assert.deepEqual(await input({ source: "interactive", text: "Keep working." }), { action: "handled" }, "input waits until Pi's compaction starts");
+	assert.deepEqual(state.notifications, [{ message: "Compaction is in progress. Wait for it to finish.", type: "error" }]);
+	state.notifications.length = 0;
+	await compactionStarted();
+
+	assert.deepEqual(state.messages, [], "no handoff turn without write");
+	assert.deepEqual(state.compactions.map(({ customInstructions }) => customInstructions), ["Keep the API stable"]);
+	assert.equal(await beforeCompact({ reason: "manual", branchEntries: [] }), undefined, "Pi must be allowed to compact");
+	assert.deepEqual(await beforeCompact({ reason: "threshold", branchEntries: [] }), { cancel: true }, "competing requests wait");
+	assert.deepEqual(await input({ source: "interactive", text: "Keep working." }), { action: "continue" }, "Pi guards input while it compacts");
+
+	state.compactions[0]?.onComplete?.();
+	assertReleased(state);
+	assert.deepEqual(await input({ source: "interactive", text: "Keep working." }), { action: "continue" });
+	assert.equal(await beforeCompact({ reason: "manual", branchEntries: [] }), undefined, "no operation is left behind");
+});
+
+// A native threshold or overflow request arrives mid-run. Compacting before the run settles would abort it.
+for (const [label, lostBeforeCancellation] of [["before the cancellation is confirmed", true], ["while the run waits to settle", false]] as const) {
+	test(`handoff compaction waits for the original run to settle when the write tool becomes inactive ${label}`, async () => {
+		const { state, beforeCompact, compactFailed, compactionStarted, settled } = handoffSession({ idle: false });
+
+		assert.deepEqual(await beforeCompact({ reason: "threshold", branchEntries: [] }), { cancel: true });
+		if (lostBeforeCancellation) state.tools = ["read"];
+		await compactFailed({ reason: "threshold", aborted: true });
+		if (!lostBeforeCancellation) state.tools = ["read"];
+		await compactionStarted();
+		assert.equal(state.compactions.length, 0, "compacting now would abort the running turn");
+
+		await settled();
+		await compactionStarted();
+		assert.deepEqual(state.messages, [], "the handoff turn must not start without write");
+		assert.equal(state.compactions.length, 1);
+		state.compactions[0]?.onComplete?.();
+		assertReleased(state);
+	});
+}
+
+test("an aborted original run still cancels the handoff when the write tool is inactive", async () => {
+	const { state, beforeCompact, compactFailed, compactionStarted, settled } = handoffSession({ idle: false });
+
+	await beforeCompact({ reason: "threshold", branchEntries: [] });
+	state.tools = ["read"];
+	await compactFailed({ reason: "threshold", aborted: true });
+	await settled({ aborted: true });
+	await compactionStarted();
+
+	assert.deepEqual(state.compactions, []);
+	assert.deepEqual(state.notifications, [{
+		message: "Handoff compaction failed before context replacement: the original run was aborted. The conversation was not compacted.",
+		type: "error",
+	}]);
+	assert.deepEqual(state.events.map((event) => event.kind), ["hold", "failure"]);
+});
+
+for (const [label, writeResult] of [
+	["no write", undefined],
+	["a failed write", (path: string) => ({ path, isError: true })],
+	["a write to another path", () => ({ path: "/tmp/not-the-handoff.md", isError: false })],
+] as const) {
+	test(`handoff compaction falls back when the write tool becomes inactive during the handoff turn after ${label}`, async () => {
+		const { state, beforeCompact, compactFailed, compactionStarted, toolResult, settled, handoffPath } = handoffSession();
+
+		await beforeCompact({ reason: "manual", branchEntries: [], customInstructions: "Keep the API stable" });
+		await compactFailed({ reason: "manual", aborted: true });
+		assert.equal(state.messages.length, 1, "the handoff turn starts while write is active");
+		const path = handoffPath();
+		assert.ok(path);
+		state.tools = ["read"];
+		const result = writeResult?.(path);
+		if (result) await toolResult({ toolName: "write", input: { path: result.path }, isError: result.isError });
+		await settled();
+		await compactionStarted();
+
+		assert.equal(state.messages.length, 1);
+		assert.deepEqual(state.compactions.map(({ customInstructions }) => customInstructions), ["Keep the API stable"]);
+		assert.equal(await beforeCompact({ reason: "manual", branchEntries: [] }), undefined, "Pi must be allowed to compact");
+		state.compactions[0]?.onComplete?.();
+		assertReleased(state);
+	});
+}
+
+test("an aborted handoff turn still fails when the write tool is inactive", async () => {
+	const { state, beforeCompact, compactFailed, compactionStarted, agentEnd, settled } = handoffSession();
+
+	await beforeCompact({ reason: "manual", branchEntries: [] });
+	await compactFailed({ reason: "manual", aborted: true });
+	state.tools = ["read"];
+	await agentEnd({ messages: [{ role: "assistant", stopReason: "aborted" }] });
+	await settled();
+	await compactionStarted();
+
+	assert.deepEqual(state.compactions, []);
+	assert.deepEqual(state.notifications, [{
+		message: "Handoff compaction failed before context replacement: the handoff turn was aborted. The conversation was not compacted.",
+		type: "error",
+	}]);
+	assert.deepEqual(state.events.map((event) => event.kind), ["hold", "failure"]);
+});
+
+test("handoff compaction completes when the write tool becomes inactive after the document is written", async (t) => {
+	const { state, beforeCompact, compactFailed, compactionStarted, toolResult, beforeAgentStart, settled, input, handoffPath } = handoffSession();
+	t.after(() => { const path = handoffPath(); if (path) rmSync(path, { force: true }); });
+
+	await beforeCompact({ reason: "manual", branchEntries: [] });
+	await compactFailed({ reason: "manual", aborted: true });
+	const path = handoffPath();
+	assert.ok(path);
+	writeFileSync(path, handoffDocument());
+	await toolResult({ toolName: "write", input: { path }, isError: false });
+	state.tools = ["read"];
+	await settled();
+	await compactionStarted();
+
+	assert.equal(state.compactions.length, 1, "only the replacement compaction must start");
+	assert.deepEqual(await beforeCompact({ reason: "manual", preparation: { tokensBefore: 42 } }), {
+		compaction: {
+			summary: "The prior task state was externalized. Follow the next user message.",
+			firstKeptEntryId: "handoff-boundary",
+			tokensBefore: 42,
+		},
+	});
+	assert.deepEqual(await input({ source: "interactive", text: "Keep working." }), { action: "handled" });
+	state.notifications.length = 0;
+	state.compactions[0]?.onComplete?.();
+	assert.equal(state.messages.at(-1), `Read and follow ${path}`);
+	await beforeAgentStart({ prompt: `Read and follow ${path}` });
+	await settled();
+
+	assertReleased(state);
+	assert.deepEqual(await input({ source: "interactive", text: "Keep working." }), { action: "continue" });
+});
+
+test("an invalid handoff document still fails when the write tool becomes inactive after the write", async (t) => {
+	const { state, beforeCompact, compactFailed, compactionStarted, toolResult, settled, handoffPath } = handoffSession();
+	t.after(() => { const path = handoffPath(); if (path) rmSync(path, { force: true }); });
+
+	await beforeCompact({ reason: "manual", branchEntries: [] });
+	await compactFailed({ reason: "manual", aborted: true });
+	const path = handoffPath();
+	assert.ok(path);
+	writeFileSync(path, "## Goal and constraints\n\nOnly one section.");
+	await toolResult({ toolName: "write", input: { path }, isError: false });
+	state.tools = ["read"];
+	await settled();
+	await compactionStarted();
+
+	assert.deepEqual(state.compactions, []);
+	assert.deepEqual(state.notifications, [{
+		message: "Handoff compaction failed before context replacement: the handoff file is invalid. The conversation was not compacted.",
+		type: "error",
+	}]);
+});
+
+for (const failure of ["rejects", "throws"] as const) {
+	test(`handoff compaction reports a built-in fallback compaction that ${failure} and releases Powerline`, async () => {
+		const { state, beforeCompact, compactFailed, compactionStarted, input } = handoffSession({ compactThrows: failure === "throws" });
+
+		await beforeCompact({ reason: "manual", branchEntries: [] });
+		state.tools = ["read"];
+		await compactFailed({ reason: "manual", aborted: true });
+		await compactionStarted();
+		state.compactions[0]?.onError?.(new Error("model unavailable"));
+
+		const reason = failure === "rejects" ? "Pi's built-in compaction failed: model unavailable" : "Pi's built-in compaction could not be started";
+		assert.deepEqual(state.notifications, [{
+			message: `Handoff compaction failed before context replacement: ${reason}. The conversation was not compacted.`,
+			type: "error",
+		}]);
+		assert.deepEqual(state.events.map((event) => event.kind), ["hold", "failure"]);
+		assert.equal(state.events[1]?.orchestrationId, state.events[0]?.orchestrationId);
+		assert.deepEqual(await input({ source: "interactive", text: "Keep working." }), { action: "continue" });
 	});
 }
 
