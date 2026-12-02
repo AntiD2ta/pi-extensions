@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { chmodSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { chmodSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, renameSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 
+import { agentDir, buildPiArgs, capabilityArgs, loadProfileFile, resolveProfiles } from "../profiles.ts";
 import { setEnv, tempDir, touch, useProfiles } from "./support.ts";
 
 const cli = fileURLToPath(new URL("../t3-sync.ts", import.meta.url));
@@ -192,11 +193,52 @@ test("the new settings are renamed over the old file in one step, so T3 never re
 	assert.deepEqual(readdirSync(join(s.t3Home, "userdata")).filter((name) => name !== "settings.json" && !name.startsWith("settings.json.bak-")), []);
 });
 
-test("the settings file keeps its permissions", (t) => {
+test("the settings file keeps its permissions, whatever the umask", (t) => {
+	for (const [mode, mask] of [[0o600, 0o022], [0o664, 0o077]] as const) {
+		const s = setup(t);
+		chmodSync(s.settingsPath, mode);
+		const previous = process.umask(mask);
+		try {
+			assert.equal(run().code, 0);
+		} finally {
+			process.umask(previous);
+		}
+		assert.equal(statSync(s.settingsPath).mode & 0o777, mode, `mode ${mode.toString(8)} under umask ${mask.toString(8)}`);
+	}
+});
+
+test("a settings file that is a symlink stays one: its target is updated, and the link is kept", (t) => {
 	const s = setup(t);
-	chmodSync(s.settingsPath, 0o600);
-	assert.equal(run().code, 0);
-	assert.equal(statSync(s.settingsPath).mode & 0o777, 0o600);
+	const target = join(tempDir(t, "herdr-subagents-t3-real-"), "settings.json");
+	renameSync(s.settingsPath, target);
+	symlinkSync(target, s.settingsPath);
+
+	const result = run();
+
+	assert.equal(result.code, 0, result.stderr);
+	assert.ok(lstatSync(s.settingsPath).isSymbolicLink(), "still a link");
+	assert.equal(readlinkSync(s.settingsPath), target);
+	assert.ok(JSON.parse(readFileSync(target, "utf8")).providerInstances["pi-advisor"], "the target was updated");
+	assert.equal(readFileSync(join(s.t3Home, "userdata", s.backups()[0]), "utf8"), s.text, "the backup holds what the link led to");
+	assert.deepEqual(readdirSync(dirname(target)).filter((name) => name !== "settings.json"), [], "and no temp file is left beside the target");
+});
+
+test("a T3 instance and a Herdr child get the same capability flags from the same profiles", (t) => {
+	const s = setup(t);
+	const dry = run("--dry-run");
+	assert.equal(dry.code, 0, dry.stderr);
+	const instances = JSON.parse(dry.stdout) as Record<string, { config: { launchArgs: string } }>;
+	const file = loadProfileFile();
+	const names = file.t3?.instances ?? {};
+	assert.ok(Object.keys(names).length > 1);
+	for (const [id, profiles] of Object.entries(names)) {
+		const { tools, extensions } = resolveProfiles(file, profiles, agentDir());
+		const argv = buildPiArgs({ model: "m", thinking: "off", name: "n", sessionDir: "/d", tools, extensions, skills: [] });
+		// None of these paths has a space, so launchArgs splits on spaces into the same flags a Herdr child is started with.
+		assert.deepEqual(instances[id].config.launchArgs.split(" "), argv.slice(argv.indexOf("--session-dir") + 2), id);
+		assert.deepEqual(instances[id].config.launchArgs.split(" "), capabilityArgs(tools, extensions), id);
+	}
+	assert.equal(readFileSync(s.settingsPath, "utf8"), s.text);
 });
 
 test("T3CODE_HOME defaults to ~/.t3", (t) => {

@@ -6,6 +6,7 @@ import { CHILD_ENTRY, type Child, restoreChildren } from "../children.ts";
 const child = (overrides: Partial<Child> & { name: string }): Child => ({
 	host: "app",
 	hostName: `${overrides.name}-1a2b3c`,
+	session: "s1",
 	address: `t-${overrides.name}`,
 	cwd: "/work",
 	sessionDir: `/agent/subagents/s1/${overrides.name}-AbCdEf`,
@@ -37,18 +38,28 @@ test("the host name, the owning session and the time of the last steer come back
 	assert.deepEqual([restored.hostName, restored.session, restored.steerAt], ["a-1a2b3c", "s1", 1234]);
 });
 
-test("a record from before host names were unique falls back to the model's name", () => {
-	const { hostName: _hostName, ...legacy } = child({ name: "old" });
-	const [restored] = restoreChildren([entry("start", legacy)]);
-	assert.equal(restored.hostName, "old");
-	assert.equal(restored.session, undefined);
+// Records written before the current fields existed are not migrated, because nothing shipped with them.
+const legacy: Array<[string, Record<string, unknown>]> = [
+	["a host name", { hostName: undefined }],
+	["an owning session", { session: undefined }],
+	["the time of the last steer, though steers were sent", { steers: ["more"], round: 1, steerAt: undefined }],
+];
+
+for (const [lacks, change] of legacy) {
+	test(`a record that lacks ${lacks} is skipped, not given a stand-in`, () => {
+		assert.deepEqual(restoreChildren([entry("start", { ...child({ name: "old" }), ...change })]), []);
+	});
+}
+
+test("a record with no steers needs no time of a last steer", () => {
+	assert.deepEqual(restoreChildren([entry("start", child({ name: "a" }))]).map((record) => record.steerAt), [undefined]);
 });
 
 test("the last snapshot of each child wins, in the order the entries were appended", () => {
 	const restored = restoreChildren([
 		entry("start", child({ name: "a" })),
 		entry("start", child({ name: "b" })),
-		entry("steer", child({ name: "a", steers: ["more"], round: 1 })),
+		entry("steer", child({ name: "a", steers: ["more"], steerAt: 1234, round: 1 })),
 		entry("stop", child({ name: "b", status: "stopped" })),
 	]);
 	assert.deepEqual(restored.map((record) => [record.name, record.status, record.round, record.steers]), [

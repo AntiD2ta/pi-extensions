@@ -16,11 +16,16 @@ import { isAlive, otherSessions, ownState, processOwner, spawnWatcher, type Watc
 const NAME_PATTERN = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
 const RESULT_MESSAGE = "subagent-result";
-/** Longest failure reason, and most steering messages, a report shows. */
+/** Longest failure reason, and error text, in characters, and most steering messages, a report shows. */
 const MAX_REASON = 500;
 const MAX_STEERING = 10;
-/** Most children `list` shows, newest last. */
-const MAX_LISTED = 20;
+/** Longest row of `list`, in characters. */
+const MAX_ROW = 500;
+/** Between two children in one report. */
+const SEPARATOR = "\n\n---\n\n";
+/** What the notice that points at the rest of a cut reply takes, besides the path it names. */
+const NOTICE_BYTES = 160;
+const NOTICE_BREAKS = 2;
 
 /** Delays in milliseconds. Pi passes none, so these are the defaults. Tests pass shorter ones. */
 export interface Timing {
@@ -64,17 +69,20 @@ const parameters = Type.Object({
 
 type Params = Static<typeof parameters>;
 
+/** A verdict without what the child wrote: the reply and the error text stay in the session file. */
+type Recorded = Omit<Verdict, "text" | "detail">;
+
 export interface Details {
 	action: Params["action"];
 	child?: Child;
 	children?: Child[];
-	/** result: what the session file says. The reply itself stays in the session file. */
-	verdict?: Omit<Verdict, "text">;
+	/** result: what the session file says. */
+	verdict?: Recorded;
 }
 
 /** The details of a subagent-result message: one entry per child in it. A notice is a child that needs attention but has no result yet. */
 export interface Delivered {
-	results: Array<{ child: Child; verdict: Omit<Verdict, "text">; notice?: Notice }>;
+	results: Array<{ child: Child; verdict: Recorded; notice?: Notice }>;
 }
 
 /** What waits out the batch window for a child: its result, or a notice. */
@@ -93,8 +101,8 @@ function need(value: string | undefined, field: string, action: string): string 
 
 const clip = (text: string, max: number) => (text.length > max ? `${text.slice(0, max)}…` : text);
 
-function withoutReply(verdict: Verdict): Omit<Verdict, "text"> {
-	const { text: _reply, ...rest } = verdict;
+function withoutReply(verdict: Verdict): Recorded {
+	const { text: _reply, detail: _detail, ...rest } = verdict;
 	return rest;
 }
 
@@ -106,11 +114,29 @@ function steeringText(steering: readonly Steering[]): string {
 	return `\n\nMessages sent to the child after its task (${steering.length}${more}):\n${lines.join("\n")}`;
 }
 
-/** The final reply, cut to what a tool result may carry, with a pointer to the rest. `share` children split the limit. */
-function replyText(text: string, sessionFile: string | undefined, share: number): string {
-	const maxBytes = Math.floor(DEFAULT_MAX_BYTES / share);
-	const cut = truncateHead(text, { maxLines: Math.floor(DEFAULT_MAX_LINES / share), maxBytes });
-	if (!cut.truncated) return text;
+/** What a text may take against Pi's limits: bytes, and line breaks (a text of n lines has n - 1). */
+interface Budget {
+	bytes: number;
+	breaks: number;
+}
+
+const weigh = (text: string): Budget => ({ bytes: Buffer.byteLength(text), breaks: text.split("\n").length - 1 });
+
+/** What one tool result may take. */
+const WHOLE: Budget = { bytes: DEFAULT_MAX_BYTES, breaks: DEFAULT_MAX_LINES - 1 };
+
+/** The fence a child's words sit in. A closing tag inside them is defused. */
+const open = (name: string) => `<subagent-output name="${name}">\n`;
+const CLOSE = "\n</subagent-output>";
+const defuse = (text: string) => text.replaceAll("</subagent-output", "<\\/subagent-output");
+
+/** The final reply, cut to what `room` leaves for it, with a pointer to the rest. */
+function replyText(text: string, sessionFile: string | undefined, room: Budget): string {
+	const size = weigh(text);
+	if (size.bytes <= room.bytes && size.breaks <= room.breaks) return text;
+	// The pointer to the rest takes room too.
+	const maxBytes = Math.max(0, room.bytes - NOTICE_BYTES - Buffer.byteLength(sessionFile ?? ""));
+	const cut = truncateHead(text, { maxBytes, maxLines: Math.max(0, room.breaks - NOTICE_BREAKS + 1) });
 	// A first line longer than the limit comes back as nothing, so cut it by bytes instead.
 	if (cut.firstLineExceedsLimit) {
 		const head = Buffer.from(text).subarray(0, maxBytes).toString().replace(/\uFFFD$/, "");
@@ -119,16 +145,23 @@ function replyText(text: string, sessionFile: string | undefined, share: number)
 	return `${cut.content}\n\n[Output truncated: showing ${cut.outputLines} of ${cut.totalLines} lines. Full reply in ${sessionFile}]`;
 }
 
-/** A child that has a result, as the parent reads it. The reply sits in a fence, so it reads as the child's words and not the user's. */
-function resultText(child: Child, verdict: Verdict, share = 1): string {
+/**
+ * A child that has a result, as the parent reads it. What the child wrote sits in a fence, so it reads as the child's
+ * words and not the user's. `room` is all the text may take: the reply gets what the rest of it leaves.
+ */
+function resultText(child: Child, verdict: Verdict, room: Budget = WHOLE): string {
 	const steering = steeringText(verdict.steering);
 	const unconfirmed = verdict.unconfirmed ? "\nNote: this steer is not in the child's session, so the reply may not answer it." : "";
 	if (verdict.status === "complete") {
-		const reply = replyText(verdict.text ?? "", verdict.sessionFile, share).replaceAll("</subagent-output", "<\\/subagent-output");
-		return `complete: ${child.name}\n<subagent-output name="${child.name}">\n${reply}\n</subagent-output>${unconfirmed}${steering}`;
+		const head = `complete: ${child.name}\n${open(child.name)}`;
+		const tail = `${CLOSE}${unconfirmed}${steering}`;
+		const fixed = weigh(head + tail);
+		const reply = replyText(defuse(verdict.text ?? ""), verdict.sessionFile, { bytes: room.bytes - fixed.bytes, breaks: room.breaks - fixed.breaks });
+		return `${head}${reply}${tail}`;
 	}
+	const detail = verdict.detail ? `\n${open(child.name)}${defuse(clip(verdict.detail, MAX_REASON))}${CLOSE}` : "";
 	const file = verdict.sessionFile ? `\nSession file: ${verdict.sessionFile}` : "";
-	return `failed: ${child.name}: ${clip(verdict.reason ?? "", MAX_REASON)}${file}${unconfirmed}${steering}`;
+	return `failed: ${child.name}: ${clip(verdict.reason ?? "", MAX_REASON)}${detail}${file}${unconfirmed}${steering}`;
 }
 
 /** A child that is blocked or in error, as the parent reads it. */
@@ -142,14 +175,18 @@ function noticeText({ child, verdict, notice, note }: Queued): string {
 	return `${head}${said}${file}${steeringText(verdict.steering)}`;
 }
 
-/** The children, and rounds, whose results a subagent-result message carries. */
+/**
+ * The children, and rounds, whose results a report carries, or a `result` read gave the parent. A notice is not a
+ * result. A read counts when it left the child delivered, which a settled result does.
+ */
 function carried(details: unknown): Array<{ sessionDir: string; round: number }> {
-	if (!isRecord(details) || !Array.isArray(details.results)) return [];
-	return details.results.flatMap((result: unknown) => {
-		if (!isRecord(result) || result.notice !== undefined || !isRecord(result.child)) return [];
-		const { sessionDir, round } = result.child;
-		return typeof sessionDir === "string" && typeof round === "number" ? [{ sessionDir, round }] : [];
-	});
+	if (!isRecord(details)) return [];
+	const children: unknown[] = Array.isArray(details.results)
+		? details.results.flatMap((result: unknown) => (isRecord(result) && result.notice === undefined ? [result.child] : []))
+		: details.action === "result" && isRecord(details.child) && details.child.delivered === true
+			? [details.child]
+			: [];
+	return children.flatMap((child) => (isRecord(child) && typeof child.sessionDir === "string" && typeof child.round === "number" ? [{ sessionDir: child.sessionDir, round: child.round }] : []));
 }
 
 const reply = (text: string, details: Details, isError?: boolean) => ({
@@ -178,6 +215,11 @@ export default function (pi: ExtensionAPI, overrides: Partial<Timing> = {}) {
 	const lifetime = new AbortController();
 	let sessionId = "";
 	let flushTimer: ReturnType<typeof setTimeout> | undefined;
+	/**
+	 * The parent is in the middle of a run. Pi would put a message sent now in its own queue, where nothing can take it
+	 * back, so reports wait here until the run settles.
+	 */
+	let busy = false;
 
 	const live = () => [...children.values()].filter((child) => child.status !== "stopped");
 
@@ -230,30 +272,47 @@ export default function (pi: ExtensionAPI, overrides: Partial<Timing> = {}) {
 		child.host === "app" ? `App terminal ${child.address}` : `Herdr tab ${child.tabId}, pane ${child.paneId}`;
 
 	const judge = (child: Child): Verdict => {
-		const verdict = checkSession(child.sessionDir);
+		const verdict = checkSession(child.sessionDir, child.host);
 		if (child.status === "stopped") return verdict;
 		// A starting child has no session file yet. That is not a failure.
 		if (verdict.noSession) return { status: "pending", noSession: true, steering: verdict.steering };
-		const recorded = verdict.steering.filter((message) => message.source === "parent").length;
-		if (recorded >= child.steers.length) return verdict;
+		// The latest steer is in the file once a message of its round is. A steer the child missed earlier does not matter.
+		if (child.round === 0 || verdict.steering.some((message) => message.round === child.round)) return verdict;
 		// The child has not taken the last steer in, so the reply in its file is an older round's. A reply written after
 		// the steer was sent is the answer all the same, though the steer was never recorded.
 		if (verdict.repliedAt !== undefined && child.steerAt !== undefined && verdict.repliedAt > child.steerAt) return { ...verdict, unconfirmed: true };
 		return { status: "pending", steering: verdict.steering, sessionFile: verdict.sessionFile };
 	};
 
-	/** Send everything that settled in the window as one message. A follow-up, so a busy parent finishes first. */
+	/** The parent has no use for a report of this child's current round: it is dropped, whether waiting or on its way. */
+	const withdraw = (child: Child) => {
+		outbox.delete(child.sessionDir);
+		inFlight.delete(child.sessionDir);
+	};
+
+	/**
+	 * Send everything that settled in the window as one message, once the parent is between runs. When it is in one, the
+	 * reports stay here, where a steer or a stop can still take them back, until it settles. If a run starts in the
+	 * moment between, the follow-up delivery queues the message behind it.
+	 */
 	const flush = () => {
+		clearTimeout(flushTimer);
 		flushTimer = undefined;
+		if (busy || outbox.size === 0) return;
 		const batch = [...outbox.values()];
 		outbox.clear();
-		if (batch.length === 0) return;
-		const share = Math.max(1, batch.filter((item) => !item.notice).length);
-		const report = batch.map((item) => (item.notice ? noticeText(item) : resultText(item.child, item.verdict, share))).join("\n\n---\n\n");
+		// Each child in the message gets an equal share of what Pi lets one hold after the intro and the separators.
+		const intro = `${REPORT_INTRO}\n\n`;
+		const overhead = weigh(intro + SEPARATOR.repeat(batch.length - 1));
+		const share: Budget = {
+			bytes: Math.floor((DEFAULT_MAX_BYTES - overhead.bytes) / batch.length),
+			breaks: Math.floor((DEFAULT_MAX_LINES - 1 - overhead.breaks) / batch.length),
+		};
+		const report = batch.map((item) => (item.notice ? noticeText(item) : resultText(item.child, item.verdict, share))).join(SEPARATOR);
 		pi.sendMessage<Delivered>(
 			{
 				customType: RESULT_MESSAGE,
-				content: `${REPORT_INTRO}\n\n${report}`,
+				content: `${intro}${report}`,
 				display: true,
 				details: { results: batch.map(({ child, verdict, notice }) => ({ child, verdict: withoutReply(verdict), ...(notice ? { notice } : {}) })) },
 			},
@@ -267,6 +326,8 @@ export default function (pi: ExtensionAPI, overrides: Partial<Timing> = {}) {
 	};
 
 	const queue = (child: Child, item: Queued) => {
+		// A session that has shut down sends nothing more.
+		if (lifetime.signal.aborted) return;
 		outbox.set(child.sessionDir, item);
 		if (!flushTimer) {
 			flushTimer = setTimeout(flush, timing.batchMs);
@@ -330,17 +391,20 @@ export default function (pi: ExtensionAPI, overrides: Partial<Timing> = {}) {
 	 * out like any other. Then what the host holds for it is removed, and only once that is done is the child stopped.
 	 * One whose removal failed stays on the watcher's list, and `stop`, a quit or a reload tries again.
 	 */
-	const retire = async (child: Child, verdict: Verdict) => {
-		disarm(child);
-		child.notice = undefined;
-		settle(child, verdict);
-		const warnings = await ops.cleanup(child, true);
-		if (warnings.length > 0) return;
-		child.status = "stopped";
-		// A report on its way records the child when it lands, so that a reload before then tells the parent again.
-		if (child.delivered) persist("stop", child);
-		syncWatcher();
-	};
+	const retire = (child: Child, verdict: Verdict) =>
+		exclusive(child, async () => {
+			// A stop that came first has ended it already.
+			if (child.status === "stopped") return;
+			disarm(child);
+			child.notice = undefined;
+			settle(child, verdict);
+			const warnings = await ops.cleanup(child, true);
+			if (warnings.length > 0) return;
+			child.status = "stopped";
+			// A report on its way records the child when it lands, so that a reload before then tells the parent again.
+			if (child.delivered) persist("stop", child);
+			syncWatcher();
+		});
 
 	/** Stop every monitor and probe, and drop what was waiting to be sent. The children are left alone. */
 	const quiet = () => {
@@ -443,35 +507,36 @@ export default function (pi: ExtensionAPI, overrides: Partial<Timing> = {}) {
 
 	const result = (params: Params) => {
 		const child = find(params.name, "result");
-		const id = child.sessionDir;
-		const verdict = judge(child);
-		const stopped = child.status === "stopped";
-		// A provider error Pi may still retry is no result until the monitor has settled the child on it.
-		const retrying = verdict.status === "failed" && verdict.transient === true && child.status === "pending";
-		const final = verdict.status !== "pending" && !retrying;
-		if (!stopped && !retrying) child.status = verdict.status;
-		// The parent has a settled result now, so it is not sent again. A stopped child has a report to cancel only while one is on its way.
-		if (final && !child.delivered && (!stopped || outbox.has(id) || inFlight.has(id))) {
-			child.delivered = true;
-			child.notice = undefined;
-			outbox.delete(id);
-			inFlight.delete(id);
-			persist("result", child);
-		}
-		const details: Details = { action: "result", child, verdict: withoutReply(verdict) };
-		if (final) return reply(resultText(child, verdict), details, verdict.status === "failed");
-		if (stopped) return reply(`stopped: ${child.name} ended without a final reply.${steeringText(verdict.steering)}`, details);
-		const note = child.hostNote ? ` Host said: ${clip(child.hostNote, 300)}.` : "";
-		const state =
-			child.notice === "blocked"
-				? "is blocked and needs a person"
-				: child.notice === "error" || retrying
-					? "reported an error and may recover"
-					: "is still working";
-		return reply(
-			`pending: ${child.name} ${state}.${verdict.noSession ? " It has no session file yet." : ""}${note} Its result arrives as a subagent-result message; do not poll.${steeringText(verdict.steering)}`,
-			details,
-		);
+		// A read waits for what is in flight on the child, so it never reads one that is half changed.
+		return exclusive(child, async () => {
+			const verdict = judge(child);
+			const stopped = child.status === "stopped";
+			// A provider error Pi may still retry is no result until the monitor has settled the child on it.
+			const retrying = verdict.status === "failed" && verdict.transient === true && child.status === "pending";
+			const final = verdict.status !== "pending" && !retrying;
+			if (!stopped && !retrying) child.status = verdict.status;
+			// The parent has a settled result now, so it is not sent again. A stopped child has a report to cancel only while one is on its way.
+			if (final && !child.delivered && (!stopped || outbox.has(child.sessionDir) || inFlight.has(child.sessionDir))) {
+				child.delivered = true;
+				child.notice = undefined;
+				withdraw(child);
+				persist("result", child);
+			}
+			const details: Details = { action: "result", child, verdict: withoutReply(verdict) };
+			if (final) return reply(resultText(child, verdict), details, verdict.status === "failed");
+			if (stopped) return reply(`stopped: ${child.name} ended without a final reply.${steeringText(verdict.steering)}`, details);
+			const note = child.hostNote ? ` Host said: ${clip(child.hostNote, 300)}.` : "";
+			const state =
+				child.notice === "blocked"
+					? "is blocked and needs a person"
+					: child.notice === "error" || retrying
+						? "reported an error and may recover"
+						: "is still working";
+			return reply(
+				`pending: ${child.name} ${state}.${verdict.noSession ? " It has no session file yet." : ""}${note} Its result arrives as a subagent-result message; do not poll.${steeringText(verdict.steering)}`,
+				details,
+			);
+		});
 	};
 
 	const steer = (params: Params) => {
@@ -480,7 +545,7 @@ export default function (pi: ExtensionAPI, overrides: Partial<Timing> = {}) {
 		return exclusive(child, async () => {
 			if (child.status === "stopped") throw new Error(`"${child.name}" is stopped`);
 			const sentAt = Date.now();
-			await ops.steer(child, envelope("steer", message));
+			await ops.steer(child, envelope("steer", message, child.round + 1));
 			child.steers.push(message);
 			child.steerAt = sentAt;
 			child.round += 1;
@@ -488,9 +553,8 @@ export default function (pi: ExtensionAPI, overrides: Partial<Timing> = {}) {
 			child.status = "pending";
 			child.notice = undefined;
 			child.hostNote = undefined;
-			// The new round's result is the one to send. An older round's report, queued or not yet landed, must not pass for it.
-			outbox.delete(child.sessionDir);
-			inFlight.delete(child.sessionDir);
+			// The new round's result is the one to send. An older round's report, waiting here, must not pass for it.
+			withdraw(child);
 			persist("steer", child);
 			// A steer starts a new round, so the monitor starts over: no pause carried over, no episode, nothing reported yet.
 			arm(child);
@@ -500,14 +564,21 @@ export default function (pi: ExtensionAPI, overrides: Partial<Timing> = {}) {
 
 	/** End the child and remove what the host holds for it. It counts as stopped only once that is done. Returns what went wrong. */
 	const stopChild = async (child: Child): Promise<string[]> => {
+		// A retirement that ran first has ended it already.
+		if (child.status === "stopped") return [];
 		disarm(child);
+		// A report waiting for the parent is set aside while the child is being stopped, and comes back if it cannot be.
+		const held = outbox.get(child.sessionDir);
 		outbox.delete(child.sessionDir);
 		const warnings = await ops.cleanup(child);
 		if (warnings.length > 0) {
+			if (held) queue(child, held);
 			// Still there, so still watched: a later look at it can finish what this left.
 			arm(child);
 			return warnings;
 		}
+		// The parent asked for the end, so the report is not wanted.
+		withdraw(child);
 		child.status = "stopped";
 		persist("stop", child);
 		syncWatcher();
@@ -522,7 +593,7 @@ export default function (pi: ExtensionAPI, overrides: Partial<Timing> = {}) {
 			const warnings = await stopChild(child);
 			if (warnings.length > 0) {
 				return reply(
-					`Could not stop "${child.name}": it is still on ${where(child)}. Stop it again to retry.\n${warnings.map((warning) => `- ${warning}`).join("\n")}`,
+					`Could not stop "${child.name}": it is still on ${where(child)}. Stop it again to retry.\n${warnings.map((warning) => `- ${clip(warning, 300)}`).join("\n")}`,
 					{ action: "stop", child },
 					true,
 				);
@@ -536,12 +607,11 @@ export default function (pi: ExtensionAPI, overrides: Partial<Timing> = {}) {
 		if (all.length === 0) return reply("No subagents started in this session.", { action: "list", children: [] });
 		const shown = params.all ? all : live();
 		if (shown.length === 0) return reply(`No running subagents (${all.length} stopped; list with all: true).`, { action: "list", children: [] });
-		const lines = shown.slice(-MAX_LISTED).map((child) => {
+		const rows = shown.map((child) => {
 			const note = child.status === "pending" && child.hostNote ? `, host said: ${clip(child.hostNote, 300)}` : "";
-			return `- ${child.name}: ${child.status}, ${where(child)}, tools: ${child.tools.join(",") || "none"}, outlive: ${child.outlive}, session dir: ${child.sessionDir}${note}`;
+			return clip(`- ${child.name}: ${child.status}, ${where(child)}, tools: ${child.tools.join(",") || "none"}, outlive: ${child.outlive}, session dir: ${child.sessionDir}${note}`, MAX_ROW);
 		});
-		const older = shown.length > MAX_LISTED ? `\n(${shown.length - MAX_LISTED} older not shown)` : "";
-		return reply(`${lines.join("\n")}${older}`, { action: "list", children: shown });
+		return reply(rows.join("\n"), { action: "list", children: shown });
 	};
 
 	pi.registerTool(
@@ -569,8 +639,17 @@ export default function (pi: ExtensionAPI, overrides: Partial<Timing> = {}) {
 		}),
 	);
 
-	// A report counts as delivered when its message lands in the parent's transcript, not when it is queued: Escape
-	// can clear the queue first.
+	// A report held here waits for the parent to be between runs. Pi emits `agent_settled` after every run, and a message
+	// sent from its handler starts the next one.
+	pi.on("agent_start", () => {
+		busy = true;
+	});
+	pi.on("agent_settled", () => {
+		busy = false;
+		flush();
+	});
+
+	// A report counts as delivered when its message lands in the parent's transcript, not when it is queued.
 	pi.on("message_end", (event) => {
 		const { message } = event;
 		if (message.role !== "custom" || message.customType !== RESULT_MESSAGE) return;
@@ -586,24 +665,34 @@ export default function (pi: ExtensionAPI, overrides: Partial<Timing> = {}) {
 
 	// The session file is the source of truth: rebuild the children from it, whatever started this runtime. Only the
 	// children this session started are taken: a fork copies the entries of the session it was forked from.
+	// The parent has a child's result only if its transcript holds it, as a report or as what `result` returned. The
+	// record can say more, because Pi tells an extension a message has ended before it writes the message.
 	// A child the host no longer has is judged once from its session file, delivered if the parent lacks it, and
 	// stopped. A result that came in while no monitor ran is delivered now, once, unless the parent's transcript
 	// already holds it. Every live child gets a monitor again, which in the end watches for its exit.
 	pi.on("session_start", async (_event, ctx) => {
 		sessionId = ctx.sessionManager.getSessionId();
 		const entries = ctx.sessionManager.getEntries();
-		const landed = new Set<string>();
+		const transcribed = new Set<string>();
 		for (const entry of entries) {
-			if (!isRecord(entry) || entry.type !== "custom_message" || entry.customType !== RESULT_MESSAGE) continue;
-			for (const { sessionDir, round } of carried(entry.details)) landed.add(`${sessionDir}#${round}`);
+			if (!isRecord(entry)) continue;
+			const details =
+				entry.type === "custom_message" && entry.customType === RESULT_MESSAGE
+					? entry.details
+					: entry.type === "message" && isRecord(entry.message) && entry.message.role === "toolResult" && entry.message.toolName === "subagent"
+						? entry.message.details
+						: undefined;
+			for (const { sessionDir, round } of carried(details)) transcribed.add(`${sessionDir}#${round}`);
 		}
 		for (const child of restoreChildren(entries)) {
-			if (child.host !== host || (child.session !== undefined && child.session !== sessionId)) continue;
-			if (landed.has(`${child.sessionDir}#${child.round}`)) child.delivered = true;
+			if (child.host !== host || child.session !== sessionId) continue;
+			child.delivered = transcribed.has(`${child.sessionDir}#${child.round}`);
 			children.set(child.sessionDir, child);
 		}
 		const candidates = live();
 		const reasons = await Promise.all(candidates.map((child) => ops.gone(child, lifetime.signal)));
+		// A shutdown that came in during the probes ends the adoption: nothing may be scheduled after it.
+		if (lifetime.signal.aborted) return;
 		const retiring: Array<Promise<void>> = [];
 		for (const [index, child] of candidates.entries()) {
 			const reason = reasons[index];

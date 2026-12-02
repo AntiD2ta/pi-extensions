@@ -1,13 +1,13 @@
 import assert from "node:assert/strict";
 import { type ChildProcess, spawn } from "node:child_process";
-import { existsSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { watch, writeWatchState } from "../watcher.ts";
-import { installFakeHosts, tempDir } from "./support.ts";
+import { readWatchState, sweep, watch, writeWatchState } from "../watcher.ts";
+import { installFakeHosts, tempDir, until } from "./support.ts";
 
 const appChild = { host: "app", name: "review", hostName: "review-1a2b3c", address: "t-review" } as const;
 const tuiChild = { host: "tui", name: "fix", hostName: "fix-4d5e6f", tabId: "w1:t-fix", paneId: "w1:p-fix" } as const;
@@ -125,19 +125,116 @@ test("a child that cannot be removed the first time stays on the list and is tri
 	assert.equal(existsSync(stateFile), false);
 });
 
-test("the watcher tries a few times and then gives up, so it never runs forever", async (t) => {
+/** A process that has ended, so its pid is not a live process's. */
+async function deadPid(): Promise<number> {
+	const proc = spawn(process.execPath, ["-e", ""], { stdio: "ignore" });
+	await new Promise((resolve) => proc.once("exit", resolve));
+	if (proc.pid === undefined) throw new Error("process did not start");
+	return proc.pid;
+}
+
+test("the watcher tries a few times and then stops, keeping in its state file the children it could not remove", async (t) => {
 	const hosts = installFakeHosts(t);
 	const stateFile = join(tempDir(t), "watch.json");
-	writeWatchState(stateFile, { children: [appChild] });
+	writeWatchState(stateFile, { owner: "pi-1", watcher: 4242, token: "mine", children: [appChild, tuiChild] });
 	hosts.respond("hc rm", { code: 1, stderr: "the terminal is still running" });
 	const parent = fakeParent(t);
 	parent.kill();
 	await parent.exited;
 
-	await watch(parent.pid, stateFile, undefined, 1);
+	await watch(parent.pid, stateFile, "mine", 1);
 
-	assert.equal(hosts.calls().filter((call) => call[1] === "rm").length, 5);
-	assert.equal(existsSync(stateFile), false);
+	assert.equal(hosts.calls().filter((call) => call[1] === "rm").length, 5, "five tries, and no more");
+	assert.deepEqual(readWatchState(stateFile), { owner: "pi-1", watcher: undefined, token: "mine", children: [appChild] }, "the one it removed is off the list, and no watcher serves the file any more");
+});
+
+test("a state file that another watcher took over during the cleanup is left as it is, whatever became of the children", async (t) => {
+	for (const answer of [{}, { code: 1, stderr: "the terminal is still running" }]) {
+		const hosts = installFakeHosts(t);
+		const stateFile = join(tempDir(t), "watch.json");
+		writeWatchState(stateFile, { owner: "pi-1", token: "old", children: [appChild] });
+		const gate = hosts.gate("rm");
+		hosts.respond("hc rm", { gate, ...answer });
+		const parent = fakeParent(t);
+		parent.kill();
+		await parent.exited;
+
+		const finished = watch(parent.pid, stateFile, "old", 1);
+		await until(() => hosts.calls().some((call) => call[1] === "rm"));
+		// A process that took the same pid has started its own watcher and written its own list.
+		const replacement = { owner: "pi-2", token: "new", watcher: 7, children: [tuiChild] };
+		writeWatchState(stateFile, replacement);
+		hosts.open(gate);
+		await finished;
+
+		assert.deepEqual(readWatchState(stateFile), replacement, JSON.stringify(answer));
+	}
+});
+
+test("a new watcher finishes the cleanup a dead one left: the children stay on a dead process's list until it is done", async (t) => {
+	const hosts = installFakeHosts(t);
+	const dir = tempDir(t);
+	const left = join(dir, `watch-${await deadPid()}.json`);
+	writeWatchState(left, { owner: "pi-1", token: "old", children: [appChild, tuiChild] });
+	hosts.respond("hc rm", [{ code: 1, stderr: "the terminal is still running" }, {}]);
+	const parent = fakeParent(t);
+
+	await sweep(dir, parent.pid, 1);
+
+	assert.equal(hosts.calls().filter((call) => call[1] === "rm").length, 2, "the first removal failed, so it was tried again");
+	assert.equal(existsSync(left), false, "nothing is left to do");
+});
+
+test("a new watcher keeps what it cannot remove for the one after it", async (t) => {
+	const hosts = installFakeHosts(t);
+	const dir = tempDir(t);
+	const left = join(dir, `watch-${await deadPid()}.json`);
+	writeWatchState(left, { owner: "pi-1", token: "old", children: [appChild] });
+	hosts.respond("hc rm", { code: 1, stderr: "the terminal is still running" });
+	const parent = fakeParent(t);
+
+	await sweep(dir, parent.pid, 1);
+
+	assert.deepEqual(readWatchState(left)?.children, [appChild]);
+});
+
+test("a new watcher leaves alone what belongs to a live process: its own list, another Pi's, and a file a watcher still serves", async (t) => {
+	const hosts = installFakeHosts(t);
+	const dir = tempDir(t);
+	const own = fakeParent(t);
+	const other = fakeParent(t);
+	const server = fakeParent(t);
+	writeWatchState(join(dir, `watch-${own.pid}.json`), { token: "own", children: [appChild] });
+	writeWatchState(join(dir, `watch-${other.pid}.json`), { token: "other", children: [appChild] });
+	// The Pi that owned this file is dead, but its watcher is still working through the list.
+	writeWatchState(join(dir, `watch-${await deadPid()}.json`), { token: "busy", watcher: server.pid, children: [appChild] });
+	writeFileSync(join(dir, "notes.txt"), "not a state file");
+
+	await sweep(dir, own.pid, 1);
+
+	assert.deepEqual(hosts.calls(), []);
+	assert.equal(readdirSync(dir).length, 4);
+});
+
+test("a watcher that starts sweeps first: the children a dead process's watcher left are cleaned by the new one", { timeout: 60_000 }, async (t) => {
+	const hosts = installFakeHosts(t);
+	const dir = tempDir(t);
+	const left = join(dir, `watch-${await deadPid()}.json`);
+	writeWatchState(left, { token: "old", children: [{ ...appChild, address: "t-left", hostName: "left-aaaaaa" }] });
+	const parent = fakeParent(t);
+	const mine = join(dir, `watch-${parent.pid}.json`);
+	writeWatchState(mine, { token: "mine", children: [appChild] });
+	const script = fileURLToPath(new URL("../watcher.ts", import.meta.url));
+	const watcher = spawn(process.execPath, ["--experimental-strip-types", script, String(parent.pid), mine, "mine"], { stdio: "ignore" });
+	t.after(() => {
+		watcher.kill("SIGKILL");
+	});
+
+	await until(() => hosts.calls().some((call) => call[1] === "rm" && call[2] === "t-left"), 60_000);
+
+	assert.deepEqual(hosts.calls(), [["hc", "kill", "t-left"], ["hc", "rm", "t-left"]], "only the dead process's child, and the live parent's is not touched");
+	await until(() => !existsSync(left));
+	assert.equal(existsSync(mine), true);
 });
 
 test("a watcher whose token is not the file's has been replaced, so it ends without touching a child", async (t) => {

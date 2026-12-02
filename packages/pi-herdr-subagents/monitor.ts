@@ -40,7 +40,8 @@ interface Watch {
  * after WAIT_SEC. A stop that settles nothing is not polled: the TUI waits for the child to work again, and the App
  * asks again after a growing pause. A child that is blocked or in error is reported once. One in error fails when
  * the host no longer shows it working after that. One that exited or is gone is over, and settles with its result,
- * or as failed when it has none. After a result, the watch goes on for the end of the child alone.
+ * or as failed when it has none. After a result, the watch goes on for the end of the child alone, and a host that
+ * fails meanwhile is asked again after a growing pause, never given up on.
  */
 export async function watchChild(watch: Watch): Promise<void> {
 	let failures = 0;
@@ -54,8 +55,14 @@ export async function watchChild(watch: Watch): Promise<void> {
 
 	while (!watch.signal.aborted) {
 		const startedAt = Date.now();
-		const hostWait = await watch.ops.wait(watch.child, WAIT_SEC, watch.signal, forWork);
+		let hostWait = await watch.ops.wait(watch.child, WAIT_SEC, watch.signal, forWork);
 		if (watch.signal.aborted) return;
+		// The notice said the child may recover, and a wait for work that ran out of time can have missed it working.
+		// Before that counts against the child, the host is asked once more.
+		if (forWork && notice === "error" && hostWait.timedOut) {
+			hostWait = { ...hostWait, status: await watch.ops.status?.(watch.child, watch.signal) };
+			if (watch.signal.aborted) return;
+		}
 		const gap = () => pause(watch.cycleMs - (Date.now() - startedAt));
 
 		// Working: the host says so, or the wait for a stop ran out of time, or the wait for work ended.
@@ -98,8 +105,9 @@ export async function watchChild(watch: Watch): Promise<void> {
 		}
 
 		if (hostWait.error) {
-			if (failures >= MAX_HOST_FAILURES) return finished ? undefined : watch.onSettled(failedWith(verdict, `lost contact with the host (${hostWait.error})`));
-			await gap();
+			if (failures >= MAX_HOST_FAILURES && !finished) return watch.onSettled(failedWith(verdict, `lost contact with the host (${hostWait.error})`));
+			// With the result out, the child's end is all that is left to see, so a host that keeps failing is asked again, less and less often.
+			await (finished ? pause(BACKOFF[Math.min(failures - 1, BACKOFF.length - 1)] * watch.cycleMs) : gap());
 			continue;
 		}
 

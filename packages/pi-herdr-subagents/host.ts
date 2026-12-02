@@ -69,6 +69,8 @@ export interface HostOps {
 	gone(child: ChildRef, signal?: AbortSignal): Promise<string | undefined>;
 	/** The host can wait for a stopped child to work again, so a stopped child needs no polling. */
 	canWaitForWork: boolean;
+	/** The status the host reports for the child now, when it can be asked at once. A host that cannot has no such call. */
+	status?(child: ChildRef, signal?: AbortSignal): Promise<string | undefined>;
 	/** Wait until the child stops working, or, with `forWork`, until it starts working again. */
 	wait(child: ChildRef, timeoutSec: number, signal?: AbortSignal, forWork?: boolean): Promise<HostWait>;
 	steer(child: ChildRef, message: string): Promise<void>;
@@ -158,8 +160,16 @@ function failure(what: string, result: ExecResult): Error {
 	return new Error(`${what} failed: ${said(result)}`);
 }
 
-/** Whether a command failed because what it names does not exist: hc exits 3 for that. A command that succeeded says no. */
-const isMissing = ({ code, stderr, stdout }: ExecResult) => code !== 0 && (code === 3 || /not[ _-]?found/i.test(`${stderr}\n${stdout}`));
+/**
+ * Whether a command failed because what it names does not exist, which only the host's own answer says: hc exits 3, and
+ * herdr's JSON error carries `agent_not_found` or `tab_not_found`. Words that merely say so, like a shell's "command not
+ * found", are a failure of another kind. A command that succeeded says no.
+ */
+function isMissing(result: ExecResult): boolean {
+	if (result.code === 0) return false;
+	const code = field(parseJson(result.stderr.trim()) ?? parseJson(result.stdout.trim()), "error", "code");
+	return result.code === 3 || code === "agent_not_found" || code === "tab_not_found";
+}
 
 /** Run the cleanup commands in order. A command that finds nothing to clean is no problem. */
 async function runCleanup(steps: Array<[string, () => Promise<ExecResult>]>): Promise<string[]> {
@@ -233,10 +243,11 @@ const tuiOps: HostOps = {
 		const paneId = field(created, "result", "root_pane", "pane_id");
 		if (typeof tabId !== "string" || typeof paneId !== "string") {
 			// A tab that was made and cannot be used is closed, whatever else the answer lacks.
-			if (typeof tabId === "string") await herdr(["tab", "close", tabId]);
+			if (typeof tabId === "string") await tuiOps.cleanup({ host: "tui", name, hostName, tabId }, true);
 			throw new Error(`herdr tab create returned no tab and pane ids: ${tab.stdout.trim()}`);
 		}
-		onCreated({ host: "tui", name, hostName, tabId, paneId });
+		const ref: ChildRef = { host: "tui", name, hostName, tabId, paneId };
+		onCreated(ref);
 		try {
 			const args = ["agent", "start", hostName, "--kind", "pi", "--pane", paneId, "--timeout", String(AGENT_START_TIMEOUT_MS), "--", ...piArgs];
 			let started = await herdr(args, { signal });
@@ -249,7 +260,7 @@ const tuiOps: HostOps = {
 			const prompted = await herdr(["agent", "prompt", hostName, task]);
 			if (prompted.code !== 0) throw failure("herdr agent prompt", prompted);
 		} catch (error) {
-			await herdr(["tab", "close", tabId]);
+			await tuiOps.cleanup(ref, true);
 			throw error;
 		}
 	},
@@ -260,6 +271,11 @@ const tuiOps: HostOps = {
 	},
 
 	canWaitForWork: true,
+
+	async status(child, signal) {
+		const result = await herdr(["agent", "get", child.hostName], { timeoutMs: PROBE_TIMEOUT_MS, signal });
+		return result.code === 0 ? herdrStatus(parseJson(result.stdout)) : undefined;
+	},
 
 	async wait(child, timeoutSec, signal, forWork = false) {
 		const result = await herdr(

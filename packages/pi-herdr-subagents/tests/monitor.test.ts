@@ -3,7 +3,9 @@ import { setTimeout as sleep } from "node:timers/promises";
 import test from "node:test";
 
 import { envelope } from "../acceptance.ts";
-import { childOf, fenced, HC_DONE, HC_TIMEOUT, harness, intro, startParams } from "./harness.ts";
+import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES } from "@earendil-works/pi-coding-agent";
+
+import { childOf, fenced, HC_DONE, HC_TIMEOUT, harness, hcExited, intro, startParams } from "./harness.ts";
 import { assistant, toolUse, until, user, writeSession } from "./support.ts";
 
 function alive(pid: number): boolean {
@@ -107,7 +109,7 @@ test("a failed child is delivered with the reason and its session file", async (
 	const file = writeSession(child.sessionDir, [user("x"), assistant(undefined, "length", { errorMessage: "Request ran long." })]);
 	h.hosts.open(gate);
 	await until(() => h.sent.length === 1);
-	assert.equal(h.sent[0].message.content, `${intro}\n\nfailed: review: child stopped at its output length limit: Request ran long.\nSession file: ${file}`);
+	assert.equal(h.sent[0].message.content, `${intro}\n\nfailed: review: child stopped at its output length limit\n${fenced("review", "Request ran long.")}\nSession file: ${file}`);
 	assert.equal(h.sent[0].message.details.results[0].child.status, "failed");
 	assert.equal(h.sent[0].message.details.results[0].verdict.status, "failed");
 });
@@ -118,7 +120,7 @@ test("the report lists the messages sent to the child after its task, the human'
 	writeSession(child.sessionDir, [
 		user(envelope("task", "task")),
 		assistant("first", "stop"),
-		user(`<hc from="t1w">${envelope("steer", "also check y")}</hc>`),
+		user(`<hc from="t1w">${envelope("steer", "also check y", 1)}</hc>`),
 		assistant("second", "stop"),
 		user("please skip the tests directory"),
 		assistant("final answer", "stop"),
@@ -165,7 +167,7 @@ test("a steer starts a new round: the next result is delivered once more", async
 
 	await h.call({ action: "steer", name: "review", message: "also check y" });
 	await until(() => h.waits().length >= 2);
-	writeSession(child.sessionDir, [user("task"), assistant("first reply", "stop"), user(`<hc from="t1w">${envelope("steer", "also check y")}</hc>`), assistant("second reply", "stop")]);
+	writeSession(child.sessionDir, [user("task"), assistant("first reply", "stop"), user(`<hc from="t1w">${envelope("steer", "also check y", 1)}</hc>`), assistant("second reply", "stop")]);
 	h.hosts.open(second);
 	await until(() => h.sent.length === 2);
 
@@ -404,7 +406,7 @@ test("a steer while the previous result waits in the batch window drops that rep
 	const [listed] = (await h.call({ action: "list" })).details.children ?? [];
 	assert.deepEqual([listed.status, listed.round, listed.delivered], ["pending", 1, false]);
 
-	writeSession(child.sessionDir, [user("x"), assistant("first reply", "stop"), user(`<hc from="t1w">${envelope("steer", "more")}</hc>`), assistant("second reply", "stop")]);
+	writeSession(child.sessionDir, [user("x"), assistant("first reply", "stop"), user(`<hc from="t1w">${envelope("steer", "more", 1)}</hc>`), assistant("second reply", "stop")]);
 	h.hosts.open(second);
 	await until(() => h.sent.length === 1);
 	assert.match(h.sent[0].message.content, /second reply/);
@@ -422,8 +424,28 @@ test("children in one message split the size limit between them", async (t) => {
 	h.hosts.open(gates.a);
 	h.hosts.open(gates.b);
 	await until(() => h.sent.length === 1);
-	const truncations = h.sent[0].message.content.match(/\[Output truncated: showing 1000 of 1500 lines/g) ?? [];
-	assert.equal(truncations.length, 2, "each of the two replies gets half of the 2000 lines");
+	const shown = [...h.sent[0].message.content.matchAll(/\[Output truncated: showing (\d+) of 1500 lines/g)].map((match) => Number(match[1]));
+	assert.equal(shown.length, 2, "both replies are cut");
+	// Each reply gets half of the 2000 lines, less its own fence, the notice, and the report's intro and separator.
+	for (const lines of shown) assert.ok(lines <= 1000 && lines >= 990, `${lines} lines`);
+	assert.ok(h.sent[0].message.content.split("\n").length <= DEFAULT_MAX_LINES, "and the whole report fits");
+});
+
+test("children in one message split the byte limit too, with the intro and the separators counted", async (t) => {
+	const h = harness(t, "app", { timing: { batchMs: 800 } });
+	const names = ["a", "b", "c"];
+	const gates = Object.fromEntries(names.map((name) => [name, h.hosts.gate(name)]));
+	for (const name of names) h.hosts.respond(`hc wait|${name}`, { gate: gates[name], stdout: HC_DONE });
+	for (const name of names) {
+		const child = childOf(await h.call({ ...startParams, name }));
+		writeSession(child.sessionDir, [user("x"), assistant(`${"x".repeat(199)}\n`.repeat(1000), "stop")]);
+	}
+	for (const gate of Object.values(gates)) h.hosts.open(gate);
+	await until(() => h.sent.length === 1);
+	const { content } = h.sent[0].message;
+	assert.equal((content.match(/\[Output truncated/g) ?? []).length, 3, "every reply is cut");
+	assert.ok(Buffer.byteLength(content) <= DEFAULT_MAX_BYTES, `${Buffer.byteLength(content)} bytes`);
+	assert.ok(Buffer.byteLength(content) > DEFAULT_MAX_BYTES - 2000, "and the replies still fill what they may");
 });
 
 test("a reply from before a steer is not the new round's result", async (t) => {
@@ -443,7 +465,7 @@ test("a reply from before a steer is not the new round's result", async (t) => {
 	await until(() => h.waits().length >= 4);
 	assert.equal(h.sent.length, 1, "the old reply is not delivered again");
 
-	writeSession(child.sessionDir, [user("task"), assistant("first reply", "stop"), user(`<hc from="t1w">${envelope("steer", "more")}</hc>`), assistant("second reply", "stop")]);
+	writeSession(child.sessionDir, [user("task"), assistant("first reply", "stop"), user(`<hc from="t1w">${envelope("steer", "more", 1)}</hc>`), assistant("second reply", "stop")]);
 	await until(() => h.sent.length === 2);
 	assert.match(h.sent[1].message.content, /complete: review\n<subagent-output name="review">\nsecond reply/);
 });
@@ -457,4 +479,34 @@ test("a result still queued when its child is stopped is not sent", async (t) =>
 	await h.call({ action: "stop", name: "review" });
 	await sleep(1000);
 	assert.equal(h.sent.length, 0);
+});
+
+test("after its result is out, host errors do not end the watch for the child's exit", async (t) => {
+	const h = harness(t, "app", { timing: { cycleMs: 20, batchMs: 100 } });
+	const first = h.hosts.gate("first");
+	const down = { code: 1, stderr: "the core is restarting\n" };
+	// The result goes out, the host fails three times in a row, and then the child's program ends.
+	h.hosts.respond("hc wait|review", [{ gate: first, stdout: HC_DONE }, down, down, down, { stdout: hcExited(0) }]);
+	const child = childOf(await h.call(startParams));
+	writeSession(child.sessionDir, [user("x"), assistant("reported", "stop")]);
+	h.hosts.open(first);
+	await until(() => h.sent.length === 1);
+
+	await until(async () => (await h.call({ action: "list", all: true })).details.children?.[0]?.status === "stopped");
+	assert.ok(h.calls().some((call) => call[1] === "rm"), "its record is removed");
+	assert.equal(h.sent.length, 1, "and the result is not sent again");
+});
+
+test("a host that keeps failing after the result is out is asked again, less and less often, and never gives up", async (t) => {
+	const h = harness(t, "app", { timing: { cycleMs: 20, batchMs: 100 } });
+	const first = h.hosts.gate("first");
+	h.hosts.respond("hc wait|review", [{ gate: first, stdout: HC_DONE }, { code: 1, stderr: "the core is restarting\n" }]);
+	const child = childOf(await h.call(startParams));
+	writeSession(child.sessionDir, [user("x"), assistant("reported", "stop")]);
+	h.hosts.open(first);
+	await until(() => h.sent.length === 1);
+	await until(() => h.waits().length >= 6, 60_000);
+	const times = h.waitTimes();
+	// The pauses after the failures are 1, 3, 12 and 48 cycles: 1.28 seconds from the first failure to the sixth wait.
+	assert.ok(times[5] - times[1] >= 1200, `${times[5] - times[1]} ms from the first failure to the sixth wait`);
 });

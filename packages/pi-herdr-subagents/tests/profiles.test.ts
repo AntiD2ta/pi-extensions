@@ -104,7 +104,7 @@ test("pi argv carries the fixed flags, then tools, then extensions, then skills"
 	);
 });
 
-test("Herdr children and T3 instances share one builder for the flags that fix what a child can use", () => {
+test("a Herdr child's command line ends with the flags that fix what it can use", () => {
 	const flags = capabilityArgs(["read", "grep"], ["/e/one.ts", "builtin:codemode"]);
 	assert.deepEqual(flags, ["--tools", "read,grep", "--no-skills", "--no-prompt-templates", "--no-extensions", "-e", "/e/one.ts", "-e", "builtin:codemode"]);
 	const argv = buildPiArgs({ model: "m", thinking: "off", name: "n", sessionDir: "/d", tools: ["read", "grep"], extensions: ["/e/one.ts", "builtin:codemode"], skills: [] });

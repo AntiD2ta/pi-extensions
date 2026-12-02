@@ -1,6 +1,6 @@
 // Writes one T3 provider instance per profile combination, from the same profile file the subagent tool reads.
 // Usage: node --experimental-strip-types t3-sync.ts [--dry-run]
-import { chmodSync, constants, copyFileSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, constants, copyFileSync, fchmodSync, openSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
@@ -51,11 +51,20 @@ function syncT3(options: { dryRun?: boolean } = {}) {
 	if (options.dryRun || !changed) return { settingsPath, instances, changed };
 	const backupPath = `${settingsPath}.bak-${new Date().toISOString().replace(/\D/g, "")}`;
 	copyFileSync(settingsPath, backupPath, constants.COPYFILE_EXCL);
-	// T3 reloads this file on its own, so it is replaced in one rename and never seen half written.
-	const temp = join(dirname(settingsPath), `.settings.json.tmp-${process.pid}`);
-	writeFileSync(temp, `${JSON.stringify(next, null, 2)}\n`);
-	chmodSync(temp, statSync(settingsPath).mode & 0o7777);
-	renameSync(temp, settingsPath);
+	// T3 reloads this file on its own, so it is replaced in one rename and never seen half written. A link stays a link:
+	// the new file is written beside the target and renamed over it.
+	const target = realpathSync(settingsPath);
+	const temp = join(dirname(target), `.settings.json.tmp-${process.pid}`);
+	// It is created with the original's mode, so it is never more open than that.
+	const mode = statSync(target).mode & 0o7777;
+	const fd = openSync(temp, "wx", mode);
+	try {
+		fchmodSync(fd, mode);
+		writeFileSync(fd, `${JSON.stringify(next, null, 2)}\n`);
+	} finally {
+		closeSync(fd);
+	}
+	renameSync(temp, target);
 	return { settingsPath, instances, changed: true, backupPath };
 }
 

@@ -255,7 +255,7 @@ test("App: a provider error that the host no longer shows the child working on f
 	h.hosts.open(next);
 	await until(() => h.sent.length === 2);
 	assert.match(h.sent[0].message.content, /error: review reported an error\./);
-	assert.match(h.sent[1].message.content, new RegExp(`failed: review: child hit an error: context window exceeded\\nSession file: ${file.replaceAll("/", "\\/")}`));
+	assert.ok(h.sent[1].message.content.endsWith(`failed: review: child hit an error\n${fenced("review", "context window exceeded")}\nSession file: ${file}`));
 });
 
 test("TUI: an error with no sign of work is reported once, and when waiting for work times out the child fails", async (t) => {
@@ -272,6 +272,44 @@ test("TUI: an error with no sign of work is reported once, and when waiting for 
 	assert.match(h.sent[1].message.content, /failed: review: the child is in error and not working/);
 });
 
+test("TUI: when waiting for work times out after an error notice, the host is asked once more, and a child it shows working is not failed", async (t) => {
+	const h = harness(t, "tui", { timing: { cycleMs: 40, batchMs: 100 } });
+	const timeout = h.hosts.gate("timeout");
+	// The wait for work missed it: the agent is working again by the time it is asked.
+	h.hosts.respond("herdr agent wait|review", [{ stdout: tuiError }, { sleepMs: 600_000 }]);
+	h.hosts.respond("herdr agent wait|working", { gate: timeout, code: 1, stderr: '{"error":{"code":"timeout"}}' });
+	h.hosts.respond("herdr agent get", { stdout: tuiWorking });
+	const child = childOf(await h.call(startParams));
+	writeSession(child.sessionDir, [user("x"), toolUse()]);
+	await until(() => h.sent.length === 1);
+	await until(() => h.waits().length === 2);
+	assert.deepEqual(h.probes(), [], "the host is not asked while the wait for work runs");
+	h.hosts.open(timeout);
+
+	await until(() => h.waits().length === 3);
+	assert.deepEqual(h.probes(), [["herdr", "agent", "get", child.hostName]], "asked once, before anything was decided");
+	assert.deepEqual(h.waits()[2], normalWait(child.hostName), "the monitor is back to waiting for the child's stop");
+	await sleep(300);
+	assert.equal(h.sent.length, 1, "no failure");
+	const [listed] = (await h.call({ action: "list" })).details.children ?? [];
+	assert.deepEqual([listed.status, listed.notice], ["pending", undefined], "and the episode is over");
+});
+
+test("TUI: when the host shows the agent not working after the wait for work times out, the child fails", async (t) => {
+	const h = harness(t, "tui", { timing: { cycleMs: 40, batchMs: 100 } });
+	const timeout = h.hosts.gate("timeout");
+	h.hosts.respond("herdr agent wait|review", { stdout: tuiError });
+	h.hosts.respond("herdr agent wait|working", { gate: timeout, code: 1, stderr: '{"error":{"code":"timeout"}}' });
+	h.hosts.respond("herdr agent get", { stdout: tuiIdle });
+	const child = childOf(await h.call(startParams));
+	writeSession(child.sessionDir, [user("x"), toolUse()]);
+	await until(() => h.sent.length === 1);
+	h.hosts.open(timeout);
+	await until(() => h.sent.length === 2);
+	assert.match(h.sent[1].message.content, /failed: review: the child is in error and not working/);
+	assert.equal(h.probes().length, 1);
+});
+
 test("TUI: a provider error in the file is a notice first, then a failure if the agent does not work again", async (t) => {
 	const h = harness(t, "tui", { timing: { cycleMs: 40, batchMs: 100 } });
 	const timeout = h.hosts.gate("timeout");
@@ -283,7 +321,7 @@ test("TUI: a provider error in the file is a notice first, then a failure if the
 	h.hosts.open(timeout);
 	await until(() => h.sent.length === 2);
 	assert.match(h.sent[0].message.content, /error: review reported an error\./);
-	assert.match(h.sent[1].message.content, /failed: review: child hit an error: overloaded/);
+	assert.match(h.sent[1].message.content, /failed: review: child hit an error\n<subagent-output name="review">\noverloaded\n<\/subagent-output>/);
 });
 
 test("a reload while the child retries a provider error does not fail it, and the recovered reply arrives", async (t) => {

@@ -1,5 +1,5 @@
 import { execFileSync, spawn } from "node:child_process";
-import { mkdirSync, readdirSync } from "node:fs";
+import { copyFileSync, mkdirSync, readdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import type { TestContext } from "node:test";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -91,6 +91,12 @@ export interface Runtime {
 	hold: boolean;
 	/** Land a sent message in the parent's transcript, as Pi does when it takes the message from its queue. */
 	land(index?: number): void;
+	/** Pi's `message_end` for a sent message, without the transcript entry Pi writes just after it: Pi dying in between. */
+	endMessage(index?: number): void;
+	/** The parent starts a run, so Pi would queue what is sent now: `agent_start`. */
+	startRun(): Promise<void>;
+	/** The parent's run settles, and it is idle again: `agent_settled`. */
+	endRun(): Promise<void>;
 	call(params: Record<string, unknown>, signal?: AbortSignal): Promise<ToolResult>;
 	/** Fire `session_start` the way Pi does. */
 	start(reason?: StartReason): Promise<void>;
@@ -124,7 +130,7 @@ export interface Harness extends Runtime {
 	sessionDirs(): string[];
 	/** Files the extension keeps for its watcher. */
 	stateFiles(): string[];
-	/** What the watcher would ask of the host if the parent were gone now, given the list it holds. */
+	/** What the watcher would ask of the host if the parent were gone now, given the list it holds. It works on a copy, so the list stays. */
 	endedByWatcher(): Promise<string[][]>;
 	/** Process ids of the watchers running for a state file. */
 	watcherProcesses(stateFile: string): number[];
@@ -171,12 +177,17 @@ export function harness(t: TestContext, host: HostName, options: { timing?: Part
 		const landed = new Set<number>();
 		const state = { hold: false };
 		const ctx = { cwd, sessionManager: { getEntries: () => target.entries, getSessionId: () => target.id } };
+		const endMessage = (index = sent.length - 1) => {
+			const { message } = sent[index];
+			handlers.get("message_end")?.({ type: "message_end", message: { role: "custom", ...message, timestamp: Date.now() } }, ctx);
+		};
 		const land = (index = sent.length - 1) => {
 			const { message } = sent[index];
 			if (landed.has(index)) return;
 			landed.add(index);
+			// Pi tells the extensions a message has ended, and writes it to the session just after.
+			endMessage(index);
 			target.entries.push({ type: "custom_message", id: `message-${target.entries.length}`, customType: message.customType, content: message.content, display: message.display, details: message.details });
-			handlers.get("message_end")?.({ type: "message_end", message: { role: "custom", ...message, timestamp: Date.now() } }, ctx);
 		};
 		const pi = {
 			registerTool(registered: RegisteredTool) {
@@ -207,9 +218,19 @@ export function harness(t: TestContext, host: HostName, options: { timing?: Part
 				state.hold = value;
 			},
 			land,
+			endMessage,
+			startRun: async () => {
+				await handlers.get("agent_start")?.({ type: "agent_start" }, ctx);
+			},
+			endRun: async () => {
+				await handlers.get("agent_settled")?.({ type: "agent_settled" }, ctx);
+			},
 			call: async (params, signal) => {
 				if (!tool) throw new Error("the extension registered no tool");
-				return tool.execute("call-1", params, signal, undefined, ctx);
+				const result = await tool.execute("call-1", params, signal, undefined, ctx);
+				// Pi appends what a tool returned to the transcript, as a message.
+				target.entries.push({ type: "message", id: `result-${target.entries.length}`, message: { role: "toolResult", toolCallId: "call-1", toolName: "subagent", content: result.content, details: result.details, isError: result.isError ?? false } });
+				return result;
 			},
 			start: async (reason = "startup") => {
 				await handlers.get("session_start")?.({ type: "session_start", reason }, ctx);
@@ -246,6 +267,9 @@ export function harness(t: TestContext, host: HostName, options: { timing?: Part
 			first.hold = value;
 		},
 		land: first.land,
+		endMessage: first.endMessage,
+		startRun: first.startRun,
+		endRun: first.endRun,
 		call: first.call,
 		start: first.start,
 		shutdown: first.shutdown,
@@ -267,11 +291,14 @@ export function harness(t: TestContext, host: HostName, options: { timing?: Part
 				.flatMap((parent) => names(join(sessionsRoot, parent)).map((child) => join(sessionsRoot, parent, child))),
 		stateFiles,
 		endedByWatcher: async () => {
-			const [file] = stateFiles();
+			// The watcher cleans up and then settles its file, so it runs on a copy and the test goes on with the real one.
+			const copy = join(tmp, "watch-copy.json");
+			copyFileSync(stateFiles()[0], copy);
 			const parent = spawn(process.execPath, ["-e", ""], { stdio: "ignore" });
 			await new Promise((resolve) => parent.once("exit", resolve));
 			const before = hosts.calls().filter((call) => !isWait(call) && !isProbe(call)).length;
-			await watch(parent.pid ?? 0, file, undefined, 5);
+			await watch(parent.pid ?? 0, copy, undefined, 5);
+			rmSync(copy, { force: true });
 			return hosts.calls().filter((call) => !isWait(call) && !isProbe(call)).slice(before);
 		},
 		watcherProcesses: (stateFile) => {

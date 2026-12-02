@@ -321,6 +321,29 @@ test("TUI: when herdr agent start fails the tab is closed and no child is left b
 	assert.deepEqual(h.stateFiles(), []);
 });
 
+// The rollback closes the tab through the same cleanup the child's end uses, which never throws and tolerates a tab that is gone.
+for (const [label, close] of [
+	["is already gone", { code: 1, stderr: '{"error":{"code":"tab_not_found"}}' }],
+	["cannot be closed", { code: 1, stderr: "server busy\n" }],
+] as const) {
+	test(`TUI: a tab that ${label} when a failed agent start is rolled back does not hide the start error`, async (t) => {
+		const h = harness(t, "tui");
+		h.hosts.respond("herdr agent start", { code: 1, stderr: '{"error":{"code":"agent_not_ready"}}' });
+		h.hosts.respond("herdr tab close", close);
+		await assert.rejects(h.call(startParams), /herdr agent start failed: .*agent_not_ready/);
+		assert.deepEqual(h.calls().at(-1), ["herdr", "tab", "close", "w1:t-review"]);
+		assert.deepEqual(h.stateFiles(), []);
+	});
+
+	test(`TUI: a tab that ${label} when an unusable tab answer is rolled back does not hide the start error`, async (t) => {
+		const h = harness(t, "tui");
+		h.hosts.respond("herdr tab create", { stdout: JSON.stringify({ result: { tab: { tab_id: "w1:t-review" } } }) });
+		h.hosts.respond("herdr tab close", close);
+		await assert.rejects(h.call(startParams), /herdr tab create returned no tab and pane ids/);
+		assert.deepEqual(h.calls().slice(1), [["herdr", "tab", "close", "w1:t-review"]]);
+	});
+}
+
 /** What herdr says while the new tab's shell is not ready yet. */
 const paneBusy = (attempt: number) => ({
 	code: 1,

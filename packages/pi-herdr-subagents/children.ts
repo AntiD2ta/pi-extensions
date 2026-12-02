@@ -12,7 +12,7 @@ export interface Child extends ChildRef {
 	/** The child's session dir. It is unique to the child, so it is the child's id. */
 	sessionDir: string;
 	/** The id of the parent session that started the child. A fork copies the entries, but not the ownership. */
-	session?: string;
+	session: string;
 	outlive: boolean;
 	tools: string[];
 	/** The last status seen: pending until a result says otherwise. */
@@ -38,13 +38,15 @@ export interface ChildEntry {
 
 const text = (value: unknown) => (typeof value === "string" ? value : undefined);
 
-/** A persisted record, or undefined when it is not one. */
+/** A persisted record, or undefined when it is not one. A record that lacks a current field is not one: nothing is migrated. */
 function parseChild(value: unknown): Child | undefined {
 	if (!isRecord(value)) return undefined;
-	const { host, name, cwd, sessionDir, outlive, tools, status, steers, round, delivered } = value;
+	const { host, name, hostName, session, cwd, sessionDir, outlive, tools, status, steers, round, delivered } = value;
 	if (
 		(host !== "app" && host !== "tui") ||
 		typeof name !== "string" ||
+		typeof hostName !== "string" ||
+		typeof session !== "string" ||
 		typeof cwd !== "string" ||
 		typeof sessionDir !== "string" ||
 		typeof outlive !== "boolean" ||
@@ -52,16 +54,16 @@ function parseChild(value: unknown): Child | undefined {
 		(status !== "pending" && status !== "complete" && status !== "failed" && status !== "stopped") ||
 		!isStringArray(steers) ||
 		typeof round !== "number" ||
-		typeof delivered !== "boolean"
+		typeof delivered !== "boolean" ||
+		(steers.length > 0 && typeof value.steerAt !== "number")
 	) {
 		return undefined;
 	}
 	return {
 		host,
 		name,
-		// Records from before host names were unique have only the name.
-		hostName: text(value.hostName) ?? name,
-		session: text(value.session),
+		hostName,
+		session,
 		address: text(value.address),
 		tabId: text(value.tabId),
 		paneId: text(value.paneId),

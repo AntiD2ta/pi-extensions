@@ -24,7 +24,7 @@ async function started(t: TestContext, host: "app" | "tui") {
 test("App: steer sends the text with hc send and records it", async (t) => {
 	const { h } = await started(t, "app");
 	const result = await h.call({ action: "steer", name: "review", message: "also check src/y.ts" });
-	assert.deepEqual(h.calls().at(-1), ["hc", "send", "t-review", envelope("steer", "also check src/y.ts")]);
+	assert.deepEqual(h.calls().at(-1), ["hc", "send", "t-review", envelope("steer", "also check src/y.ts", 1)]);
 	assert.deepEqual(childOf(result).steers, ["also check src/y.ts"]);
 	assert.equal(result.content[0].text, 'Sent to "review". Its next result will arrive as a subagent-result message; do not poll.');
 });
@@ -32,17 +32,17 @@ test("App: steer sends the text with hc send and records it", async (t) => {
 test("TUI: steer prompts the agent", async (t) => {
 	const { h, child } = await started(t, "tui");
 	await h.call({ action: "steer", name: "review", message: "also check src/y.ts" });
-	assert.deepEqual(h.calls().at(-1), ["herdr", "agent", "prompt", child.hostName, envelope("steer", "also check src/y.ts")]);
+	assert.deepEqual(h.calls().at(-1), ["herdr", "agent", "prompt", child.hostName, envelope("steer", "also check src/y.ts", 1)]);
 });
 
 for (const message of ["- one more thing", "--help", "@/etc/passwd", "!rm -rf /", "/new"]) {
 	test(`a steer that says ${JSON.stringify(message)} reaches the child inside the envelope, in either host`, async (t) => {
 		const app = await started(t, "app");
 		await app.h.call({ action: "steer", name: "review", message });
-		assert.deepEqual(app.h.calls().at(-1), ["hc", "send", "t-review", `<subagent-steer from="parent">${message}</subagent-steer>`]);
+		assert.deepEqual(app.h.calls().at(-1), ["hc", "send", "t-review", `<subagent-steer from="parent" round="1">${message}</subagent-steer>`]);
 		const tui = await started(t, "tui");
 		await tui.h.call({ action: "steer", name: "review", message });
-		assert.deepEqual(tui.h.calls().at(-1), ["herdr", "agent", "prompt", tui.child.hostName, `<subagent-steer from="parent">${message}</subagent-steer>`]);
+		assert.deepEqual(tui.h.calls().at(-1), ["herdr", "agent", "prompt", tui.child.hostName, `<subagent-steer from="parent" round="1">${message}</subagent-steer>`]);
 	});
 }
 
@@ -53,6 +53,17 @@ test("steer starts a new round, and the child is not delivered until it answers"
 	assert.deepEqual([childOf(settled).status, childOf(settled).round, childOf(settled).delivered], ["complete", 0, true]);
 	const steered = childOf(await h.call({ action: "steer", name: "review", message: "more" }));
 	assert.deepEqual([steered.status, steered.round, steered.delivered], ["pending", 1, false]);
+});
+
+test("each steer is sent with the round it starts, and a failed one does not use up its round", async (t) => {
+	const { h } = await started(t, "app");
+	await h.call({ action: "steer", name: "review", message: "one" });
+	h.hosts.respond("hc send", { code: 1, stderr: "terminal is blocked" });
+	await assert.rejects(h.call({ action: "steer", name: "review", message: "lost" }), /hc send failed/);
+	h.hosts.respond("hc send", {});
+	await h.call({ action: "steer", name: "review", message: "two" });
+	const sends = h.calls().filter((call) => call[1] === "send").map((call) => call[3]);
+	assert.deepEqual(sends, [envelope("steer", "one", 1), envelope("steer", "lost", 2), envelope("steer", "two", 2)]);
 });
 
 test("a failed send is an error and is not recorded", async (t) => {
@@ -87,7 +98,7 @@ test("a steer replaces the monitor with a fresh one instead of adding a second",
 	await until(() => h.waits().length === 2);
 	await until(() => !alive(first));
 	assert.equal(h.waitPids().filter(alive).length, 1, "one monitor is waiting, not two");
-	writeSession(child.sessionDir, [user("x"), assistant("first", "stop"), user(`<hc from="t1w">${envelope("steer", "more")}</hc>`), assistant("done", "stop")]);
+	writeSession(child.sessionDir, [user("x"), assistant("first", "stop"), user(`<hc from="t1w">${envelope("steer", "more", 1)}</hc>`), assistant("done", "stop")]);
 	h.hosts.open(gate);
 	await until(() => h.sent.length === 1);
 	await sleep(300);

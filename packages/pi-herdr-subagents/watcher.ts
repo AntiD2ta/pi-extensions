@@ -2,7 +2,7 @@
 // The extension spawns this file detached: `node --experimental-strip-types watcher.ts <parent pid> <state file> <token>`.
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -87,22 +87,52 @@ export function isAlive(pid: number): boolean {
 	}
 }
 
+/**
+ * Clean up the children the state file lists, trying again a few times, with growing pauses, for any it could not
+ * remove. What is still there after that stays in the file for a later watcher to try, and the file goes when nothing
+ * is. A file that no longer holds the token it was read with was replaced, and is not this cleanup's to change.
+ */
+async function cleanUp(stateFile: string, state: WatchState, intervalMs: number): Promise<void> {
+	let remaining = state.children;
+	for (let attempt = 0; remaining.length > 0 && attempt < CLEANUP_ATTEMPTS; attempt++) {
+		if (attempt > 0) await sleep(intervalMs * 2 ** (attempt - 1));
+		const results = await Promise.all(remaining.map(async (entry) => ({ entry, warnings: await hostOps(entry.host).cleanup(entry) })));
+		remaining = results.filter((result) => result.warnings.length > 0).map((result) => result.entry);
+	}
+	const current = readWatchState(stateFile);
+	if (!current || current.token !== state.token) return;
+	if (remaining.length === 0) rmSync(stateFile, { force: true });
+	else writeWatchState(stateFile, { ...state, watcher: undefined, children: remaining });
+}
+
 /** Poll until the state file is gone, empty or served by a newer watcher, or the parent dies and its children are cleaned up. */
 export async function watch(parentPid: number, stateFile: string, token?: string, intervalMs = POLL_MS): Promise<void> {
 	for (;;) {
 		const state = readWatchState(stateFile);
 		if (!state || state.children.length === 0 || (token !== undefined && state.token !== token)) return;
-		if (!isAlive(parentPid)) {
-			let remaining = state.children;
-			for (let attempt = 0; remaining.length > 0 && attempt < CLEANUP_ATTEMPTS; attempt++) {
-				if (attempt > 0) await sleep(intervalMs * 2 ** (attempt - 1));
-				const results = await Promise.all(remaining.map(async (entry) => ({ entry, warnings: await hostOps(entry.host).cleanup(entry) })));
-				remaining = results.filter((result) => result.warnings.length > 0).map((result) => result.entry);
-			}
-			rmSync(stateFile, { force: true });
-			return;
-		}
+		if (!isAlive(parentPid)) return cleanUp(stateFile, state, intervalMs);
 		await sleep(intervalMs);
+	}
+}
+
+/**
+ * Finish what the watcher of a dead Pi left: children it could not remove stay in that Pi's state file. A new watcher
+ * tries them again. A file of a live process is not touched, and neither is one whose watcher is still at it.
+ */
+export async function sweep(dir: string, parentPid: number, intervalMs = POLL_MS): Promise<void> {
+	let names: string[];
+	try {
+		names = readdirSync(dir);
+	} catch {
+		return;
+	}
+	for (const name of names) {
+		const pid = Number(/^watch-(\d+)\.json$/.exec(name)?.[1]);
+		if (!pid || pid === parentPid || isAlive(pid)) continue;
+		const file = join(dir, name);
+		const state = readWatchState(file);
+		if (!state || (state.watcher !== undefined && isAlive(state.watcher))) continue;
+		await cleanUp(file, state, intervalMs);
 	}
 }
 
@@ -133,5 +163,7 @@ function isEntryPoint(): boolean {
 
 if (isEntryPoint()) {
 	const [pid, stateFile, token] = process.argv.slice(2);
+	// Failing to finish an earlier watcher's work must not take this one down.
+	void sweep(dirname(stateFile), Number(pid)).catch(() => {});
 	void watch(Number(pid), stateFile, token);
 }

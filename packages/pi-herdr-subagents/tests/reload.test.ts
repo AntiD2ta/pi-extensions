@@ -18,9 +18,6 @@ function alive(pid: number): boolean {
 	}
 }
 
-const probe = (host: "app" | "tui", hostName: string) => (host === "app" ? ["hc", "get", "t-review", "--json"] : ["herdr", "agent", "get", hostName]);
-const steerCall = (host: "app" | "tui", hostName: string) =>
-	host === "app" ? ["hc", "send", "t-review", envelope("steer", "more")] : ["herdr", "agent", "prompt", hostName, envelope("steer", "more")];
 const stopCalls = (host: "app" | "tui", hostName: string) =>
 	host === "app"
 		? [["hc", "kill", "t-review"], ["hc", "rm", "t-review"]]
@@ -50,12 +47,14 @@ for (const host of ["app", "tui"] as const) {
 		const next = h.load();
 		await next.start("reload");
 
-		assert.deepEqual(h.probes(), [probe(host, child.hostName)], "the host is asked whether the child is still there");
+		const probe = host === "app" ? ["hc", "get", "t-review", "--json"] : ["herdr", "agent", "get", child.hostName];
+		assert.deepEqual(h.probes(), [probe], "the host is asked whether the child is still there");
 		await until(() => h.waits().length === 2);
 		const [listed] = (await next.call({ action: "list" })).details.children ?? [];
 		assert.deepEqual([listed.name, listed.status, listed.host], ["review", "pending", host]);
 		await next.call({ action: "steer", name: "review", message: "more" });
-		assert.deepEqual(h.calls().at(-1), steerCall(host, child.hostName));
+		const steer = envelope("steer", "more", 1);
+		assert.deepEqual(h.calls().at(-1), host === "app" ? ["hc", "send", "t-review", steer] : ["herdr", "agent", "prompt", child.hostName, steer]);
 		assert.deepEqual(await h.endedByWatcher(), stopCalls(host, child.hostName), "and the watcher still covers it if Pi dies");
 	});
 }
@@ -119,7 +118,7 @@ test("a failure that happened in the gap is delivered after the reload too", asy
 	const next = h.load();
 	await next.start("reload");
 	await until(() => next.sent.length === 1);
-	assert.equal(next.sent[0].message.content, `${intro}\n\nfailed: review: child turn was aborted: stopped by the user\nSession file: ${file}`);
+	assert.equal(next.sent[0].message.content, `${intro}\n\nfailed: review: child turn was aborted\n${fenced("review", "stopped by the user")}\nSession file: ${file}`);
 });
 
 test("a result still waiting in the batch window when the session reloads is not lost", async (t) => {
@@ -186,6 +185,58 @@ test("a report that landed in the transcript is not sent again after a resume, e
 	assert.equal(next.sent.length, 0);
 	const [listed] = (await next.call({ action: "list" })).details.children ?? [];
 	assert.equal(listed.delivered, true);
+});
+
+test("a report recorded as delivered whose message never reached the transcript is sent again once", async (t) => {
+	const h = harness(t, "app");
+	await h.start();
+	h.hold = true;
+	h.hosts.respond("hc wait|review", { stdout: HC_DONE });
+	const child = childOf(await h.call(startParams));
+	writeSession(child.sessionDir, [user("x"), assistant("the reply", "stop")]);
+	await until(() => h.sent.length === 1);
+	// Pi tells the extension the message ended, and writes it to the session just after. It died in between.
+	h.endMessage();
+	const [event, recorded] = h.session.children().at(-1) ?? [];
+	assert.deepEqual([event, recorded?.delivered], ["result", true], "the record says delivered");
+	await h.shutdown("resume");
+
+	const next = h.load();
+	await next.start("resume");
+	await until(() => next.sent.length === 1);
+	assert.equal(next.sent[0].message.content, h.sent[0].message.content);
+	await sleep(300);
+	assert.equal(next.sent.length, 1);
+
+	// This time it lands, so a later resume leaves it alone.
+	await next.shutdown("resume");
+	const third = h.load();
+	await third.start("resume");
+	await sleep(500);
+	assert.equal(third.sent.length, 0);
+});
+
+test("a result the parent read counts as delivered after a resume only while the read is in the transcript", async (t) => {
+	const h = harness(t, "app");
+	await h.start();
+	const child = childOf(await h.call(startParams));
+	writeSession(child.sessionDir, [user("x"), assistant("the reply", "stop")]);
+	await h.call({ action: "result", name: "review" });
+	await h.shutdown("resume");
+
+	const kept = h.load();
+	await kept.start("resume");
+	await sleep(600);
+	assert.equal(kept.sent.length, 0, "the read is in the transcript, so there is nothing to send");
+	await kept.shutdown("resume");
+
+	// The record says delivered, but the read never reached the transcript, as when Pi died between the two.
+	const trimmed = newSession("session-1");
+	trimmed.entries.push(...h.session.entries.filter((entry) => entry.type !== "message"));
+	const lost = h.load({ session: trimmed });
+	await lost.start("resume");
+	await until(() => lost.sent.length === 1);
+	assert.match(lost.sent[0].message.content, /the reply/);
 });
 
 test("children adopted together are delivered in one message", async (t) => {
@@ -391,7 +442,7 @@ test("whatever happened to a child, a reload brings back what list showed, read 
 	await h.start();
 	const child = childOf(await h.call(startParams));
 	await h.call({ action: "steer", name: "review", message: "more" });
-	writeSession(child.sessionDir, [user("x"), assistant("first", "stop"), user(`<hc from="t1w">${envelope("steer", "more")}</hc>`), assistant("done", "stop")]);
+	writeSession(child.sessionDir, [user("x"), assistant("first", "stop"), user(`<hc from="t1w">${envelope("steer", "more", 1)}</hc>`), assistant("done", "stop")]);
 	await h.call({ action: "result", name: "review" });
 	const shape = (children: Array<Record<string, unknown>> | undefined) => children?.map((entry) => [entry.name, entry.hostName, entry.status, entry.steers, entry.round, entry.delivered]);
 	const shown = shape((await h.call({ action: "list" })).details.children as unknown as Array<Record<string, unknown>>);
@@ -433,14 +484,14 @@ test("a steer sent before a reload is still told from a human's message after it
 	writeSession(child.sessionDir, [
 		user(envelope("task", "task")),
 		assistant("first", "stop"),
-		user(envelope("steer", "also check y")),
+		user(envelope("steer", "also check y", 1)),
 		assistant("second", "stop"),
 		user("a person typed this"),
 		assistant("final", "stop"),
 	]);
 	const result = await next.call({ action: "result", name: "review" });
 	assert.deepEqual(result.details.verdict?.steering, [
-		{ source: "parent", text: "also check y" },
+		{ source: "parent", text: "also check y", round: 1 },
 		{ source: "human", text: "a person typed this" },
 	]);
 });
@@ -462,13 +513,33 @@ test("children recorded for another host are left alone", async (t) => {
 		customType: CHILD_ENTRY,
 		data: {
 			event: "start",
-			child: { host: "app", name: "review", address: "t-review", cwd: "/x", sessionDir: "/y", outlive: false, tools: [], status: "pending", steers: [], round: 0, delivered: false },
+			child: { host: "app", name: "review", hostName: "review-1a2b3c", session: "session-1", address: "t-review", cwd: "/x", sessionDir: "/y", outlive: false, tools: [], status: "pending", steers: [], round: 0, delivered: false },
 		},
 	});
 	await h.start("resume");
 	assert.deepEqual(h.probes(), []);
 	assert.deepEqual(h.waits(), []);
 	assert.equal((await h.call({ action: "list" })).content[0].text, "No subagents started in this session.");
+});
+
+test("a record written before the current fields is left alone: the host is not asked about it and nothing is recorded", async (t) => {
+	const h = harness(t, "app");
+	// No host name and no owning session: nothing shipped with such records, so they are not migrated.
+	h.session.entries.push({
+		type: "custom",
+		customType: CHILD_ENTRY,
+		data: {
+			event: "start",
+			child: { host: "app", name: "review", address: "t-review", cwd: "/x", sessionDir: "/y", outlive: false, tools: [], status: "pending", steers: [], round: 0, delivered: false },
+		},
+	});
+	const entries = h.session.entries.length;
+	await h.start("resume");
+	await sleep(300);
+	assert.deepEqual(h.hosts.calls(), [], "no probe, no wait, no cleanup");
+	assert.equal(h.session.entries.length, entries, "and no entry");
+	assert.deepEqual(h.stateFiles(), []);
+	assert.equal((await h.call({ action: "list", all: true })).content[0].text, "No subagents started in this session.");
 });
 
 test("entries that are not child records are ignored on restore", async (t) => {

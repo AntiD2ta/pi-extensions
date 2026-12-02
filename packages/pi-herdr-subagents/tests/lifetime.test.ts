@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { existsSync } from "node:fs";
+import { existsSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import test from "node:test";
 
 import { childOf, harness, startParams } from "./harness.ts";
@@ -84,6 +85,17 @@ for (const host of ["app", "tui"] as const) {
 		assert.equal(result.isError, undefined);
 	});
 
+	test(`${host}: a command that is not found is no removal: words alone do not say the host has nothing`, async (t) => {
+		const h = harness(t, host);
+		await h.call(startParams);
+		// The shell cannot find the binary: exit 127, and not the host's own answer that the child is gone.
+		h.hosts.respond(removal[host].command, { code: 127, stderr: `sh: ${host === "app" ? "hc" : "herdr"}: command not found\n` });
+		const failed = await h.call({ action: "stop", name: "review" });
+		assert.equal(failed.isError, true);
+		assert.match(failed.content[0].text, new RegExp(`Could not stop "review"[\\s\\S]*- ${removal[host].command} failed: .*command not found`));
+		assert.equal(childOf(failed).status, "pending", "still running");
+	});
+
 	test(`${host}: a stop whose removal failed does not count: the child stays running and listed, and stop tries again`, async (t) => {
 		const h = harness(t, host);
 		await h.call(startParams);
@@ -116,9 +128,19 @@ for (const host of ["app", "tui"] as const) {
 		// Only the child that could not be removed is still listed, and the watcher ends it once Pi is gone.
 		const cleaned = await h.endedByWatcher();
 		assert.ok(cleaned.length > 0 && cleaned.every((call) => call.join(" ").includes("second") || call.includes("w1:t-second")), JSON.stringify(cleaned));
-		assert.deepEqual(h.stateFiles(), []);
+		assert.equal(h.stateFiles().length, 1, "the list stays until the child is removed, for the watcher or the next one");
 	});
 }
+
+test("what the host said about a failed stop is cut, so a flood of output does not reach the model", async (t) => {
+	const h = harness(t, "app");
+	await h.call(startParams);
+	h.hosts.respond("hc rm", { code: 1, stderr: "e".repeat(5000) });
+	const failed = await h.call({ action: "stop", name: "review" });
+	const line = failed.content[0].text.split("\n").find((text) => text.startsWith("- hc rm failed: ")) ?? "";
+	assert.equal(line.length, "- ".length + 301, "the warning is 300 characters and an ellipsis");
+	assert.ok(line.endsWith("…"));
+});
 
 test("stop only works on children this session started", async (t) => {
 	const h = harness(t, "app");
@@ -163,14 +185,34 @@ test("list names the TUI tab and pane", async (t) => {
 	);
 });
 
-test("list shows at most the last twenty children, and says how many are left out", async (t) => {
+test("list shows every child, however many, and all: true shows the stopped ones too", async (t) => {
 	const h = harness(t, "app");
 	for (let index = 0; index < 22; index++) await h.call({ ...startParams, name: `child${String(index).padStart(2, "0")}` });
-	const listed = (await h.call({ action: "list" })).content[0].text.split("\n");
-	assert.equal(listed.length, 21);
-	assert.match(listed[0], /^- child02:/);
-	assert.match(listed[19], /^- child21:/);
-	assert.equal(listed[20], "(2 older not shown)");
+	await h.call({ action: "stop", name: "child00" });
+	const running = (await h.call({ action: "list" })).content[0].text.split("\n");
+	assert.equal(running.length, 21);
+	assert.match(running[0], /^- child01:/);
+	assert.match(running[20], /^- child21:/);
+	const every = (await h.call({ action: "list", all: true })).content[0].text.split("\n");
+	assert.equal(every.length, 22);
+	assert.match(every[0], /^- child00: stopped/);
+	assert.ok(!every.some((line) => /older not shown/.test(line)));
+});
+
+test("a row of list is cut when it is too long, and the full record stays in details", async (t) => {
+	const h = harness(t, "app");
+	const tools = Array.from({ length: 60 }, (_, index) => `tool_number_${index}`);
+	writeFileSync(join(h.agentDir, "subagent-profiles.json"), JSON.stringify({ profiles: { wide: { tools } } }));
+	await h.call({ ...startParams, profiles: ["wide"] });
+	const other = childOf(await h.call({ ...startParams, name: "other", profiles: [] }));
+
+	const result = await h.call({ action: "list" });
+	const [wide, plain] = result.content[0].text.split("\n");
+	assert.equal(wide.length, 501, "500 characters and an ellipsis");
+	assert.ok(wide.endsWith("…"));
+	assert.ok(wide.startsWith("- review: pending, App terminal t-review, tools: tool_number_0,"));
+	assert.equal(plain.includes(other.sessionDir), true, "a row of ordinary length is whole");
+	assert.deepEqual(result.details.children?.[0].tools, tools);
 });
 
 for (const host of ["app", "tui"] as const) {
@@ -250,7 +292,7 @@ test("a child is on the watcher's list before the TUI agent is ready", async (t)
 	assert.ok(!h.calls().some((call) => call[2] === "prompt"), "the task has not been sent yet");
 	assert.deepEqual((await h.endedByWatcher()).map((call) => call[2]), ["send-keys", "close"], "the tab it opened is on the list");
 	h.hosts.open(gate);
-	await starting.catch(() => undefined);
+	await starting;
 });
 
 test("reading a pending result leaves the child watched", async (t) => {

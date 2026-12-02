@@ -116,6 +116,31 @@ for (const host of ["app", "tui"] as const) {
 		assert.ok((await h.endedByWatcher()).length > 0, "it is still the watcher's to end");
 	});
 
+	// Words that say "not found" are not the host's answer that the child is gone: that is hc's exit 3, or herdr's own error code.
+	const notTheAnswer = {
+		app: [{ code: 127, stderr: "sh: hc: command not found\n" }, { code: 1, stderr: "terminal not found in the cache\n" }],
+		tui: [{ code: 127, stderr: "sh: herdr: command not found\n" }, { code: 1, stderr: '{"error":{"code":"workspace_not_found"}}' }],
+	};
+	for (const failure of notTheAnswer[host]) {
+		test(`${host}: a probe that fails with ${JSON.stringify(failure.stderr.trim())} says nothing about the child, so it is kept and nothing is removed`, async (t) => {
+			const h = harness(t, host);
+			await h.start();
+			await h.call(startParams);
+			await h.shutdown("reload");
+			h.hosts.respond(probe[host], failure);
+			const before = h.calls().length;
+			const waits = h.waits().length;
+
+			const next = h.load();
+			await next.start("reload");
+
+			await until(() => h.waits().length > waits);
+			assert.deepEqual(h.calls().slice(before), []);
+			assert.match((await next.call({ action: "list" })).content[0].text, /^- review: pending/);
+			assert.equal(next.sent.length, 0);
+		});
+	}
+
 	test(`${host}: a probe that succeeds says the child is there, whatever its output says`, async (t) => {
 		const h = harness(t, host);
 		await h.start();
@@ -378,6 +403,24 @@ for (const host of ["app", "tui"] as const) {
 		assert.deepEqual(h.stateFiles(), []);
 	});
 }
+
+test("a quit that waits for a child's retirement does not end the child a second time", async (t) => {
+	const h = harness(t, "app");
+	const removal = h.hosts.gate("rm");
+	h.hosts.respond("hc wait|review", { stdout: hcExited(0) });
+	h.hosts.respond("hc rm", { gate: removal });
+	const child = childOf(await h.call(startParams));
+	writeSession(child.sessionDir, [user("x"), assistant("done", "stop")]);
+	await until(() => hasRemoval(h, "app"));
+
+	const quitting = h.shutdown("quit");
+	await sleep(300);
+	h.hosts.open(removal);
+	await quitting;
+
+	assert.equal(asksToEnd(h), false, "it is already gone, so nothing asks it to end");
+	assert.equal(h.calls().filter((call) => call[1] === "rm").length, 1, "and its record is removed once");
+});
 
 test("a removal that fails leaves the child running, listed and on the watcher's list, and the next reload tries again", async (t) => {
 	const h = harness(t, "app");
