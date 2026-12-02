@@ -13,7 +13,7 @@ const neutralCompactionSummary = "The prior task state was externalized. Follow 
 const coordinationChannel = "pi-handoff-compaction:v1";
 type HandoffTrigger = "manual" | "threshold" | "overflow";
 type HandoffOperation = {
-	phase: "awaiting-cancellation" | "awaiting-handoff" | "awaiting-settlement" | "awaiting-replacement" | "awaiting-continuation" | "awaiting-continuation-settlement";
+	phase: "awaiting-cancellation" | "awaiting-handoff" | "awaiting-settlement" | "awaiting-builtin-start" | "awaiting-builtin-compaction" | "awaiting-replacement" | "awaiting-continuation" | "awaiting-continuation-settlement";
 	trigger: HandoffTrigger;
 	orchestrationId: string;
 	sessionId: string | undefined;
@@ -125,14 +125,43 @@ export default function handoffCompaction(pi: ExtensionAPI) {
 		else console.error(message);
 	}
 
+	function completeHandoff() {
+		if (operation?.sessionId) {
+			pi.events?.emit(coordinationChannel, {
+				version: 1,
+				kind: "release",
+				sessionId: operation.sessionId,
+				orchestrationId: operation.orchestrationId,
+			});
+		}
+		operation = undefined;
+	}
+
 	function hasActiveWriteTool() {
 		return pi.getActiveTools().includes("write");
 	}
 
-	function writeToolFailureReason() {
-		return pi.getAllTools().some((tool) => tool.name === "write")
-			? "the write tool is inactive"
-			: "the write tool is unavailable";
+	// Without `write` there is no handoff, so Pi compacts in place of the request that was cancelled.
+	// The cancelled compaction may still be unwinding and a new one would lose its abort controller to it, so start on the next macrotask.
+	function fallBackToBuiltInCompaction(ctx: ExtensionContext, handoff: HandoffOperation) {
+		handoff.phase = "awaiting-builtin-start";
+		setTimeout(() => {
+			if (operation !== handoff) return;
+			handoff.phase = "awaiting-builtin-compaction";
+			try {
+				ctx.compact({
+					customInstructions: handoff.focus,
+					onComplete: () => {
+						if (operation === handoff) completeHandoff();
+					},
+					onError: (error) => {
+						if (operation === handoff) reportHandoffFailure(ctx, `Pi's built-in compaction failed: ${error.message}`);
+					},
+				});
+			} catch {
+				reportHandoffFailure(ctx, "Pi's built-in compaction could not be started");
+			}
+		}, 0);
 	}
 
 	pi.on("session_before_compact", (event, ctx) => {
@@ -145,6 +174,7 @@ export default function handoffCompaction(pi: ExtensionAPI) {
 				},
 			};
 		}
+		if (event.reason === "manual" && operation?.phase === "awaiting-builtin-compaction") return;
 		if (operation !== undefined) return { cancel: true };
 		if (event.reason !== "manual" && event.reason !== "threshold" && event.reason !== "overflow") return;
 		// Without `write` there is no handoff, so Pi compacts. Drop the trigger `turn_end` may have started.
@@ -185,6 +215,10 @@ export default function handoffCompaction(pi: ExtensionAPI) {
 	});
 
 	function startHandoff(ctx: ExtensionContext, handoff: HandoffOperation) {
+		if (!hasActiveWriteTool()) {
+			fallBackToBuiltInCompaction(ctx, handoff);
+			return;
+		}
 		handoff.phase = "awaiting-settlement";
 		try {
 			pi.sendUserMessage(createHandoffPrompt(handoff));
@@ -197,10 +231,6 @@ export default function handoffCompaction(pi: ExtensionAPI) {
 		if (operation?.phase !== "awaiting-cancellation" || event.reason !== operation.trigger) return;
 		if (!event.aborted) {
 			reportHandoffFailure(ctx, "the original compaction was not aborted");
-			return;
-		}
-		if (!hasActiveWriteTool()) {
-			reportHandoffFailure(ctx, writeToolFailureReason());
 			return;
 		}
 
@@ -246,11 +276,14 @@ export default function handoffCompaction(pi: ExtensionAPI) {
 	});
 
 	pi.on("input", (event, ctx) => {
-		if (operation === undefined || event.source === "extension") return { action: "continue" };
+		// Pi guards input while it compacts. The terminal UI submits its queued input when that ends, before this operation does.
+		if (operation === undefined || operation.phase === "awaiting-builtin-compaction" || event.source === "extension") return { action: "continue" };
 		if (operation.powerlineCapturesInput
 			&& !event.images?.length
 			&& !event.text.trim().startsWith("/")) return { action: "continue" };
-		const message = "Handoff compaction is in progress. Wait for the continuation prompt to finish.";
+		const message = operation.phase === "awaiting-builtin-start"
+			? "Compaction is in progress. Wait for it to finish."
+			: "Handoff compaction is in progress. Wait for the continuation prompt to finish.";
 		if (ctx.hasUI) ctx.ui.notify(message, "error");
 		else console.error(message);
 		return { action: "handled" };
@@ -293,20 +326,16 @@ export default function handoffCompaction(pi: ExtensionAPI) {
 				reportHandoffFailure(ctx, "the continuation turn was aborted");
 				return;
 			}
-			if (operation.sessionId) {
-				pi.events?.emit(coordinationChannel, {
-					version: 1,
-					kind: "release",
-					sessionId: operation.sessionId,
-					orchestrationId: operation.orchestrationId,
-				});
-			}
-			operation = undefined;
+			completeHandoff();
 			return;
 		}
 		if (operation?.phase !== "awaiting-settlement") return;
 		if (operation.handoffTurnAborted) {
 			reportHandoffFailure(ctx, "the handoff turn was aborted");
+			return;
+		}
+		if (!operation.writeSucceeded && !hasActiveWriteTool()) {
+			fallBackToBuiltInCompaction(ctx, operation);
 			return;
 		}
 		if (operation.writeFailed || !operation.writeSucceeded) {
