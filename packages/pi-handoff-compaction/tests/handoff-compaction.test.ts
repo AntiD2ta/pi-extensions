@@ -9,6 +9,49 @@ function handoffDocument() {
 	return requiredHandoffHeadings.map((heading) => `## ${heading}\n\ncontent`).join("\n\n");
 }
 
+async function settleHandoffWith(document: string) {
+	const handlers = new Map<string, (event: never, ctx: never) => unknown>();
+	const messages: string[] = [];
+	const notifications: string[] = [];
+	let compactCalls = 0;
+	const pi = {
+		on(event: string, handler: (event: never, ctx: never) => unknown) { handlers.set(event, handler); },
+		getActiveTools: () => ["write"],
+		sendUserMessage(message: string) { messages.push(message); },
+		appendEntry() {},
+	} as unknown as ExtensionAPI;
+	const ctx = {
+		isIdle: () => true,
+		hasUI: true,
+		ui: { notify(message: string) { notifications.push(message); } },
+		compact() { compactCalls++; },
+		sessionManager: { getLeafId: () => "handoff-boundary" },
+	};
+
+	handoffCompaction(pi);
+	const beforeCompact = handlers.get("session_before_compact");
+	const compactFailed = handlers.get("session_compact_failed");
+	const toolResult = handlers.get("tool_result");
+	const settled = handlers.get("agent_settled");
+	assert.ok(beforeCompact);
+	assert.ok(compactFailed);
+	assert.ok(toolResult);
+	assert.ok(settled);
+
+	await beforeCompact({ reason: "manual", branchEntries: [] } as never, ctx as never);
+	await compactFailed({ reason: "manual", aborted: true } as never, ctx as never);
+	const handoffPath = messages[0]?.match(/^.*\n\n## Handoff path\n\n(.+)$/m)?.[1];
+	assert.ok(handoffPath);
+	try {
+		writeFileSync(handoffPath, document);
+		await toolResult({ toolName: "write", input: { path: handoffPath }, isError: false } as never, ctx as never);
+		await settled({} as never, ctx as never);
+	} finally {
+		rmSync(handoffPath, { force: true });
+	}
+	return { compactCalls, notifications };
+}
+
 function orchestrationId(data: unknown): string {
 	if (typeof data !== "object" || data === null || !("orchestrationId" in data)) assert.fail("coordination event has no orchestration ID");
 	const id = data.orchestrationId;
@@ -133,6 +176,49 @@ for (const [label, prompt] of [
 		await settled({} as never, ctx as never);
 
 		assert.equal(compactCalls, 1);
+	});
+}
+
+for (const [label, annotated] of [
+	["a parenthetical", "Current state (verified 2026-12-02 unless noted)"],
+	["a colon", "Current state: verified 2026-12-02"],
+	["a hyphen", "Current state - verified 2026-12-02"],
+	["an en dash", "Current state \u2013 verified 2026-12-02"],
+	["an em dash", "Current state \u2014 verified 2026-12-02"],
+] as const) {
+	test(`handoff compaction accepts a required heading followed by ${label}`, async () => {
+		const document = handoffDocument().replace("## Current state\n", `## ${annotated}\n`);
+
+		assert.deepEqual(await settleHandoffWith(document), { compactCalls: 1, notifications: [] });
+	});
+}
+
+test("handoff compaction accepts an annotation on every required heading", async () => {
+	const document = requiredHandoffHeadings.map((heading) => `## ${heading} (updated 2026-12-02)\n\ncontent`).join("\n\n");
+
+	assert.deepEqual(await settleHandoffWith(document), { compactCalls: 1, notifications: [] });
+});
+
+test("handoff compaction ignores headings after the last required section", async () => {
+	const document = `${handoffDocument()}\n\n## undefined (notes)\n\ncontent\n\n## Appendix\n\ncontent`;
+
+	assert.deepEqual(await settleHandoffWith(document), { compactCalls: 1, notifications: [] });
+});
+
+for (const [label, lookalike] of [
+	["a longer last word", "## Current statement\n\ncontent"],
+	["a following word", "## Current state machine\n\ncontent"],
+	["a following digit", "## Current state2\n\ncontent"],
+	["a different case", "## current state (verified)\n\ncontent"],
+	["an annotated heading inside a fence", "```markdown\n## Current state (verified)\n\ncontent\n```"],
+] as const) {
+	test(`handoff compaction rejects ${label} in place of a required heading`, async () => {
+		const document = handoffDocument().replace("## Current state\n\ncontent", lookalike);
+
+		assert.deepEqual(await settleHandoffWith(document), {
+			compactCalls: 0,
+			notifications: ["Handoff compaction failed before context replacement: the handoff file is invalid. The conversation was not compacted."],
+		});
 	});
 }
 
