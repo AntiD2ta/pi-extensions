@@ -1,0 +1,58 @@
+// Runs the extension the way a Pi parent would, in its own process, so a test can kill it.
+// Usage: node --experimental-strip-types parent-harness.ts <child name> [clean | reload | switch]
+//   clean:  quit after starting the child
+//   reload: reload the extension on the same session after starting the child
+//   switch: move to another session after starting the child
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+
+import extension from "../index.ts";
+
+type Execute = (id: string, params: Record<string, unknown>, signal: undefined, onUpdate: undefined, ctx: { cwd: string }) => Promise<unknown>;
+type Handler = (event: unknown, ctx: unknown) => Promise<void> | void;
+type Entries = Array<Record<string, unknown>>;
+
+function load(entries: Entries, id: string) {
+	let execute: Execute | undefined;
+	const handlers = new Map<string, Handler>();
+	const pi = {
+		registerTool(tool: { execute: Execute }) {
+			execute = tool.execute;
+		},
+		on(event: string, handler: Handler) {
+			handlers.set(event, handler);
+		},
+		sendMessage() {},
+		appendEntry(customType: string, data: unknown) {
+			entries.push({ type: "custom", customType, data });
+		},
+	};
+	extension(pi as unknown as ExtensionAPI);
+	const ctx = { cwd: process.cwd(), sessionManager: { getEntries: () => entries, getSessionId: () => id } };
+	return {
+		start: (reason: string) => handlers.get("session_start")?.({ type: "session_start", reason }, ctx),
+		shutdown: (reason: string) => handlers.get("session_shutdown")?.({ type: "session_shutdown", reason }, ctx),
+		startChild: (name: string) =>
+			execute?.("1", { action: "start", name, task: "work", model: "provider/model", thinking: "low", profiles: [] }, undefined, undefined, ctx),
+	};
+}
+
+const [name, mode] = process.argv.slice(2);
+const entries: Entries = [];
+const first = load(entries, "session-a");
+await first.start("startup");
+await first.startChild(name);
+if (mode === "clean") {
+	await first.shutdown("quit");
+	console.log("ready");
+	process.exit(0);
+}
+if (mode === "reload") {
+	await first.shutdown("reload");
+	await load(entries, "session-a").start("reload");
+}
+if (mode === "switch") {
+	await first.shutdown("new");
+	await load([], "session-b").start("new");
+}
+console.log("ready");
+setInterval(() => {}, 1000);

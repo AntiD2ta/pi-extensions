@@ -1,0 +1,222 @@
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { delimiter, dirname, join } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
+import type { TestContext } from "node:test";
+
+/** A temp directory that is removed when the test ends. */
+export function tempDir(t: TestContext, prefix = "herdr-subagents-"): string {
+	const dir = mkdtempSync(join(tmpdir(), prefix));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	return dir;
+}
+
+/** Create an empty file, and its parent directories, then return its path. */
+export function touch(path: string): string {
+	mkdirSync(dirname(path), { recursive: true });
+	writeFileSync(path, "");
+	return path;
+}
+
+const originals = new WeakMap<TestContext, Map<string, string | undefined>>();
+
+function savedEnv(t: TestContext): Map<string, string | undefined> {
+	const existing = originals.get(t);
+	if (existing) return existing;
+	const saved = new Map<string, string | undefined>();
+	originals.set(t, saved);
+	t.after(() => {
+		for (const [key, value] of saved) {
+			if (value === undefined) delete process.env[key];
+			else process.env[key] = value;
+		}
+	});
+	return saved;
+}
+
+/** Set environment variables for one test and restore the first-seen values afterwards. `undefined` unsets. */
+export function setEnv(t: TestContext, values: Record<string, string | undefined>): void {
+	const saved = savedEnv(t);
+	for (const [key, value] of Object.entries(values)) {
+		if (!saved.has(key)) saved.set(key, process.env[key]);
+		if (value === undefined) delete process.env[key];
+		else process.env[key] = value;
+	}
+}
+
+/** Write the profile file into an agent dir and point PI_CODING_AGENT_DIR at it. */
+export function useProfiles(t: TestContext, profiles: unknown): string {
+	const agentDir = tempDir(t, "herdr-subagents-agent-");
+	writeFileSync(join(agentDir, "subagent-profiles.json"), JSON.stringify(profiles));
+	setEnv(t, { PI_CODING_AGENT_DIR: agentDir });
+	return agentDir;
+}
+
+export interface FakeResponse {
+	stdout?: string;
+	stderr?: string;
+	code?: number;
+	/** Delay before the fake answers. */
+	sleepMs?: number;
+	/** Hold the answer until this file exists. */
+	gate?: string;
+	/** Leave a background process holding the output pipes open after the fake exits. */
+	daemon?: boolean;
+}
+
+export interface FakeHosts {
+	/** Directory holding the fake `hc` and `herdr`. */
+	bin: string;
+	/** Every call so far as `[binary, ...argv]`. */
+	calls(): string[][];
+	/** Process ids of the fake processes, in call order. */
+	pids(): number[];
+	/** When each fake process started, in call order, in milliseconds. */
+	times(): number[];
+	/** Background processes left behind by responses with `daemon: true`. */
+	daemonPids(): number[];
+	/**
+	 * Canned answer for a command (`hc <cmd>` or `herdr <group> <cmd>`), or for one child with `command|name`.
+	 * A list answers the nth call with the same arguments with its nth item, and then keeps repeating the last.
+	 */
+	respond(command: string, response: FakeResponse | FakeResponse[]): void;
+	/** A path for a response's `gate`. The answer is held until `open` creates the file. */
+	gate(label: string): string;
+	open(gate: string): void;
+	/** Write another fake herdr under a different file name, for HERDR_BIN_PATH. */
+	extraBinary(name: string): string;
+}
+
+// Stands in for hc and herdr: logs argv as JSON and answers from a canned-response file.
+// Without a canned answer it behaves like the verified commands, deriving ids from the name.
+// A wait with no answer blocks, as the real one does while a child works. Anything that waits
+// ends when its parent does, so a killed test process leaves nothing behind.
+const fakeHostScript = `#!${process.execPath}
+const fs = require("node:fs");
+const path = require("node:path");
+const bin = path.basename(process.argv[1]);
+const argv = process.argv.slice(2);
+fs.appendFileSync(process.env.FAKE_HOST_LOG, JSON.stringify({ bin, argv, pid: process.pid, at: Date.now() }) + "\\n");
+const lines = fs.readFileSync(process.env.FAKE_HOST_LOG, "utf8").split("\\n").filter(Boolean).map((line) => JSON.parse(line));
+const calls = lines.filter((line) => line.bin === bin && JSON.stringify(line.argv) === JSON.stringify(argv)).length;
+let responses = {};
+try { responses = JSON.parse(fs.readFileSync(process.env.FAKE_HOST_RESPONSES, "utf8")); } catch {}
+const flag = (name) => argv[argv.indexOf(name) + 1];
+const words = bin === "hc" ? 1 : 2;
+const command = bin === "hc" ? "hc " + argv[0] : "herdr " + argv[0] + " " + argv[1];
+// The last argument that has an answer wins, so a key ending in working beats one ending in the child name.
+let response = [...argv.slice(words).reverse().map((arg) => command + "|" + arg), command].map((key) => responses[key]).find((found) => found !== undefined);
+if (Array.isArray(response)) response = response[Math.min(calls - 1, response.length - 1)];
+if (!response) {
+	response = {};
+	if (command === "hc run") {
+		response.stdout = JSON.stringify({ address: "t-" + flag("--name"), agent: "pi", name: flag("--name"), parent: "t1w", state: "live", turn: 0 });
+	} else if (command === "hc get") {
+		response.stdout = JSON.stringify({ address: argv[1], state: "live" });
+	} else if (command === "herdr agent get") {
+		response.stdout = JSON.stringify({ result: { agent: { name: argv[2] } } });
+	} else if (command === "herdr tab create") {
+		const label = flag("--label");
+		response.stdout = JSON.stringify({ result: { tab: { tab_id: "w1:t-" + label }, root_pane: { pane_id: "w1:p-" + label } } });
+	} else if (command === "hc wait" || command === "herdr agent wait") {
+		response.sleepMs = 600000;
+	}
+}
+const parent = process.ppid;
+const orphaned = () => process.ppid !== parent || process.ppid === 1;
+const answer = () => {
+	if (response.daemon) {
+		const daemon = require("node:child_process").spawn(process.execPath, ["-e", "setTimeout(() => {}, 30000)"], { detached: true, stdio: "inherit" });
+		daemon.unref();
+		fs.appendFileSync(process.env.FAKE_HOST_LOG, JSON.stringify({ daemon: daemon.pid }) + "\\n");
+	}
+	if (response.stdout) process.stdout.write(response.stdout);
+	if (response.stderr) process.stderr.write(response.stderr);
+	process.exit(response.code ?? 0);
+};
+if (response.gate) {
+	setInterval(() => {
+		if (fs.existsSync(response.gate)) answer();
+		else if (orphaned()) process.exit(1);
+	}, 20);
+} else {
+	setTimeout(answer, response.sleepMs ?? 0);
+	if ((response.sleepMs ?? 0) > 1000) setInterval(() => { if (orphaned()) process.exit(1); }, 200).unref();
+}
+`;
+
+/** Put a fake `hc` and `herdr` first on PATH. PATH is otherwise system dirs only, so the real ones are out of reach. */
+export function installFakeHosts(t: TestContext): FakeHosts {
+	const root = tempDir(t, "herdr-subagents-fake-");
+	const bin = join(root, "bin");
+	const log = join(root, "calls.jsonl");
+	const responsesFile = join(root, "responses.json");
+	mkdirSync(bin);
+	writeFileSync(log, "");
+	writeFileSync(responsesFile, "{}");
+	const responses: Record<string, FakeResponse | FakeResponse[]> = {};
+	const install = (name: string) => {
+		const path = join(bin, name);
+		writeFileSync(path, fakeHostScript, { mode: 0o755 });
+		return path;
+	};
+	install("hc");
+	install("herdr");
+	setEnv(t, {
+		PATH: `${bin}${delimiter}/usr/bin${delimiter}/bin`,
+		FAKE_HOST_LOG: log,
+		FAKE_HOST_RESPONSES: responsesFile,
+	});
+	type Line = { bin: string; argv: string[]; pid: number; at: number } | { daemon: number };
+	const lines = () => readFileSync(log, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line) as Line);
+	const entries = () => lines().flatMap((line) => ("bin" in line ? [line] : []));
+	return {
+		bin,
+		calls: () => entries().map((entry) => [entry.bin, ...entry.argv]),
+		pids: () => entries().map((entry) => entry.pid),
+		times: () => entries().map((entry) => entry.at),
+		daemonPids: () => lines().flatMap((line) => ("daemon" in line ? [line.daemon] : [])),
+		respond(command, response) {
+			responses[command] = response;
+			writeFileSync(responsesFile, JSON.stringify(responses));
+		},
+		gate: (label) => join(root, `gate-${label}`),
+		open: (gate) => writeFileSync(gate, ""),
+		extraBinary: install,
+	};
+}
+
+export type Entry = Record<string, unknown>;
+
+export const sessionHeader: Entry = { type: "session", version: 3, id: "s1", timestamp: "2026-01-01T00:00:00.000Z", cwd: "/work" };
+
+export const message = (body: Entry): Entry => ({ type: "message", id: "m", parentId: null, timestamp: "2026-01-01T00:00:00.000Z", message: body });
+
+export const user = (text: string): Entry => message({ role: "user", content: [{ type: "text", text }] });
+
+export const assistant = (text: string | undefined, stopReason: string, extra: Entry = {}): Entry =>
+	message({ role: "assistant", content: text === undefined ? [] : [{ type: "text", text }], stopReason, ...extra });
+
+export const toolUse = (): Entry =>
+	message({ role: "assistant", content: [{ type: "toolCall", id: "c1", name: "read", arguments: {} }], stopReason: "toolUse" });
+
+export const toolResult = (): Entry =>
+	message({ role: "toolResult", toolCallId: "c1", toolName: "read", content: [{ type: "text", text: "file" }], isError: false });
+
+export const jsonl = (entries: Entry[]): string => entries.map((entry) => `${JSON.stringify(entry)}\n`).join("");
+
+/** Write a child's session file the way Pi names it. */
+export function writeSession(dir: string, entries: Entry[]): string {
+	const path = join(dir, "2026-01-01T00-00-00-000Z_s1.jsonl");
+	writeFileSync(path, jsonl([sessionHeader, ...entries]));
+	return path;
+}
+
+/** Poll until the condition holds, or fail after `ms`. The default is long, because a slow machine only costs time. */
+export async function until(condition: () => boolean, ms = 30_000): Promise<void> {
+	const deadline = Date.now() + ms;
+	while (!condition()) {
+		if (Date.now() > deadline) throw new Error("condition not met in time");
+		await sleep(20);
+	}
+}

@@ -1,0 +1,191 @@
+import assert from "node:assert/strict";
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
+import test, { type TestContext } from "node:test";
+
+import { checkSession } from "../acceptance.ts";
+import { assistant, type Entry, jsonl, message, sessionHeader as header, tempDir, toolResult, toolUse, user } from "./support.ts";
+
+function session(t: TestContext, content: string): string {
+	const dir = tempDir(t);
+	writeFileSync(join(dir, "2026-01-01T00-00-00-000Z_s1.jsonl"), content);
+	return dir;
+}
+
+function check(t: TestContext, entries: Entry[], host: "app" | "tui" = "app", steers: string[] = []) {
+	return checkSession(session(t, jsonl([header, ...entries])), host, steers);
+}
+
+test("a final assistant reply after the last user message is complete", (t) => {
+	const verdict = check(t, [user("do it"), toolUse(), toolResult(), assistant("All done", "stop")]);
+	assert.equal(verdict.status, "complete");
+	assert.equal(verdict.text, "All done");
+	assert.deepEqual(verdict.steering, []);
+});
+
+test("the reply is every text part of the final message, without thinking", (t) => {
+	const final = message({
+		role: "assistant",
+		stopReason: "stop",
+		content: [{ type: "thinking", thinking: "hmm", text: "private reasoning" }, { type: "text", text: "first" }, { type: "text", text: "second" }],
+	});
+	assert.equal(check(t, [user("q"), final]).text, "first\nsecond");
+});
+
+test("a task with no assistant message yet is pending", (t) => {
+	assert.equal(check(t, [user("do it")]).status, "pending");
+});
+
+test("a turn that is still using tools is pending", (t) => {
+	assert.equal(check(t, [user("do it"), toolUse()]).status, "pending");
+	assert.equal(check(t, [user("do it"), toolUse(), toolResult()]).status, "pending");
+});
+
+test("only the last message line counts: anything after the stop reply keeps it pending", (t) => {
+	assert.equal(check(t, [user("do it"), assistant("done", "stop"), toolResult()]).status, "pending");
+});
+
+test("a provider error with nothing after it is failed and carries the error text", (t) => {
+	const verdict = check(t, [user("do it"), assistant(undefined, "error", { errorMessage: "Request timed out." })]);
+	assert.equal(verdict.status, "failed");
+	assert.match(verdict.reason ?? "", /Request timed out\./);
+});
+
+test("an aborted turn and a length cutoff are failed", (t) => {
+	const aborted = check(t, [user("do it"), assistant("partial", "aborted")]);
+	assert.equal(aborted.status, "failed");
+	assert.match(aborted.reason ?? "", /aborted/);
+	const length = check(t, [user("do it"), assistant("partial", "length")]);
+	assert.equal(length.status, "failed");
+	assert.match(length.reason ?? "", /length/);
+});
+
+test("a transient provider error before a good reply is still complete", (t) => {
+	const verdict = check(t, [user("do it"), assistant(undefined, "error", { errorMessage: "overloaded" }), assistant("recovered", "stop")]);
+	assert.equal(verdict.status, "complete");
+	assert.equal(verdict.text, "recovered");
+});
+
+test("an error after a reply is failed", (t) => {
+	const verdict = check(t, [user("do it"), assistant("done", "stop"), assistant(undefined, "error", { errorMessage: "late" })]);
+	assert.equal(verdict.status, "failed");
+	assert.match(verdict.reason ?? "", /late/);
+});
+
+test("a stop with no text is failed, not complete", (t) => {
+	for (const empty of [undefined, "", "  \n"]) {
+		const verdict = check(t, [user("do it"), assistant(empty, "stop")]);
+		assert.equal(verdict.status, "failed", JSON.stringify(empty));
+		assert.match(verdict.reason ?? "", /no text/);
+	}
+});
+
+test("the latest user message decides: an old error does not count after a new steer", (t) => {
+	const entries = [user("do it"), assistant(undefined, "error", { errorMessage: "boom" }), user("try again"), assistant("worked", "stop")];
+	assert.equal(check(t, entries).status, "complete");
+	assert.equal(check(t, entries.slice(0, 3)).status, "pending");
+});
+
+test("a finished child that is steered again is pending until it replies", (t) => {
+	const verdict = check(t, [user("task"), assistant("first", "stop"), user("one more thing")]);
+	assert.equal(verdict.status, "pending");
+	assert.deepEqual(verdict.steering, [{ source: "human", text: "one more thing" }]);
+});
+
+test("App: messages wrapped in <hc from=...> are the parent, anything else is the human", (t) => {
+	const verdict = check(t, [
+		user("task"),
+		assistant("first", "stop"),
+		user('<hc from="t1w">also check src/x.ts</hc>'),
+		assistant("second", "stop"),
+		user("please stop touching tests"),
+		assistant("third", "stop"),
+	]);
+	assert.deepEqual(verdict.steering, [
+		{ source: "parent", text: "also check src/x.ts" },
+		{ source: "human", text: "please stop touching tests" },
+	]);
+});
+
+test("App: the first user message is the task, wrapped or not", (t) => {
+	const verdict = check(t, [user('<hc from="t1w">the task</hc>'), assistant("done", "stop")]);
+	assert.deepEqual(verdict.steering, []);
+});
+
+test("TUI: a message matching a recorded steer is the parent, ignoring surrounding whitespace", (t) => {
+	const verdict = check(
+		t,
+		[
+			user("task"),
+			assistant("first", "stop"),
+			user("also check src/x.ts"),
+			assistant("second", "stop"),
+			user("typed by a person"),
+			assistant("third", "stop"),
+			user('<hc from="t1w">looks like an App note</hc>'),
+		],
+		"tui",
+		["  also check src/x.ts\n"],
+	);
+	assert.deepEqual(verdict.steering, [
+		{ source: "parent", text: "also check src/x.ts" },
+		{ source: "human", text: "typed by a person" },
+		{ source: "human", text: '<hc from="t1w">looks like an App note</hc>' },
+	]);
+});
+
+test("App: a plain message is the human even when its text equals a recorded steer", (t) => {
+	const verdict = check(t, [user("task"), assistant("first", "stop"), user("same text")], "app", ["same text"]);
+	assert.deepEqual(verdict.steering, [{ source: "human", text: "same text" }]);
+});
+
+test("unrelated entries are ignored and string content is accepted", (t) => {
+	const entries: Entry[] = [
+		{ type: "model_change", id: "a", provider: "p", modelId: "m" },
+		message({ role: "user", content: "plain string task" }),
+		{ type: "custom_message", customType: "x", content: "note" },
+		assistant("ok", "stop"),
+		{ type: "label", targetId: "a", label: "x" },
+	];
+	assert.equal(check(t, entries).status, "complete");
+});
+
+test("a complete line that is not JSON is a malformed session, reported as failed", (t) => {
+	const dir = session(t, `${JSON.stringify(header)}\nthis is not json\n${JSON.stringify(user("q"))}\n`);
+	const verdict = checkSession(dir, "app", []);
+	assert.equal(verdict.status, "failed");
+	assert.match(verdict.reason ?? "", /malformed.*line 2/);
+});
+
+test("a line still being written (no trailing newline) is ignored, not a failure", (t) => {
+	const dir = session(t, `${jsonl([header, user("q")])}{"type":"message","message":{"role":"assis`);
+	assert.equal(checkSession(dir, "app", []).status, "pending");
+});
+
+test("a session with no user message is failed", (t) => {
+	const verdict = check(t, [assistant("hello", "stop")]);
+	assert.equal(verdict.status, "failed");
+	assert.match(verdict.reason ?? "", /no user message/);
+});
+
+test("a missing session dir, an empty one, and garbage are failed with a reason and never throw", (t) => {
+	const missing = checkSession(join(tempDir(t), "gone"), "app", []);
+	assert.equal(missing.status, "failed");
+	assert.match(missing.reason ?? "", /cannot read session dir/);
+	const empty = checkSession(tempDir(t), "app", []);
+	assert.equal(empty.status, "failed");
+	assert.match(empty.reason ?? "", /no session file/);
+	assert.equal(empty.noSession, true);
+	assert.equal(checkSession(session(t, "{broken"), "app", []).status, "failed");
+	assert.equal(checkSession(session(t, "\u0000\u0001\n"), "app", []).status, "failed");
+});
+
+test("with several session files the newest by name is used, and its path is reported", (t) => {
+	const dir = tempDir(t);
+	writeFileSync(join(dir, "2026-01-01T00-00-00-000Z_old.jsonl"), jsonl([header, user("q")]));
+	const newest = join(dir, "2026-01-02T00-00-00-000Z_new.jsonl");
+	writeFileSync(newest, jsonl([header, user("q"), assistant("fresh", "stop")]));
+	const verdict = checkSession(dir, "app", []);
+	assert.equal(verdict.status, "complete");
+	assert.equal(verdict.sessionFile, newest);
+});

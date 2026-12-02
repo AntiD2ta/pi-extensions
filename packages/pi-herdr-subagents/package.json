@@ -1,0 +1,25 @@
+{
+  "name": "pi-herdr-subagents",
+  "version": "0.1.0",
+  "description": "Visible, steerable Pi child agents for Herdr hosts, plus a T3 provider-instance sync",
+  "type": "module",
+  "files": [
+    "*.ts",
+    "*.md",
+    "tests/**/*.ts"
+  ],
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "node --experimental-strip-types --import ./tests/setup.ts --test tests/**/*.test.ts"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-ai": ">=0.81.0 <1.1.0",
+    "@earendil-works/pi-coding-agent": ">=0.81.0 <1.1.0",
+    "typebox": "*"
+  },
+  "pi": {
+    "extensions": [
+      "./index.ts"
+    ]
+  }
+}

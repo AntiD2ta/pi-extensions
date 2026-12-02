@@ -1,0 +1,455 @@
+import assert from "node:assert/strict";
+import { setTimeout as sleep } from "node:timers/promises";
+import test from "node:test";
+
+import { childOf, HC_DONE, HC_TIMEOUT, harness, startParams } from "./harness.ts";
+import { assistant, toolUse, until, user, writeSession } from "./support.ts";
+
+const intro = "Subagent report (automatic, not from the user):";
+
+function alive(pid: number): boolean {
+	try {
+		process.kill(pid, 0);
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+/** Start a child whose host wait is held until its gate opens, and return the gate. */
+async function startGated(h: ReturnType<typeof harness>, name = "review") {
+	const gate = h.hosts.gate(name);
+	h.hosts.respond(`hc wait|${name}`, { gate, stdout: HC_DONE });
+	const child = childOf(await h.call({ ...startParams, name }));
+	return { child, gate };
+}
+
+test("App: after start a background monitor waits on the child, and waits again after each timeout", async (t) => {
+	const h = harness(t, "app");
+	h.hosts.respond("hc wait", { stdout: HC_TIMEOUT });
+	await h.call(startParams);
+	await until(() => h.waits().length >= 3);
+	for (const call of h.waits()) assert.deepEqual(call, ["hc", "wait", "review", "--json", "--timeout", "240"]);
+	assert.equal(h.sent.length, 0, "a child that is still working delivers nothing");
+});
+
+test("TUI: the monitor waits with herdr agent wait and re-spawns on its timeout error", async (t) => {
+	const h = harness(t, "tui");
+	h.hosts.respond("herdr agent wait", { code: 1, stderr: '{"error":{"code":"timeout"}}' });
+	await h.call(startParams);
+	// More than the three host failures that would make a child lost: a timeout error is not one of them.
+	await until(() => h.waits().length >= 6);
+	for (const call of h.waits()) assert.deepEqual(call, ["herdr", "agent", "wait", "review", "--timeout", "240000"]);
+	assert.equal(h.sent.length, 0);
+});
+
+test("a host that answers instantly cannot make the monitor spin", async (t) => {
+	const h = harness(t, "app", { timing: { cycleMs: 300 } });
+	h.hosts.respond("hc wait", { stdout: HC_TIMEOUT });
+	await h.call(startParams);
+	await until(() => h.waits().length >= 2, 60_000);
+	const started = Date.now();
+	const before = h.waits().length;
+	await sleep(1800);
+	// Without the pause, each fake would be followed by the next at once, many more than six in this time.
+	assert.ok(h.waits().length - before <= 7, `${h.waits().length - before} waits in ${Date.now() - started} ms`);
+});
+
+test("App: a finished child is delivered to the parent once, as a follow-up that wakes it", async (t) => {
+	const h = harness(t, "app");
+	const { child, gate } = await startGated(h);
+	writeSession(child.sessionDir, [user("Review src/x.ts"), toolUse(), assistant("No findings.", "stop")]);
+	assert.equal(h.sent.length, 0);
+	h.hosts.open(gate);
+	await until(() => h.sent.length === 1);
+
+	const [{ message, options }] = h.sent;
+	assert.deepEqual(options, { triggerTurn: true, deliverAs: "followUp" });
+	assert.equal(message.customType, "subagent-result");
+	assert.equal(message.display, true);
+	assert.equal(message.content, `${intro}\n\ncomplete: review\n\nNo findings.`);
+	assert.equal(message.details.results.length, 1);
+	assert.equal(message.details.results[0].child.name, "review");
+	assert.equal(message.details.results[0].child.status, "complete");
+	assert.equal(message.details.results[0].verdict.status, "complete");
+	assert.ok(!("text" in message.details.results[0].verdict), "the reply stays out of details");
+});
+
+test("one delivery per settle: nothing more is sent and the monitor is gone", async (t) => {
+	const h = harness(t, "app");
+	const { child, gate } = await startGated(h);
+	writeSession(child.sessionDir, [user("x"), assistant("done", "stop")]);
+	h.hosts.open(gate);
+	await until(() => h.sent.length === 1);
+	const waits = h.waits().length;
+	await sleep(400);
+	assert.equal(h.sent.length, 1);
+	assert.equal(h.waits().length, waits, "no further host waits once the result is delivered");
+	const [listed] = (await h.call({ action: "list" })).details.children ?? [];
+	assert.equal(listed.status, "complete");
+	assert.equal(listed.delivered, true);
+});
+
+test("TUI: a finished child is delivered the same way", async (t) => {
+	const h = harness(t, "tui");
+	const gate = h.hosts.gate("review");
+	h.hosts.respond("herdr agent wait|review", { gate, stdout: "{}" });
+	const child = childOf(await h.call(startParams));
+	writeSession(child.sessionDir, [user("x"), assistant("TUI done", "stop")]);
+	h.hosts.open(gate);
+	await until(() => h.sent.length === 1);
+	assert.equal(h.sent[0].message.content, `${intro}\n\ncomplete: review\n\nTUI done`);
+	assert.deepEqual(h.sent[0].options, { triggerTurn: true, deliverAs: "followUp" });
+});
+
+test("a failed child is delivered with the reason and its session file", async (t) => {
+	const h = harness(t, "app");
+	const { child, gate } = await startGated(h);
+	const file = writeSession(child.sessionDir, [user("x"), assistant(undefined, "error", { errorMessage: "Request timed out." })]);
+	h.hosts.open(gate);
+	await until(() => h.sent.length === 1);
+	assert.equal(h.sent[0].message.content, `${intro}\n\nfailed: review: child hit an error: Request timed out.\nSession file: ${file}`);
+	assert.equal(h.sent[0].message.details.results[0].child.status, "failed");
+	assert.equal(h.sent[0].message.details.results[0].verdict.status, "failed");
+});
+
+test("the report lists the messages sent to the child after its task, the human's included", async (t) => {
+	const h = harness(t, "app");
+	const { child, gate } = await startGated(h);
+	writeSession(child.sessionDir, [
+		user("task"),
+		assistant("first", "stop"),
+		user('<hc from="t1w">also check y</hc>'),
+		assistant("second", "stop"),
+		user("please skip the tests directory"),
+		assistant("final answer", "stop"),
+	]);
+	h.hosts.open(gate);
+	await until(() => h.sent.length === 1);
+	assert.equal(
+		h.sent[0].message.content,
+		`${intro}\n\ncomplete: review\n\nfinal answer\n\nMessages sent to the child after its task (2):\n- parent: also check y\n- human: please skip the tests directory`,
+	);
+});
+
+test("a child that stopped working without a reply is not delivered, and is watched again", async (t) => {
+	const h = harness(t, "app");
+	h.hosts.respond("hc wait|review", { stdout: HC_DONE });
+	const child = childOf(await h.call(startParams));
+	writeSession(child.sessionDir, [user("x"), toolUse()]);
+	await until(() => h.waits().length >= 3);
+	assert.equal(h.sent.length, 0);
+	writeSession(child.sessionDir, [user("x"), toolUse(), assistant("now it is done", "stop")]);
+	await until(() => h.sent.length === 1);
+	assert.match(h.sent[0].message.content, /now it is done/);
+	await sleep(300);
+	assert.equal(h.sent.length, 1);
+});
+
+test("a child with no session file yet is not failed, only watched again", async (t) => {
+	const h = harness(t, "app");
+	h.hosts.respond("hc wait|review", { stdout: HC_DONE });
+	await h.call(startParams);
+	await until(() => h.waits().length >= 3);
+	assert.equal(h.sent.length, 0);
+});
+
+test("a steer starts a new round: the next result is delivered once more", async (t) => {
+	const h = harness(t, "app");
+	const first = h.hosts.gate("first");
+	const second = h.hosts.gate("second");
+	h.hosts.respond("hc wait|review", [{ gate: first, stdout: HC_DONE }, { gate: second, stdout: HC_DONE }]);
+	const child = childOf(await h.call(startParams));
+	writeSession(child.sessionDir, [user("task"), assistant("first reply", "stop")]);
+	h.hosts.open(first);
+	await until(() => h.sent.length === 1);
+	assert.equal(h.waits().length, 1);
+
+	await h.call({ action: "steer", name: "review", message: "also check y" });
+	await until(() => h.waits().length === 2);
+	writeSession(child.sessionDir, [user("task"), assistant("first reply", "stop"), user('<hc from="t1w">also check y</hc>'), assistant("second reply", "stop")]);
+	h.hosts.open(second);
+	await until(() => h.sent.length === 2);
+
+	assert.equal(h.sent[1].message.content, `${intro}\n\ncomplete: review\n\nsecond reply\n\nMessages sent to the child after its task (1):\n- parent: also check y`);
+	assert.equal(h.sent[0].message.details.results[0].child.round, 0, "a sent message keeps the child as it was then");
+	assert.equal(h.sent[1].message.details.results[0].child.round, 1);
+	await sleep(300);
+	assert.equal(h.sent.length, 2);
+});
+
+test("children that settle together are delivered in one message, and a later one in the next", async (t) => {
+	const h = harness(t, "app", { timing: { batchMs: 800 } });
+	const gates = { a: h.hosts.gate("a"), b: h.hosts.gate("b"), c: h.hosts.gate("c") };
+	for (const [name, gate] of Object.entries(gates)) h.hosts.respond(`hc wait|${name}`, { gate, stdout: HC_DONE });
+	for (const name of ["a", "b", "c"]) {
+		const child = childOf(await h.call({ ...startParams, name }));
+		writeSession(child.sessionDir, [user("x"), assistant(`reply of ${name}`, "stop")]);
+	}
+	h.hosts.open(gates.a);
+	h.hosts.open(gates.b);
+	await until(() => h.sent.length === 1);
+	assert.match(h.sent[0].message.content, /complete: a\n\nreply of a/);
+	assert.match(h.sent[0].message.content, /complete: b\n\nreply of b/);
+	assert.ok(h.sent[0].message.content.includes("\n\n---\n\n"), "children are separated");
+	assert.deepEqual(h.sent[0].message.details.results.map((result) => result.child.name).sort(), ["a", "b"]);
+
+	h.hosts.open(gates.c);
+	await until(() => h.sent.length === 2);
+	assert.equal(h.sent[1].message.content, `${intro}\n\ncomplete: c\n\nreply of c`);
+});
+
+test("the batch window is about two seconds", async (t) => {
+	const h = harness(t, "app", { realTiming: true });
+	const gates = { a: h.hosts.gate("a"), b: h.hosts.gate("b") };
+	for (const [name, gate] of Object.entries(gates)) h.hosts.respond(`hc wait|${name}`, { gate, stdout: HC_DONE });
+	for (const name of ["a", "b"]) {
+		const child = childOf(await h.call({ ...startParams, name }));
+		writeSession(child.sessionDir, [user("x"), assistant(`reply of ${name}`, "stop")]);
+	}
+	await until(() => h.waits().length >= 2);
+	h.hosts.open(gates.a);
+	await sleep(300);
+	h.hosts.open(gates.b);
+	await sleep(700);
+	assert.equal(h.sent.length, 0, "a second after the first child settled the window is still open");
+	await until(() => h.sent.length === 1, 30_000);
+	assert.match(h.sent[0].message.content, /complete: a/);
+	assert.match(h.sent[0].message.content, /complete: b/);
+});
+
+test("stop aborts the monitor: its wait command is killed and nothing is delivered", async (t) => {
+	const h = harness(t, "app");
+	const { child, gate } = await startGated(h);
+	writeSession(child.sessionDir, [user("x"), assistant("finished, but the host has not said so", "stop")]);
+	await until(() => h.waitPids().length === 1);
+	const [pid] = h.waitPids();
+	assert.ok(alive(pid));
+	await h.call({ action: "stop", name: "review" });
+	await until(() => !alive(pid), 30_000);
+	h.hosts.open(gate);
+	await sleep(400);
+	assert.equal(h.sent.length, 0);
+	assert.equal(h.waits().length, 1, "no new wait after the stop");
+});
+
+test("stop between two host waits does not crash the monitor's pause", async (t) => {
+	const h = harness(t, "app");
+	h.hosts.respond("hc wait|review", { stdout: HC_DONE });
+	const child = childOf(await h.call(startParams));
+	writeSession(child.sessionDir, [user("x"), toolUse()]);
+	await until(() => h.waits().length >= 2);
+	await h.call({ action: "stop", name: "review" });
+	const waits = h.waits().length;
+	await sleep(300);
+	assert.equal(h.waits().length, waits);
+	assert.equal(h.sent.length, 0);
+});
+
+test("a wait that timed out says the child is working, so an error in its file is not judged yet", async (t) => {
+	const h = harness(t, "app");
+	h.hosts.respond("hc wait|review", { stdout: HC_TIMEOUT });
+	const child = childOf(await h.call(startParams));
+	// Pi is retrying a provider error: the file ends in the error, but the child is still working.
+	writeSession(child.sessionDir, [user("x"), assistant(undefined, "error", { errorMessage: "overloaded" })]);
+	await until(() => h.waits().length >= 4);
+	assert.equal(h.sent.length, 0);
+});
+
+/** Wait until the child has a result that is queued for delivery: settled, but not yet sent. */
+async function untilSettled(h: ReturnType<typeof harness>, name = "review") {
+	const deadline = Date.now() + 30_000;
+	for (;;) {
+		const child = (await h.call({ action: "list" })).details.children?.find((entry) => entry.name === name);
+		if (child?.status === "complete" && child.delivered === false) return;
+		if (Date.now() > deadline) throw new Error(`${name} never settled`);
+		await sleep(30);
+	}
+}
+
+test("ending the session for good aborts every monitor, outlive ones too, and drops a batch not yet sent", async (t) => {
+	const h = harness(t, "app", { timing: { batchMs: 1500 } });
+	const gate = h.hosts.gate("keeper");
+	h.hosts.respond("hc wait|keeper", { gate, stdout: HC_DONE });
+	const keeper = childOf(await h.call({ ...startParams, name: "keeper", outlive: true }));
+	await h.call({ ...startParams, name: "other" });
+	writeSession(keeper.sessionDir, [user("x"), assistant("finished", "stop")]);
+	await until(() => h.waits().length >= 2);
+	h.hosts.open(gate);
+	await untilSettled(h, "keeper");
+	const pids = h.waitPids();
+	await h.shutdown("quit");
+	for (const pid of pids) await until(() => !alive(pid), 30_000);
+	await sleep(2000);
+	assert.equal(h.sent.length, 0, "the queued report of the outlive child died with the session");
+});
+
+test("reading a settled result takes it off the delivery queue", async (t) => {
+	const h = harness(t, "app", { timing: { batchMs: 1500 } });
+	const { child, gate } = await startGated(h);
+	writeSession(child.sessionDir, [user("x"), assistant("read first", "stop")]);
+	h.hosts.open(gate);
+	await untilSettled(h);
+	const read = await h.call({ action: "result", name: "review" });
+	assert.match(read.content[0].text, /^complete: review\n\nread first/);
+	await sleep(2000);
+	assert.equal(h.sent.length, 0, "the parent already has it");
+});
+
+test("a host that keeps failing makes the child failed, after a few tries", async (t) => {
+	const h = harness(t, "app");
+	h.hosts.respond("hc wait", { code: 1, stderr: "no such terminal\n" });
+	await h.call(startParams);
+	await until(() => h.sent.length === 1);
+	assert.equal(h.waits().length, 3);
+	assert.match(h.sent[0].message.content, /^Subagent report \(automatic, not from the user\):\n\nfailed: review: lost contact with the host \(hc wait failed: no such terminal\)/);
+	assert.equal(h.sent[0].message.details.results[0].verdict.status, "failed");
+});
+
+test("a host error that clears up is not a failure", async (t) => {
+	const h = harness(t, "app");
+	const busy = { code: 1, stderr: "busy" };
+	h.hosts.respond("hc wait|review", [busy, busy, { stdout: HC_DONE }, busy, { stdout: HC_DONE }]);
+	const child = childOf(await h.call(startParams));
+	writeSession(child.sessionDir, [user("x"), toolUse()]);
+	await until(() => h.waits().length >= 6);
+	assert.equal(h.sent.length, 0, "errors with a good answer between them never add up to lost contact");
+	writeSession(child.sessionDir, [user("x"), assistant("recovered", "stop")]);
+	await until(() => h.sent.length === 1);
+	assert.match(h.sent[0].message.content, /complete: review\n\nrecovered/);
+});
+
+test("a working answer between host errors breaks the run, so the child is not lost", async (t) => {
+	const h = harness(t, "app", { timing: { cycleMs: 40, batchMs: 100 } });
+	const busy = { code: 1, stderr: "busy" };
+	h.hosts.respond("hc wait|review", [busy, busy, { stdout: HC_TIMEOUT }, busy, busy, { stdout: HC_TIMEOUT }]);
+	const child = childOf(await h.call(startParams));
+	writeSession(child.sessionDir, [user("x"), toolUse()]);
+	await until(() => h.waits().length >= 7);
+	await sleep(300);
+	assert.equal(h.sent.length, 0, "two errors, a working answer, and two more errors are not three in a row");
+});
+
+test("a failing host is not asked again at once", async (t) => {
+	const h = harness(t, "app", { timing: { cycleMs: 1500 } });
+	const busy = { code: 1, stderr: "busy" };
+	h.hosts.respond("hc wait|review", [busy, busy, { stdout: HC_TIMEOUT }]);
+	await h.call(startParams);
+	await until(() => h.waits().length >= 3, 60_000);
+	const times = h.waitTimes();
+	// Each wait starts at least one cycle after the one before it, so the third is three seconds behind the first, less some start-up time.
+	assert.ok(times[2] - times[0] >= 2200, `${times[2] - times[0]} ms from the first wait to the third`);
+});
+
+test("a host error does not hide a result the session file already holds", async (t) => {
+	const h = harness(t, "app");
+	h.hosts.respond("hc wait|review", { code: 1, stderr: "terminal gone" });
+	const child = childOf(await h.call(startParams));
+	writeSession(child.sessionDir, [user("x"), assistant("it did finish", "stop")]);
+	await until(() => h.sent.length === 1);
+	assert.match(h.sent[0].message.content, /complete: review\n\nit did finish/);
+});
+
+test("list and result show that a blocked child needs a person, and what the host said", async (t) => {
+	const h = harness(t, "app");
+	h.hosts.respond("hc wait|review", { stdout: '{"ended":true,"reason":"status","status":"blocked"}' });
+	const child = childOf(await h.call(startParams));
+	writeSession(child.sessionDir, [user("x"), toolUse()]);
+	await until(() => h.waits().length >= 2);
+	const read = await h.call({ action: "result", name: "review" });
+	assert.match(read.content[0].text, /^pending: review is blocked and needs a person\. Host said: reason status, status blocked\./);
+	assert.match((await h.call({ action: "list" })).content[0].text, /pending, .*host said: reason status, status blocked/);
+});
+
+test("the monitor starts only after the child is up: a failed start leaves none behind", async (t) => {
+	const h = harness(t, "app");
+	h.hosts.respond("hc run", { code: 1, stderr: "name taken" });
+	await assert.rejects(h.call(startParams), /hc run failed/);
+	await sleep(200);
+	assert.deepEqual(h.waits(), []);
+});
+
+test("a host note goes away when the child is working again", async (t) => {
+	const h = harness(t, "app");
+	h.hosts.respond("hc wait|review", [{ stdout: '{"ended":true,"reason":"status","status":"blocked"}' }, { stdout: HC_TIMEOUT }]);
+	const child = childOf(await h.call(startParams));
+	writeSession(child.sessionDir, [user("x"), toolUse()]);
+	await until(() => h.waits().length >= 3);
+	assert.equal((await h.call({ action: "result", name: "review" })).content[0].text, "pending: review is still working. Its result arrives as a subagent-result message; do not poll.");
+});
+
+test("reading a settled result also stops the monitor, so the host cannot trigger a second report", async (t) => {
+	const h = harness(t, "app");
+	const { child, gate } = await startGated(h);
+	writeSession(child.sessionDir, [user("x"), assistant("read first", "stop")]);
+	await until(() => h.waitPids().length === 1);
+	const [pid] = h.waitPids();
+	await h.call({ action: "result", name: "review" });
+	await until(() => !alive(pid), 30_000);
+	h.hosts.open(gate);
+	await sleep(400);
+	assert.equal(h.sent.length, 0);
+});
+
+test("a steer while the previous result waits in the batch window keeps the new round open", async (t) => {
+	const h = harness(t, "app", { timing: { batchMs: 800 } });
+	const first = h.hosts.gate("first");
+	h.hosts.respond("hc wait|review", [{ gate: first, stdout: HC_DONE }, { stdout: HC_TIMEOUT }]);
+	const child = childOf(await h.call(startParams));
+	writeSession(child.sessionDir, [user("x"), assistant("first reply", "stop")]);
+	h.hosts.open(first);
+	await sleep(300);
+	await h.call({ action: "steer", name: "review", message: "more" });
+	await until(() => h.sent.length === 1);
+	const [listed] = (await h.call({ action: "list" })).details.children ?? [];
+	assert.deepEqual([listed.status, listed.round, listed.delivered], ["pending", 1, false], "the old round's report does not close the new round");
+	assert.match(h.sent[0].message.content, /first reply/);
+});
+
+test("children in one message split the size limit between them", async (t) => {
+	const h = harness(t, "app", { timing: { batchMs: 800 } });
+	const gates = { a: h.hosts.gate("a"), b: h.hosts.gate("b") };
+	for (const [name, gate] of Object.entries(gates)) h.hosts.respond(`hc wait|${name}`, { gate, stdout: HC_DONE });
+	for (const name of ["a", "b"]) {
+		const child = childOf(await h.call({ ...startParams, name }));
+		writeSession(child.sessionDir, [user("x"), assistant("line\n".repeat(1500), "stop")]);
+	}
+	h.hosts.open(gates.a);
+	h.hosts.open(gates.b);
+	await until(() => h.sent.length === 1);
+	const truncations = h.sent[0].message.content.match(/\[Output truncated: showing 1000 of 1500 lines/g) ?? [];
+	assert.equal(truncations.length, 2, "each of the two replies gets half of the 2000 lines");
+});
+
+test("a reply from before a steer is not the new round's result", async (t) => {
+	const h = harness(t, "app");
+	const first = h.hosts.gate("first");
+	const second = h.hosts.gate("second");
+	h.hosts.respond("hc wait|review", [{ gate: first, stdout: HC_DONE }, { gate: second, stdout: HC_DONE }]);
+	const child = childOf(await h.call(startParams));
+	writeSession(child.sessionDir, [user("task"), assistant("first reply", "stop")]);
+	h.hosts.open(first);
+	await until(() => h.sent.length === 1);
+	await h.call({ action: "steer", name: "review", message: "more" });
+	await until(() => h.waits().length === 2);
+
+	// The host says the child stopped, but its file still ends with the old reply: it has not taken the steer in yet.
+	h.hosts.open(second);
+	await until(() => h.waits().length >= 4);
+	assert.equal(h.sent.length, 1, "the old reply is not delivered again");
+
+	writeSession(child.sessionDir, [user("task"), assistant("first reply", "stop"), user('<hc from="t1w">more</hc>'), assistant("second reply", "stop")]);
+	await until(() => h.sent.length === 2);
+	assert.match(h.sent[1].message.content, /complete: review\n\nsecond reply/);
+});
+
+test("a result still queued when its child is stopped is not sent", async (t) => {
+	const h = harness(t, "app", { timing: { batchMs: 800 } });
+	const { child, gate } = await startGated(h);
+	writeSession(child.sessionDir, [user("x"), assistant("queued", "stop")]);
+	h.hosts.open(gate);
+	await sleep(300);
+	await h.call({ action: "stop", name: "review" });
+	await sleep(1000);
+	assert.equal(h.sent.length, 0);
+});
