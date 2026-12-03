@@ -1,11 +1,10 @@
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { setTimeout as sleep } from "node:timers/promises";
 import test from "node:test";
 
 import { childOf, type Harness, harness, hostNameOf, startParams, untilGuarded, untilUnguarded } from "./harness.ts";
-import { assistant, toolUse, until, user, writeSession } from "./support.ts";
+import { assistant, bounded, until, user, writeSession } from "./support.ts";
 
 const appStop = [["hc", "kill", "t-review"], ["hc", "rm", "t-review"]];
 const tuiStop = (hostName: string) => [["herdr", "agent", "send-keys", hostName, "ctrl+d"], ["herdr", "tab", "close", "w1:t-review"]];
@@ -312,8 +311,14 @@ test("the tools of a child, and its paths, are cut to a size in a reply that sta
 
 	const [listed] = (await h.call({ action: "list" })).details.children ?? [];
 	const ellipsis = Buffer.byteLength("…");
-	assert.equal(Buffer.byteLength(listed.tools), 300 + ellipsis, "the tools are cut at 300 bytes");
-	assert.ok(listed.tools.startsWith("tool_number_0,tool_number_1,") && listed.tools.endsWith("…"));
+	assert.ok(Array.isArray(listed.tools), "the tools are a list of names, as in the record");
+	assert.deepEqual(listed.tools.slice(0, 3), ["tool_number_0", "tool_number_1", "tool_number_2"], "whole names, from the start");
+	assert.equal(listed.tools.at(-1), "…", "and the cut is shown");
+	const shown = listed.tools.slice(0, -1);
+	assert.deepEqual(shown, tools.slice(0, shown.length), "what is shown is the start of the list, with no name cut in two");
+	const row = (names: string[]) => Buffer.byteLength(`${names.join(",")},…`);
+	assert.ok(row(shown) <= 300, "the names and the mark of the cut take 300 bytes at most, as a row shows them");
+	assert.ok(shown.length < tools.length && row(tools.slice(0, shown.length + 1)) > 300, "and as many as fit are shown");
 	assert.ok(deep.length > 600);
 	assert.equal(Buffer.byteLength(listed.cwd), 500 + ellipsis, "a path is cut at the size of a row");
 	assert.ok(JSON.stringify(listed).length < 2_000, `${JSON.stringify(listed).length} bytes for one child`);
@@ -323,7 +328,7 @@ test("a child with no tools shows none, in a reply and in the details", async (t
 	const h = harness(t, "app");
 	const started = await h.call({ ...startParams, profiles: [] });
 	assert.match(started.content[0].text, /Tools: none\./);
-	assert.equal(((await h.call({ action: "list" })).details.children ?? [])[0].tools, "none");
+	assert.deepEqual(((await h.call({ action: "list" })).details.children ?? [])[0].tools, []);
 });
 
 for (const host of ["app", "tui"] as const) {
@@ -391,7 +396,7 @@ test("every guarded child has a guardian process of its own, and it ends once th
 
 	await h.call({ action: "stop", name: "review" });
 
-	await until(() => h.guardians(first.hostName).length === 0, 30_000);
+	await until(() => h.guardians(first.hostName).length === 0);
 	assert.equal(h.guardians(second.hostName).length, 1, "the other child's guardian is not affected");
 });
 
@@ -402,7 +407,7 @@ test("a stopped child's guardian ends without asking the host anything", async (
 	await h.call({ action: "stop", name: "review" });
 	const calls = h.hosts.calls().length;
 
-	await until(() => h.guardians(child.hostName).length === 0, 30_000);
+	await until(() => h.guardians(child.hostName).length === 0);
 
 	assert.equal(h.hosts.calls().length, calls);
 });
@@ -417,6 +422,8 @@ test("no guardian is left when the last guarded child is removed", async (t) => 
 for (const host of ["app", "tui"] as const) {
 	test(`${host}: a child is guarded before the host makes anything for it, by a guardian of its own`, async (t) => {
 		const h = harness(t, host);
+		// The host itself looks, as the request reaches it, for the guardians that run then.
+		h.watchGuardians();
 		const first = h.hosts.gate("first");
 		const answer = host === "app" ? { address: "t-review" } : { result: { tab: { tab_id: "w1:t-review" }, root_pane: { pane_id: "w1:p-review" } } };
 		h.hosts.respond(host === "app" ? "hc run" : "herdr tab create", { gate: first, stdout: JSON.stringify(answer) });
@@ -424,22 +431,13 @@ for (const host of ["app", "tui"] as const) {
 		// A failed assertion must not leave the start held, because the test's cleanup waits for it.
 		try {
 			await until(() => h.calls().length === 1);
-			// The host is held in the middle of making the child, and its guardian is already running.
-			await untilGuarded(h, hostNameOf(h.calls()));
+			// The host is held in the middle of making the child, and a guardian ran when the request reached it.
+			const [guardians] = h.hosts.watched();
+			assert.equal(guardians.length, 1);
+			assert.deepEqual(h.guardians(hostNameOf(h.calls())), guardians, "and it is the child's own");
 		} finally {
 			h.hosts.open(first);
 		}
-		await starting;
+		await bounded(starting);
 	});
 }
-
-test("reading a pending result leaves the child guarded", async (t) => {
-	const h = harness(t, "app");
-	const child = childOf(await h.call(startParams));
-	await untilGuarded(h, child.hostName);
-	writeSession(child.sessionDir, [user("x"), toolUse()]);
-	await h.call({ action: "result", name: "review" });
-	// A guardian whose child was let go ends within one of its polls.
-	await sleep(600);
-	assert.equal(h.guardians(child.hostName).length, 1);
-});

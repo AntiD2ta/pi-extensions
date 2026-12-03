@@ -19,10 +19,11 @@ test("the guardian leads its own process group, frees its parent's stdout, and l
 	});
 	let output = "";
 	parent.stdout.setEncoding("utf8").on("data", (chunk: string) => (output += chunk));
-	const closed = new Promise<void>((resolve) => parent.once("close", () => resolve()));
+	let closed = false;
+	parent.once("close", () => (closed = true));
 
 	// The parent ends, and its stdout closes, only if the guardian neither keeps it alive nor holds the pipe.
-	await closed;
+	await until(() => closed);
 
 	const guardianPid = Number(output.trim());
 	assert.ok(guardianPid > 0);

@@ -4,7 +4,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import test from "node:test";
 
 import { childOf, fenced, HC_BLOCKED, HC_DONE as HC_DONE_APP, type Harness, harness, hcExited, intro, labelOf, type Runtime, startParams, untilGuarded, untilUnguarded } from "./harness.ts";
-import { assistant, toolUse, until, user, writeSession } from "./support.ts";
+import { assistant, bounded, toolUse, until, user, writeSession } from "./support.ts";
 
 /** The command that removes what the host holds for the child. */
 const removal = {
@@ -290,9 +290,14 @@ test("a child stopped while the monitor asks whether it is gone is not reported 
 	writeSession(child.sessionDir, [user("x"), toolUse()]);
 	await until(() => h.probes().length === 1);
 
-	await h.call({ action: "stop", name: "review" });
-	const calls = h.calls().length;
-	h.hosts.open(hold);
+	// The monitor's question is held until the stop is over: a stop that waited for it would never end, and the question is let go for the test's cleanup.
+	let calls = 0;
+	try {
+		await bounded(h.call({ action: "stop", name: "review" }));
+		calls = h.calls().length;
+	} finally {
+		h.hosts.open(hold);
+	}
 	await sleep(700);
 
 	assert.equal(h.sent.length, 0);
@@ -430,7 +435,7 @@ test("a quit that waits for a child's retirement does not end the child a second
 	// The quit waits for the retirement, which holds the child, from the moment it is asked for.
 	const quitting = h.shutdown("quit");
 	h.hosts.open(removal);
-	await quitting;
+	await bounded(quitting);
 
 	assert.equal(asksToEnd(h), false, "it is already gone, so nothing asks it to end");
 	assert.equal(h.calls().filter((call) => call[1] === "rm").length, 1, "and its record is removed once");

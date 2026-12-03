@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { mkdirSync, mkdtempSync, rmdirSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmdirSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { StringEnum } from "@earendil-works/pi-ai";
 import { defineTool, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -67,9 +67,9 @@ type Recorded = Omit<Verdict, "text" | "detail">;
 /**
  * A child as the details of `list` hold it: the record, with how many messages it was sent in place of their text, which is
  * as long as the parent made it, and without what the host said, which its row shows cut. Its tools and its paths are cut to
- * the size their row allows, so that a page of them has a size too.
+ * the size their row allows, so that a page of them has a size too. Tools that do not fit are left out, and the list ends in `…`.
  */
-export type Listed = Omit<Child, "steers" | "hostNote" | "tools"> & { steered: number; tools: string };
+export type Listed = Omit<Child, "steers" | "hostNote"> & { steered: number };
 
 export interface Details {
 	action: Params["action"];
@@ -101,6 +101,20 @@ function need(value: string | undefined, field: string, action: string): string 
 /** A list of tool names as a reply shows it. */
 const toolText = (tools: readonly string[]) => clip(tools.join(",") || "none", MAX_TOOLS);
 
+/** The tool names that fit in MAX_TOOLS bytes as a row shows them, joined with commas. When some are left out the list ends in `…`. */
+function toolList(tools: readonly string[]): string[] {
+	if (Buffer.byteLength(tools.join(",")) <= MAX_TOOLS) return [...tools];
+	const room = MAX_TOOLS - Buffer.byteLength(",…");
+	const kept: string[] = [];
+	let bytes = 0;
+	for (const tool of tools) {
+		bytes += Buffer.byteLength(tool) + (kept.length > 0 ? 1 : 0);
+		if (bytes > room) break;
+		kept.push(tool);
+	}
+	return [...kept, "…"];
+}
+
 function withoutReply(verdict: Verdict): Recorded {
 	const { text: _reply, detail: _detail, ...rest } = verdict;
 	return rest;
@@ -119,6 +133,23 @@ function carried(details: unknown): Array<{ sessionDir: string; round: number }>
 
 /** What a stranded child's report is told apart by: its host name, and when its guardian gave up. */
 const strandedKey = ({ hostName, gaveUp }: Guard) => `${hostName}@${gaveUp?.at}`;
+
+/** The entries Pi has written to the session file. A line that is not a whole entry, such as one still being written, is skipped. */
+function writtenEntries(file: string): unknown[] {
+	let text: string;
+	try {
+		text = readFileSync(file, "utf8");
+	} catch {
+		return [];
+	}
+	return text.split("\n").flatMap((line) => {
+		try {
+			return [JSON.parse(line) as unknown];
+		} catch {
+			return [];
+		}
+	});
+}
 
 /** The stranded children whose report the transcript holds. */
 function toldIn(entries: readonly unknown[]): Set<string> {
@@ -376,18 +407,19 @@ export default function (pi: ExtensionAPI, { queued, ...delays }: Partial<Timing
 	};
 
 	/**
-	 * A stranded child is let go once the parent's transcript holds its report, and Pi has written the transcript. A session
-	 * that holds no conversation writes none, and one that is not kept writes none at all: its report would be lost, so the
-	 * guard stays, and the next session tells it again.
+	 * A stranded child is let go once its report is in the session file. Pi puts an entry in its memory before it writes it, and the
+	 * write can fail, so only the file says the parent will have the report after a resume. A session that holds no conversation
+	 * has no file yet, and one that is not kept has none at all: its report would be lost, so the guard stays, and the next
+	 * session tells it again. The memory is looked at first, because the file may be large.
 	 */
 	const letGoOfTold = (ctx: ExtensionContext) => {
 		const stranded = strandedGuards();
-		if (stranded.length === 0 || ctx.sessionManager.getSessionFile() === undefined) return;
-		const entries = ctx.sessionManager.getEntries();
-		// Pi writes a session's entries to its file only once the session holds a user or assistant message.
-		if (!entries.some((entry) => entry.type === "message" && (entry.message.role === "user" || entry.message.role === "assistant"))) return;
-		const told = toldIn(entries);
-		for (const guard of stranded) if (told.has(strandedKey(guard))) releaseStranded(guard.hostName);
+		const file = ctx.sessionManager.getSessionFile();
+		if (stranded.length === 0 || file === undefined) return;
+		const remembered = toldIn(ctx.sessionManager.getEntries());
+		if (!stranded.some((guard) => remembered.has(strandedKey(guard)))) return;
+		const written = toldIn(writtenEntries(file));
+		for (const guard of stranded) if (written.has(strandedKey(guard))) releaseStranded(guard, timing);
 	};
 
 	/** Stop every monitor and probe, and drop what was waiting to be sent. The children are left alone. */
@@ -398,6 +430,12 @@ export default function (pi: ExtensionAPI, { queued, ...delays }: Partial<Timing
 		outbox.clear();
 		clearTimeout(flushTimer);
 		flushTimer = undefined;
+	};
+
+	/** A child that must not outlive Pi is served by a guardian of this Pi, or it is not started: nothing is made before this. */
+	const guarded = (child: Child) => {
+		const problem = guardChild(child, timing);
+		if (problem) throw new Error(`cannot guard "${child.name}" (${child.hostName}): ${problem}`);
 	};
 
 	const start = (params: Params, cwd: string, signal: AbortSignal | undefined) => {
@@ -435,6 +473,7 @@ export default function (pi: ExtensionAPI, { queued, ...delays }: Partial<Timing
 			name,
 			hostName,
 			session: sessionId,
+			workspaceId: ops.workspace(),
 			cwd: dir,
 			sessionDir,
 			outlive: params.outlive ?? false,
@@ -449,19 +488,20 @@ export default function (pi: ExtensionAPI, { queued, ...delays }: Partial<Timing
 			let warnings: string[];
 			try {
 				// The guardian is there before the host makes anything, and learns where it is kept as soon as it is.
-				if (!child.outlive) guardChild(child, timing);
+				if (!child.outlive) guarded(child);
 				warnings = await ops.start({
 					name,
 					hostName,
 					cwd: dir,
 					task: envelope("task", task),
 					outlive: child.outlive,
+					workspaceId: child.workspaceId,
 					retryMs: timing.retryMs,
 					signal,
 					piArgs: buildPiArgs({ model, thinking, name, sessionDir, approve: trusted, tools, extensions, skills }),
 					onCreated: (ref) => {
 						Object.assign(child, ref);
-						if (!child.outlive) guardChild(child, timing);
+						if (!child.outlive) guarded(child);
 					},
 				});
 			} catch (error) {
@@ -621,7 +661,7 @@ export default function (pi: ExtensionAPI, { queued, ...delays }: Partial<Timing
 		const last = offset + page.length;
 		const more = last < records.length ? ` List again with ${params.all ? "all: true and " : ""}offset: ${last} to go on.` : "";
 		const footer = page.length < records.length ? `\nShowing ${offset + 1}-${last} of ${records.length}, ${records.length - page.length} not shown.${more}` : "";
-		const details = page.map(({ steers, hostNote: _note, tools, ...record }): Listed => ({ ...record, cwd: clip(record.cwd, MAX_ROW), sessionDir: clip(record.sessionDir, MAX_ROW), tools: toolText(tools), steered: steers.length }));
+		const details = page.map(({ steers, hostNote: _note, tools, ...record }): Listed => ({ ...record, cwd: clip(record.cwd, MAX_ROW), sessionDir: clip(record.sessionDir, MAX_ROW), tools: toolList(tools), steered: steers.length }));
 		return reply(`${rows.join("\n")}${footer}`, { action: "list", children: details });
 	};
 
@@ -729,7 +769,11 @@ export default function (pi: ExtensionAPI, { queued, ...delays }: Partial<Timing
 		// A shutdown that came in while the retirements ran leaves the children to the next runtime: this one guards nothing.
 		if (lifetime.signal.aborted) return;
 		// Pi may be a new process, and a guardian of an earlier one is gone or on its way out: these children are guarded again.
-		for (const child of live()) if (!child.outlive) guardChild(child, timing);
+		// One whose guardian cannot be confirmed gone stays with it, and the person is told.
+		for (const child of live()) {
+			const problem = child.outlive ? undefined : guardChild(child, timing);
+			if (problem) ctx.ui.notify(`subagent "${child.name}" (${child.hostName}): ${problem}`, "warning");
+		}
 		reportStranded(ctx);
 		letGoOfTold(ctx);
 	});

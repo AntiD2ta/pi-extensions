@@ -25,16 +25,18 @@ test("TUI: the commands that remove a child by hand are the ones the cleanup run
 });
 
 for (const workspace of ["w1", undefined]) {
-	test(`TUI: a tab with no known id is found with the same list the cleanup asks for, ${workspace ? "in the workspace" : "with no workspace set"}`, async (t) => {
+	test(`TUI: a tab with no known id is found with the same list the cleanup asks for, in the workspace the child's tab was made in${workspace ? "" : ", and in none when none was named"}`, async (t) => {
 		const hosts = installFakeHosts(t);
-		setEnv(t, { HERDR_WORKSPACE_ID: workspace });
+		// The Pi that cleans up runs in another workspace, which tells nothing about where the child's tab is.
+		setEnv(t, { HERDR_WORKSPACE_ID: "w9" });
+		const child = { ...lost, workspaceId: workspace };
 		hosts.respond("herdr tab list", { stdout: JSON.stringify({ result: { tabs: [{ tab_id: "w1:t-fix", label: "fix-4d5e6f" }] } }) });
-		assert.deepEqual(await hostOps("tui").cleanup(lost), []);
+		assert.deepEqual(await hostOps("tui").cleanup(child), []);
 
 		const [sendKeys, list, close] = asked(hosts);
 		assert.equal(list, workspace ? "herdr tab list --workspace w1" : "herdr tab list");
 		assert.equal(close, "herdr tab close w1:t-fix");
-		assert.equal(hostOps("tui").manualCleanup(lost), `${sendKeys}, then ${list}, then herdr tab close <tab id> for the tab labelled fix-4d5e6f`);
+		assert.equal(hostOps("tui").manualCleanup(child), `${sendKeys}, then ${list}, then herdr tab close <tab id> for the tab labelled fix-4d5e6f`);
 	});
 }
 

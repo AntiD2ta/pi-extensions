@@ -4,7 +4,7 @@ import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES } from "@earendil-works/pi-coding-
 
 import { envelope } from "../acceptance.ts";
 import { childOf, fenced, HC_DONE, harness, labelOf, startParams, untilWaits } from "./harness.ts";
-import { assistant, toolUse, until, user, writeSession } from "./support.ts";
+import { assistant, bounded, toolUse, until, user, writeSession } from "./support.ts";
 
 async function started(t: TestContext, host: "app" | "tui") {
 	const h = harness(t, host);
@@ -18,7 +18,8 @@ test("result reads the final reply from the session file, without waiting on the
 	await until(() => h.waits().length === 1);
 	const asked = h.hosts.calls();
 	writeSession(child.sessionDir, [user("Review src/x.ts"), toolUse(), assistant("No findings.", "stop")]);
-	const result = await h.call({ action: "result", name: "review" });
+	// A read that waited for the host would never end, so the wait for it is bounded.
+	const result = await bounded(h.call({ action: "result", name: "review" }));
 	assert.equal(result.content[0].text, `complete: ${labelOf(child)}\n${fenced("review", "No findings.")}`);
 	assert.equal(result.details.action, "result");
 	assert.equal(result.details.verdict?.status, "complete");

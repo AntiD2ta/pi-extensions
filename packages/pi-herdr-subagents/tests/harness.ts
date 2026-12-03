@@ -1,4 +1,5 @@
-import { mkdirSync, readdirSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import type { TestContext } from "node:test";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -7,7 +8,7 @@ import { CHILD_ENTRY, type Child } from "../children.ts";
 import { GUARD_TIMING } from "../guardian.ts";
 import extension, { type Delivered, type Details, type Timing } from "../index.ts";
 import { REPORT_INTRO } from "../report.ts";
-import { type FakeHosts, guardianPids, installFakeHosts, restored, setEnv, tempDir, touch, until, useProfiles } from "./support.ts";
+import { type FakeHosts, guardianPids, installFakeHosts, jsonl, restored, setEnv, tempDir, touch, until, useProfiles } from "./support.ts";
 
 /** What a report starts with: it says once that what follows is a child's output. */
 export const intro = REPORT_INTRO;
@@ -55,9 +56,12 @@ export type ShutdownReason = "quit" | "reload" | "new" | "resume" | "fork";
 /** What a session keeps: the entries an extension appends, shared by every runtime that opens it. */
 export interface Session {
 	id: string;
-	/** The file Pi writes the session to, or undefined for a session that is not kept. */
+	/** The file Pi writes the session to, or undefined for a session that is not kept. It is a real file, once Pi would have written it. */
 	file: string | undefined;
+	/** The session's memory. An entry that Pi appends is here at once, and in the file only once it has been written there. */
 	entries: Array<Record<string, unknown>>;
+	/** Writes to the file fail from now on, as on a full disk: what is appended after is in the session's memory, and never in the file. */
+	failWrites?: boolean;
 	/** The child records persisted so far, in order, as `[event, record]`. */
 	children(): Array<[string, Child]>;
 }
@@ -66,7 +70,7 @@ export function newSession(id: string): Session {
 	const entries: Array<Record<string, unknown>> = [];
 	return {
 		id,
-		file: `/sessions/${id}.jsonl`,
+		file: join(mkdtempSync(join(tmpdir(), "session-")), `${id}.jsonl`),
 		entries,
 		children: () =>
 			entries.flatMap((entry) => {
@@ -76,8 +80,21 @@ export function newSession(id: string): Session {
 	};
 }
 
+const isConversation = (entry: Record<string, unknown>) => entry.type === "message" && ["user", "assistant"].includes((entry.message as { role: string }).role);
+
+/**
+ * Add an entry the way Pi's session manager does: to the session's memory first, and then to its file. The file is made once
+ * the session holds a user or assistant message, with every entry so far, and entries are appended to it after.
+ */
+function append(session: Session, entry: Record<string, unknown>) {
+	session.entries.push(entry);
+	if (session.file === undefined || session.failWrites) return;
+	if (existsSync(session.file)) appendFileSync(session.file, jsonl([entry]));
+	else if (session.entries.some(isConversation)) writeFileSync(session.file, jsonl(session.entries));
+}
+
 /** Give a session a conversation. Pi writes a session's entries to its file only once it holds a user or assistant message. */
-export const converse = (session: Session) => session.entries.push({ type: "message", id: `message-${session.entries.length}`, message: { role: "user", content: "hello" } });
+export const converse = (session: Session) => append(session, { type: "message", id: `message-${session.entries.length}`, message: { role: "user", content: "hello" } });
 
 const hostEnv: Record<HostName, Record<string, string>> = {
 	app: { HC_TERMINAL_ID: "t1w" },
@@ -99,6 +116,8 @@ export interface Runtime {
 	tool: ToolMetadata | undefined;
 	/** Messages this runtime sent to the parent. */
 	sent: Sent[];
+	/** What this runtime told the person through the interface, as `ctx.ui.notify` does. */
+	notified: Array<{ message: string; type?: string }>;
 	/** Hold messages as Pi's queue does while the parent is busy: they land only when `land` says so. */
 	hold: boolean;
 	/** Land a sent message in the parent's transcript, as Pi does when it takes the message from its queue. */
@@ -148,6 +167,8 @@ export interface Harness extends Runtime {
 	sessionDirs(): string[];
 	/** Process ids of the guardian of a child, or of every child of this agent dir when no host name is given. */
 	guardians(hostName?: string): number[];
+	/** Have the fake host note, as each call reaches it from now on, which guardians of this agent dir run: `hosts.watched()` has them. */
+	watchGuardians(): void;
 }
 
 const harnessed = new WeakSet<TestContext>();
@@ -193,10 +214,15 @@ export function harness(t: TestContext, host: HostName, options: { timing?: Part
 		let tool: RegisteredTool | undefined;
 		const handlers = new Map<string, (event: unknown, ctx: unknown) => Promise<void> | void>();
 		const sent: Sent[] = [];
+		const notified: Runtime["notified"] = [];
 		const landed = new Set<number>();
 		const state = { hold: false, holdResults: false, queued: 0 };
 		const heldResults: Array<() => void> = [];
-		const ctx = { cwd, sessionManager: { getEntries: () => target.entries, getSessionId: () => target.id, getSessionFile: () => target.file } };
+		const ctx = {
+			cwd,
+			sessionManager: { getEntries: () => target.entries, getSessionId: () => target.id, getSessionFile: () => target.file },
+			ui: { notify: (message: string, type?: string) => notified.push({ message, type }) },
+		};
 		// Whatever is on PATH once the environment is restored may be the real hc and herdr: nothing here runs then.
 		const refuseRestored = () => {
 			if (restored.has(t)) throw new Error("the harness's environment was restored: it runs no host commands now");
@@ -211,7 +237,7 @@ export function harness(t: TestContext, host: HostName, options: { timing?: Part
 			landed.add(index);
 			// Pi tells the extensions a message has ended, and writes it to the session just after.
 			endMessage(index);
-			target.entries.push({ type: "custom_message", id: `message-${target.entries.length}`, customType: message.customType, content: message.content, display: message.display, details: message.details });
+			append(target, { type: "custom_message", id: `message-${target.entries.length}`, customType: message.customType, content: message.content, display: message.display, details: message.details });
 		};
 		const pi = {
 			registerTool(registered: RegisteredTool) {
@@ -226,7 +252,7 @@ export function harness(t: TestContext, host: HostName, options: { timing?: Part
 			},
 			appendEntry(customType: string, data: unknown) {
 				// Like Pi's session manager, keep the object itself: a later change to it shows in the entry.
-				target.entries.push({ type: "custom", id: `entry-${target.entries.length}`, customType, data });
+				append(target, { type: "custom", id: `entry-${target.entries.length}`, customType, data });
 			},
 		};
 		extension(pi as unknown as ExtensionAPI, {
@@ -242,6 +268,7 @@ export function harness(t: TestContext, host: HostName, options: { timing?: Part
 				return tool && { name: tool.name, description: tool.description, parameters: tool.parameters };
 			},
 			sent,
+			notified,
 			get hold() {
 				return state.hold;
 			},
@@ -264,7 +291,7 @@ export function harness(t: TestContext, host: HostName, options: { timing?: Part
 				// Pi tells the extensions the tool result has ended, and appends it to the transcript as a message just after.
 				const write = () => {
 					handlers.get("message_end")?.({ type: "message_end", message: { ...message, timestamp: Date.now() } }, ctx);
-					target.entries.push({ type: "message", id: `result-${target.entries.length}`, message });
+					append(target, { type: "message", id: `result-${target.entries.length}`, message });
 				};
 				if (state.holdResults) heldResults.push(write);
 				else write();
@@ -308,6 +335,7 @@ export function harness(t: TestContext, host: HostName, options: { timing?: Part
 			return first.tool;
 		},
 		sent: first.sent,
+		notified: first.notified,
 		get hold() {
 			return first.hold;
 		},
@@ -346,6 +374,7 @@ export function harness(t: TestContext, host: HostName, options: { timing?: Part
 				.filter((parent) => parent !== ".guard")
 				.flatMap((parent) => names(join(sessionsRoot, parent)).map((child) => join(sessionsRoot, parent, child))),
 		guardians: (hostName) => guardianPids(hostName === undefined ? `${guardDir}/` : join(guardDir, `${hostName}.json`)),
+		watchGuardians: () => hosts.watch(`${guardDir}/`),
 	};
 }
 

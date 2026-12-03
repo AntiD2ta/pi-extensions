@@ -5,7 +5,7 @@ import test from "node:test";
 
 import { envelope } from "../acceptance.ts";
 import { childOf, type Harness, harness, hostNameOf, newSession, startParams, untilGuarded, untilUnguarded } from "./harness.ts";
-import { setEnv, touch, until, user, writeSession } from "./support.ts";
+import { bounded, setEnv, touch, until, user, writeSession } from "./support.ts";
 
 const piArgs = (sessionDir: string, extra: string[] = [], tools: string[] = ["--tools", "read,grep,find,ls"], approve = "--no-approve") => [
 	"--model", "provider/model",
@@ -30,6 +30,7 @@ test("App: start runs a background child under the caller and records its addres
 	]]);
 	assert.equal(child.host, "app");
 	assert.equal(child.address, "t-review");
+	assert.equal(child.workspaceId, undefined, "the App has no workspaces");
 	assert.equal(child.outlive, false);
 	assert.equal(child.status, "pending");
 	assert.deepEqual(child.tools, ["read", "grep", "find", "ls"]);
@@ -254,6 +255,7 @@ test("TUI: start opens an unfocused tab, names it for the child, starts pi in it
 	assert.equal(child.host, "tui");
 	assert.equal(child.tabId, "w1:t-review");
 	assert.equal(child.paneId, "w1:p-review");
+	assert.equal(child.workspaceId, "w1", "the workspace its tab was made in, which a Pi that adopts it later goes by");
 	assert.equal(child.address, undefined);
 	assert.match(result.content[0].text, /w1:t-review/);
 });
@@ -277,10 +279,30 @@ test("TUI: a tab that cannot be renamed is no failed start: the child runs, the 
 	await untilGuarded(h, childOf(result).hostName);
 });
 
+test("TUI: a rename the host never answers is given up on, as a failed one is: the reply says so and the child starts", async (t) => {
+	const h = harness(t, "tui");
+	const gate = h.hosts.gate("rename");
+	h.hosts.respond("herdr tab rename", { gate });
+
+	// The rename has its own deadline, so this ends by it. A failed assertion must not leave the start held, because the test's cleanup waits for it.
+	let result;
+	try {
+		result = await bounded(h.call(startParams));
+	} finally {
+		h.hosts.open(gate);
+	}
+
+	assert.equal(childOf(result).status, "pending");
+	assert.match(result.content[0].text, /Started "review"[^\n]*\nNote: the tab keeps the label review-[0-9a-f]{6}: herdr tab rename failed: killed by SIGTERM$/);
+	assert.deepEqual(h.calls().map((call) => call.slice(1, 3).join(" ")), ["tab create", "tab rename", "agent start", "agent prompt"]);
+	await untilGuarded(h, childOf(result).hostName);
+});
+
 test("TUI: HERDR_BIN_PATH picks the herdr binary and no workspace flag is sent without HERDR_WORKSPACE_ID", async (t) => {
 	const h = harness(t, "tui");
 	setEnv(t, { HERDR_BIN_PATH: h.hosts.extraBinary("my-herdr"), HERDR_WORKSPACE_ID: undefined });
 	const child = childOf(await h.call(startParams));
+	assert.equal(child.workspaceId, undefined);
 	const calls = h.calls();
 	assert.deepEqual(calls.map((call) => call[0]), ["my-herdr", "my-herdr", "my-herdr", "my-herdr"]);
 	assert.deepEqual(calls[0], ["my-herdr", "tab", "create", "--cwd", h.cwd, "--label", child.hostName, "--no-focus"]);
@@ -391,7 +413,7 @@ test("App: a failed start keeps a session dir that holds a partial session", asy
 	// The child got far enough to write its session before the host reported the failure.
 	const file = writeSession(dir, [user("task")]);
 	h.hosts.open(gate);
-	await failed;
+	await bounded(failed);
 	assert.deepEqual(h.sessionDirs(), [dir]);
 	assert.ok(existsSync(file));
 });
@@ -404,7 +426,7 @@ test("App: a failed start does not trip over a session dir that is already gone"
 	await until(() => h.sessionDirs().length === 1);
 	rmSync(h.sessionDirs()[0], { recursive: true });
 	h.hosts.open(gate);
-	await failed;
+	await bounded(failed);
 	assert.deepEqual(h.sessionDirs(), []);
 });
 
@@ -450,7 +472,7 @@ test("TUI: a tab that cannot be closed when a failed agent start is rolled back 
 	await untilGuarded(h, hostName);
 	assert.match((await h.call({ action: "list" })).content[0].text, /No subagents/, "though it is no child of the session");
 
-	await until(() => closes(h) === 3, 30_000);
+	await until(() => closes(h) === 3);
 	await untilUnguarded(h, hostName);
 	assert.deepEqual(h.sessionDirs(), []);
 });
@@ -462,7 +484,7 @@ test("TUI: a tab that cannot be closed when an unusable tab answer is rolled bac
 
 	await assert.rejects(h.call(startParams), /herdr tab create returned no tab and pane ids[\s\S]*a guardian keeps trying to remove it[\s\S]*server busy/);
 
-	await until(() => closes(h) === 2, 30_000);
+	await until(() => closes(h) === 2);
 	assert.deepEqual(h.calls().filter((call) => call[2] === "close"), [["herdr", "tab", "close", "w1:t-review"], ["herdr", "tab", "close", "w1:t-review"]]);
 	await untilUnguarded(h, hostNameOf(h.calls()));
 });
@@ -474,7 +496,7 @@ test("TUI: an outlive child whose failed start could not be rolled back is guard
 
 	await assert.rejects(h.call({ ...startParams, outlive: true }), /a guardian keeps trying to remove it/);
 
-	await until(() => closes(h) === 2, 30_000);
+	await until(() => closes(h) === 2);
 	await untilUnguarded(h, hostNameOf(h.calls()));
 });
 
@@ -546,7 +568,7 @@ test("TUI: an abort while the pane is busy ends the wait, starts nothing more, a
 	const aborted = assert.rejects(h.call(startParams, controller.signal), /abort/i);
 	await until(() => startCalls(h) === 1);
 	controller.abort();
-	await aborted;
+	await bounded(aborted);
 	assert.equal(startCalls(h), 1);
 	assert.deepEqual(h.calls().at(-1), ["herdr", "tab", "close", "w1:t-review"]);
 	await untilUnguarded(h, hostNameOf(h.calls()));

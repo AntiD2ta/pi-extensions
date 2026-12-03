@@ -1,8 +1,9 @@
 // Runs the extension the way a Pi parent would, in its own process, so a test can kill it.
-// Usage: node --experimental-strip-types parent-harness.ts <child name> [clean | reload | switch | creating | stuck]
+// Usage: node --experimental-strip-types parent-harness.ts <child name> [clean | reload | switch | read | creating | stuck]
 //   clean:    quit after starting the child
 //   reload:   reload the extension on the same session after starting the child
 //   switch:   move to another session after starting the child
+//   read:     read the result of the child after starting it, which has written nothing yet and so is still pending
 //   creating: report ready while the child is still being started, which the host may hold up
 //   stuck:    stop the child after starting it, which a host that refuses the removal does not let through
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -30,13 +31,14 @@ function load(entries: Entries, id: string) {
 	};
 	// A short guardian poll keeps the tests that kill this process quick.
 	extension(pi as unknown as ExtensionAPI, { guardMs: 100 });
-	const ctx = { cwd: process.cwd(), sessionManager: { getEntries: () => entries, getSessionId: () => id, getSessionFile: () => `/sessions/${id}.jsonl` } };
+	const ctx = { cwd: process.cwd(), sessionManager: { getEntries: () => entries, getSessionId: () => id, getSessionFile: () => `/sessions/${id}.jsonl` }, ui: { notify() {} } };
 	return {
 		start: (reason: string) => handlers.get("session_start")?.({ type: "session_start", reason }, ctx),
 		shutdown: (reason: string) => handlers.get("session_shutdown")?.({ type: "session_shutdown", reason }, ctx),
 		startChild: (name: string) =>
 			execute?.("1", { action: "start", name, task: "work", model: "provider/model", thinking: "low", profiles: [] }, undefined, undefined, ctx),
 		stopChild: (name: string) => execute?.("2", { action: "stop", name }, undefined, undefined, ctx),
+		readResult: (name: string) => execute?.("3", { action: "result", name }, undefined, undefined, ctx),
 	};
 }
 
@@ -47,6 +49,7 @@ await first.start("startup");
 if (mode === "creating") void first.startChild(name);
 else await first.startChild(name);
 if (mode === "stuck") await first.stopChild(name);
+if (mode === "read") await first.readResult(name);
 if (mode === "clean") {
 	await first.shutdown("quit");
 	console.log("ready");

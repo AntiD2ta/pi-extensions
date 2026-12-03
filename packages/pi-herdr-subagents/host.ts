@@ -17,6 +17,8 @@ export interface ChildRef {
 	/** TUI tab and pane ids. */
 	tabId?: string;
 	paneId?: string;
+	/** The Herdr workspace the child's tab was made in, where a tab whose id was never saved is looked for. */
+	workspaceId?: string;
 }
 
 interface ExecResult {
@@ -40,6 +42,8 @@ interface StartInput {
 	/** The text to type into the child as its task. */
 	task: string;
 	outlive: boolean;
+	/** The Herdr workspace to make the tab in. */
+	workspaceId?: string;
 	/** The TUI's pause before it asks again to start an agent in a pane whose shell is not ready. */
 	retryMs: number;
 	signal?: AbortSignal;
@@ -61,6 +65,8 @@ interface HostWait {
 }
 
 export interface HostOps {
+	/** The workspace a new child is made in: the one Pi runs in. Only Herdr has workspaces. */
+	workspace(): string | undefined;
 	/** Start the child. Returns what the host could not do that the start can do without. */
 	start(input: StartInput): Promise<string[]>;
 	/**
@@ -221,6 +227,8 @@ const killTerminal = (child: ChildRef) => ["kill", terminal(child)];
 const removeTerminal = (child: ChildRef) => ["rm", terminal(child)];
 
 const appOps: HostOps = {
+	workspace: () => undefined,
+
 	async start({ name, hostName, cwd, piArgs, task, outlive, onCreated }) {
 		const result = await hc(["run", "--bg", "--json", "--name", hostName, "--cwd", cwd, "--no-notify", ...(outlive ? ["--outlive-parent"] : []), "--", "pi", ...piArgs, task]);
 		if (result.code !== 0) throw failure("hc run", result);
@@ -272,37 +280,44 @@ const appOps: HostOps = {
 
 const agentGet = (child: ChildRef, signal?: AbortSignal) => herdr(["agent", "get", child.hostName], { timeoutMs: PROBE_TIMEOUT_MS, signal });
 
-/** Tabs are made, and looked for, in the workspace Pi runs in. */
-const workspaceArgs = () => (process.env.HERDR_WORKSPACE_ID ? ["--workspace", process.env.HERDR_WORKSPACE_ID] : []);
+/** Tabs are made in a workspace, and looked for in the one they were made in. */
+const workspaceArgs = (workspaceId?: string) => (workspaceId ? ["--workspace", workspaceId] : []);
 
 /** The arguments of the commands that end a TUI child and remove its tab. The cleanup runs them, and a person is told them. */
 const sendKeys = (child: ChildRef) => ["agent", "send-keys", child.hostName, "ctrl+d"];
-const listTabs = () => ["tab", "list", ...workspaceArgs()];
+const listTabs = (child: ChildRef) => ["tab", "list", ...workspaceArgs(child.workspaceId)];
 const closeTab = (tabId: string) => ["tab", "close", tabId];
 
 /**
  * The tabs a `herdr tab list` answer shows with this label: the host name is the label a child's tab is made with, so no
- * other child's has it. Undefined when the answer holds no list of tabs, which says nothing about this one.
+ * other child's has it. Undefined when the answer holds no list of tabs, or a row that cannot be read as a tab with an id and a
+ * label, because that row may be this child's: the answer says nothing sure about it.
  */
 function tabsLabelled(stdout: string, label: string): string[] | undefined {
 	const tabs = field(parseJson(stdout), "result", "tabs");
 	if (!Array.isArray(tabs)) return undefined;
-	return tabs.flatMap((tab) => {
+	const found: string[] = [];
+	for (const tab of tabs) {
 		const id = field(tab, "tab_id");
-		return field(tab, "label") === label && typeof id === "string" ? [id] : [];
-	});
+		const name = field(tab, "label");
+		if (typeof id !== "string" || typeof name !== "string") return undefined;
+		if (name === label) found.push(id);
+	}
+	return found;
 }
 
 const tuiOps: HostOps = {
-	async start({ name, hostName, cwd, piArgs, task, retryMs, signal, onCreated }) {
+	workspace: () => process.env.HERDR_WORKSPACE_ID || undefined,
+
+	async start({ name, hostName, cwd, piArgs, task, retryMs, workspaceId, signal, onCreated }) {
 		// The tab is labelled with the host name, which only this child has, so that a guardian can find a tab whose id never reached it.
-		const tab = await herdr(["tab", "create", ...workspaceArgs(), "--cwd", cwd, "--label", hostName, "--no-focus"]);
+		const tab = await herdr(["tab", "create", ...workspaceArgs(workspaceId), "--cwd", cwd, "--label", hostName, "--no-focus"]);
 		if (tab.code !== 0) throw failure("herdr tab create", tab);
 		const created = parseJson(tab.stdout);
 		const tabId = field(created, "result", "tab", "tab_id");
 		const paneId = field(created, "result", "root_pane", "pane_id");
 		// What the host made is saved before anything uses it, so that a Pi that dies from here on leaves nothing it cannot find.
-		const ref: ChildRef = { host: "tui", name, hostName, tabId: typeof tabId === "string" ? tabId : undefined, paneId: typeof paneId === "string" ? paneId : undefined };
+		const ref: ChildRef = { host: "tui", name, hostName, workspaceId, tabId: typeof tabId === "string" ? tabId : undefined, paneId: typeof paneId === "string" ? paneId : undefined };
 		onCreated(ref);
 		if (typeof tabId !== "string" || typeof paneId !== "string") {
 			const unusable = new Error(`herdr tab create returned no tab and pane ids: ${tab.stdout.trim()}`);
@@ -311,7 +326,8 @@ const tuiOps: HostOps = {
 			throw unusable;
 		}
 		// The id is saved, so the tab no longer needs the label that only a guardian that never got it looks for: it takes the name the person knows.
-		const renamed = await herdr(["tab", "rename", tabId, name], { signal });
+		// A name is cosmetic, so a host that does not answer in time costs the start no more than one that refuses.
+		const renamed = await herdr(["tab", "rename", tabId, name], { signal, timeoutMs: PROBE_TIMEOUT_MS });
 		const warnings = renamed.code === 0 ? [] : [`the tab keeps the label ${hostName}: ${failure("herdr tab rename", renamed).message}`];
 		try {
 			const args = ["agent", "start", hostName, "--kind", "pi", "--pane", paneId, "--timeout", String(AGENT_START_TIMEOUT_MS), "--", ...piArgs];
@@ -369,10 +385,10 @@ const tuiOps: HostOps = {
 			steps.push([
 				"herdr tab list",
 				async () => {
-					const listed = await herdr(listTabs(), options);
+					const listed = await herdr(listTabs(child), options);
 					if (listed.code !== 0) return listed;
 					const labelled = tabsLabelled(listed.stdout, child.hostName);
-					// An answer that holds no list of tabs says nothing about this one: it is no proof that there is none.
+					// An answer that holds no list of tabs, or a row it cannot read, says nothing about this one: it is no proof that there is none.
 					if (!labelled) return { ...listed, code: 1, stderr: `its answer could not be read: ${clip(listed.stdout.trim(), 200)}` };
 					found.push(...labelled);
 					return listed;
@@ -386,7 +402,7 @@ const tuiOps: HostOps = {
 	},
 
 	manualCleanup(child) {
-		const close = child.tabId ? command("herdr", closeTab(child.tabId)) : `${command("herdr", listTabs())}, then ${command("herdr", closeTab("<tab id>"))} for the tab labelled ${child.hostName}`;
+		const close = child.tabId ? command("herdr", closeTab(child.tabId)) : `${command("herdr", listTabs(child))}, then ${command("herdr", closeTab("<tab id>"))} for the tab labelled ${child.hostName}`;
 		return `${command("herdr", sendKeys(child))}, then ${close}`;
 	},
 };

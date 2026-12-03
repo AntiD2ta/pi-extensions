@@ -5,7 +5,7 @@ import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES } from "@earendil-works/pi-coding-
 
 import { envelope } from "../acceptance.ts";
 import { childOf, fenced, HC_DONE, HC_TIMEOUT, harness, hcExited, intro, labelOf, settleTogether, startParams, untilSettled, untilWaits } from "./harness.ts";
-import { assistant, toolUse, until, user, writeSession } from "./support.ts";
+import { assistant, bounded, toolUse, until, user, writeSession } from "./support.ts";
 
 function alive(pid: number): boolean {
 	try {
@@ -14,6 +14,20 @@ function alive(pid: number): boolean {
 	} catch {
 		return false;
 	}
+}
+
+/** Start the children `names`, each with its host wait held until its gate opens and a reply written to its session. Returns the gates. */
+async function startSettling(h: ReturnType<typeof harness>, names: string[]) {
+	const gates: Record<string, string> = {};
+	for (const name of names) {
+		gates[name] = h.hosts.gate(name);
+		h.hosts.respond(`hc wait|${name}`, { gate: gates[name], stdout: HC_DONE });
+	}
+	for (const name of names) {
+		const child = childOf(await h.call({ ...startParams, name }));
+		writeSession(child.sessionDir, [user("x"), assistant(`reply of ${name}`, "stop")]);
+	}
+	return gates;
 }
 
 /** Start a child whose host wait is held until its gate opens, and return the gate. */
@@ -47,7 +61,7 @@ test("a host that answers instantly cannot make the monitor spin", async (t) => 
 	const h = harness(t, "app", { timing: { cycleMs: 300 } });
 	h.hosts.respond("hc wait", { stdout: HC_TIMEOUT });
 	await h.call(startParams);
-	await until(() => h.waits().length >= 2, 60_000);
+	await until(() => h.waits().length >= 2);
 	const started = Date.now();
 	const before = h.waits().length;
 	await sleep(1800);
@@ -178,12 +192,7 @@ test("a steer starts a new round: the next result is delivered once more", async
 
 test("children that settle while the parent is in a run are delivered in one message when it settles, and a later one in the next", async (t) => {
 	const h = harness(t, "app");
-	const gates = { a: h.hosts.gate("a"), b: h.hosts.gate("b"), c: h.hosts.gate("c") };
-	for (const [name, gate] of Object.entries(gates)) h.hosts.respond(`hc wait|${name}`, { gate, stdout: HC_DONE });
-	for (const name of ["a", "b", "c"]) {
-		const child = childOf(await h.call({ ...startParams, name }));
-		writeSession(child.sessionDir, [user("x"), assistant(`reply of ${name}`, "stop")]);
-	}
+	const gates = await startSettling(h, ["a", "b", "c"]);
 	await settleTogether(h, ["a", "b"], () => [gates.a, gates.b].forEach((gate) => h.hosts.open(gate)));
 	assert.equal(h.sent.length, 1);
 	assert.match(h.sent[0].message.content, /complete: a \(id [\w-]+, round \d+\)\n<subagent-output name="a">\nreply of a/);
@@ -200,12 +209,7 @@ test("children that settle within two seconds of the first go out in one message
 	// The window is the one timer under control: it ends when the test says two seconds have passed, not when the machine gets to it.
 	t.mock.timers.enable({ apis: ["setTimeout"] });
 	const h = harness(t, "app", { realTiming: true });
-	const gates = { a: h.hosts.gate("a"), b: h.hosts.gate("b"), c: h.hosts.gate("c") };
-	for (const [name, gate] of Object.entries(gates)) h.hosts.respond(`hc wait|${name}`, { gate, stdout: HC_DONE });
-	for (const name of ["a", "b", "c"]) {
-		const child = childOf(await h.call({ ...startParams, name }));
-		writeSession(child.sessionDir, [user("x"), assistant(`reply of ${name}`, "stop")]);
-	}
+	const gates = await startSettling(h, ["a", "b", "c"]);
 	const sentBy = () => h.sent.map((sent) => sent.message.details.results.map((result) => result.child.name).sort());
 
 	// The parent is idle, so the window decides. `a` settles at 0 ms, and `b` 1000 ms later.
@@ -235,9 +239,13 @@ test("stop aborts the monitor: its wait command is killed and nothing is deliver
 	await until(() => h.waitPids().length === 1);
 	const [pid] = h.waitPids();
 	assert.ok(alive(pid));
-	await h.call({ action: "stop", name: "review" });
-	await until(() => !alive(pid), 30_000);
-	h.hosts.open(gate);
+	// The host's wait is held until the stop is over: a stop that waited for it would never end, and the wait is let go for the test's cleanup.
+	try {
+		await bounded(h.call({ action: "stop", name: "review" }));
+		await until(() => !alive(pid));
+	} finally {
+		h.hosts.open(gate);
+	}
 	await sleep(400);
 	assert.equal(h.sent.length, 0);
 	assert.equal(h.waits().length, 1, "no new wait after the stop");
@@ -280,7 +288,7 @@ test("ending the session for good aborts every monitor, outlive ones too, and dr
 	await untilSettled(h, "keeper");
 	const pids = h.waitPids();
 	await h.shutdown("quit");
-	for (const pid of pids) await until(() => !alive(pid), 30_000);
+	for (const pid of pids) await until(() => !alive(pid));
 	await h.endRun();
 	assert.equal(h.sent.length, 0, "the queued report of the outlive child died with the session");
 });
@@ -338,7 +346,7 @@ test("a failing host is not asked again at once", async (t) => {
 	const busy = { code: 1, stderr: "busy" };
 	h.hosts.respond("hc wait|review", [busy, busy, { stdout: HC_TIMEOUT }]);
 	await h.call(startParams);
-	await until(() => h.waits().length >= 3, 60_000);
+	await until(() => h.waits().length >= 3);
 	const times = h.waitTimes();
 	// Each wait starts at least one cycle after the one before it, so the third is three seconds behind the first, less some start-up time.
 	assert.ok(times[2] - times[0] >= 2200, `${times[2] - times[0]} ms from the first wait to the third`);
@@ -515,7 +523,7 @@ test("a host that keeps failing after the result is out is asked again, less and
 	writeSession(child.sessionDir, [user("x"), assistant("reported", "stop")]);
 	h.hosts.open(first);
 	await until(() => h.sent.length === 1);
-	await until(() => h.waits().length >= 6, 60_000);
+	await until(() => h.waits().length >= 6);
 	const times = h.waitTimes();
 	// The pauses after the failures are 1, 3, 12 and 48 cycles: 1.28 seconds from the first failure to the sixth wait.
 	assert.ok(times[5] - times[1] >= 1200, `${times[5] - times[1]} ms from the first failure to the sixth wait`);

@@ -69,8 +69,10 @@ test("the last snapshot of each child wins, in the order the entries were append
 });
 
 test("the host ids survive, and a child may have none of them", () => {
-	const [tui] = restoreChildren([entry("start", child({ name: "a", host: "tui", address: undefined, tabId: "w1:t1", paneId: "w1:p1" }))]);
-	assert.deepEqual([tui.host, tui.address, tui.tabId, tui.paneId], ["tui", undefined, "w1:t1", "w1:p1"]);
+	const [tui] = restoreChildren([entry("start", child({ name: "a", host: "tui", address: undefined, tabId: "w1:t1", paneId: "w1:p1", workspaceId: "w1" }))]);
+	assert.deepEqual([tui.host, tui.address, tui.tabId, tui.paneId, tui.workspaceId], ["tui", undefined, "w1:t1", "w1:p1", "w1"]);
+	const [app] = restoreChildren([entry("start", child({ name: "b" }))]);
+	assert.equal(app.workspaceId, undefined);
 });
 
 test("entries that are not child snapshots are skipped", () => {

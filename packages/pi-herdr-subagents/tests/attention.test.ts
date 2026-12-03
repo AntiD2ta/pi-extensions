@@ -391,7 +391,7 @@ test("TUI: a status of unknown, which herdr gives an agent it cannot classify, i
 	await next.start("reload");
 	try {
 		h.hosts.open(timeout);
-		await until(() => h.probes().length === 3, 10_000);
+		await until(() => h.probes().length === 3);
 		assert.equal(next.sent.length, 0, "unknown says nothing, so the child was not failed on it");
 	} finally {
 		h.hosts.open(second);
@@ -474,7 +474,7 @@ test("App: the pause starts again once the child has worked", async (t) => {
 	h.hosts.respond("hc wait|review", [{ stdout: HC_BLOCKED }, { stdout: HC_BLOCKED }, { stdout: HC_BLOCKED }, { stdout: HC_TIMEOUT }, { stdout: HC_BLOCKED }]);
 	const child = childOf(await h.call(startParams));
 	writeSession(child.sessionDir, [user("x"), toolUse()]);
-	await until(() => h.waits().length >= 7, 60_000);
+	await until(() => h.waits().length >= 7);
 	const times = h.waitTimes();
 	// Without the reset the pause after the fifth wait would be 4.8 s, and the seventh wait would come ten seconds after the fourth.
 	assert.ok(times[6] - times[3] < 5000, `${times[6] - times[3]} ms from the wait that found the child working to the seventh`);
@@ -485,7 +485,7 @@ test("App: the pause starts again when the status changes", async (t) => {
 	h.hosts.respond("hc wait|review", [{ stdout: HC_DONE }, { stdout: HC_DONE }, { stdout: HC_DONE }, { stdout: HC_BLOCKED }, { stdout: HC_BLOCKED }]);
 	const child = childOf(await h.call(startParams));
 	writeSession(child.sessionDir, [user("x"), toolUse()]);
-	await until(() => h.waits().length >= 6, 60_000);
+	await until(() => h.waits().length >= 6);
 	const times = h.waitTimes();
 	assert.ok(times[5] - times[3] < 5000, `${times[5] - times[3]} ms from the first blocked answer to the sixth wait`);
 });
@@ -668,7 +668,7 @@ test("App: the pause stops growing at 48 cycles", async (t) => {
 	h.hosts.respond("hc wait|review", { stdout: HC_DONE });
 	const child = childOf(await h.call(startParams));
 	writeSession(child.sessionDir, [user("x"), toolUse()]);
-	await until(() => h.waits().length >= 6, 60_000);
+	await until(() => h.waits().length >= 6);
 	const times = h.waitTimes();
 	// Pauses of 1, 3, 12 and 48 cycles, then 48 again. The fifth pause is 2.9 seconds, and a pause that wrapped round would be 0.06.
 	assert.ok(times[5] - times[4] >= 1800, `${times[5] - times[4]} ms between the fifth and sixth waits`);

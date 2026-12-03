@@ -1,13 +1,11 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
 
 import { envelope } from "../acceptance.ts";
 import { CHILD_ENTRY } from "../children.ts";
 import { guardFile, writeGuard } from "../guardian.ts";
 import { childOf, fenced, HC_DONE, harness, hcExited, intro, labelOf, newSession, startParams, untilGuarded, untilSettled, untilUnguarded } from "./harness.ts";
-import { assistant, setEnv, toolUse, until, user, writeSession } from "./support.ts";
+import { anotherPi, assistant, setEnv, toolUse, until, useFakePs, user, writeSession } from "./support.ts";
 
 function alive(pid: number): boolean {
 	try {
@@ -35,7 +33,7 @@ for (const host of ["app", "tui"] as const) {
 		await h.shutdown("reload");
 
 		assert.deepEqual(h.calls(), before, "a reload sends the children no cleanup command");
-		await until(() => !alive(oldWait), 30_000);
+		await until(() => !alive(oldWait));
 
 		const next = h.load();
 		await next.start("reload");
@@ -256,7 +254,7 @@ test("a read that never reached the transcript is no delivery: the report is sen
 	const next = h.load();
 	await next.start("resume");
 
-	await until(() => next.sent.length === 1, 10_000);
+	await until(() => next.sent.length === 1);
 	assert.equal(next.sent[0].message.content, `${intro}\n\ncomplete: ${labelOf(child)}\n${fenced("review", "the reply")}`);
 });
 
@@ -553,17 +551,34 @@ test("a guardian that died is replaced when its child is adopted again", async (
 	assert.notEqual(h.guardians(child.hostName)[0], old, "a new guardian");
 });
 
-test("a guard that another Pi process owns is left alone by a quit, and is not carried over", async (t) => {
+test("a guard that another Pi process owns is left alone by a quit: its guardian still ends that Pi's child once that Pi is gone", async (t) => {
 	const h = harness(t, "app");
 	await h.start();
 	await h.call(startParams);
 	// A child of a Pi that is still running: that process's guardian is its only business.
-	writeGuard(guardFile("ghost-aaaaaa"), { host: "app", name: "ghost", hostName: "ghost-aaaaaa", address: "t-ghost", owner: { pid: process.ppid, start: "Thu Jan  1 00:00:00 1970" } });
+	const other = await anotherPi(t, { host: "app", name: "ghost", hostName: "ghost-aaaaaa", address: "t-ghost" }, 50);
 	const before = h.calls().length;
 
 	await h.shutdown("quit");
 
 	assert.deepEqual(h.calls().slice(before).map((call) => call.join(" ")), ["hc kill t-review", "hc rm t-review"], "only this process's child");
+	other.kill();
+	await until(() => h.calls().length === before + 4);
+	assert.deepEqual(h.calls().slice(before + 2).map((call) => call.join(" ")), ["hc kill t-ghost", "hc rm t-ghost"], "and the other Pi's child is ended by its own guardian");
+});
+
+test("TUI: a child's workspace comes back with it after a reload, whichever workspace the Pi that adopts it runs in", async (t) => {
+	const h = harness(t, "tui");
+	await h.start();
+	await h.call(startParams);
+	await h.shutdown("reload");
+	setEnv(t, { HERDR_WORKSPACE_ID: "w2" });
+
+	const next = h.load();
+	await next.start("reload");
+
+	const [listed] = (await next.call({ action: "list" })).details.children ?? [];
+	assert.equal(listed.workspaceId, "w1");
 });
 
 test("whatever happened to a child, a reload brings back what list showed, read from entries that went through JSON", async (t) => {
@@ -727,14 +742,7 @@ test("a session resumed while another Pi process still owns the child takes it o
 	await untilGuarded(h, child.hostName);
 	await h.shutdown("resume");
 	// Another Pi process, which lives, takes the child over: it owns it now, and its guardian follows it.
-	const script = fileURLToPath(new URL("./guard-script.ts", import.meta.url));
-	const other = spawn(process.execPath, ["--experimental-strip-types", script, child.hostName, "60000"], { stdio: ["ignore", "pipe", "inherit"] });
-	t.after(() => {
-		other.kill("SIGKILL");
-	});
-	let output = "";
-	other.stdout.setEncoding("utf8").on("data", (chunk: string) => (output += chunk));
-	await until(() => output.includes("ready"));
+	await anotherPi(t, child, 60_000);
 	const [theirs] = h.guardians(child.hostName);
 
 	const next = h.load();
@@ -742,6 +750,26 @@ test("a session resumed while another Pi process still owns the child takes it o
 
 	assert.ok(!h.guardians(child.hostName).includes(theirs), "the guardian of the other process is gone by the time the session has started");
 	assert.equal(h.guardians(child.hostName).length, 1, "and one guardian follows the child");
+});
+
+test("a session resumed while a guardian of another Pi cannot be told from another process leaves it in charge, and tells the person that it did", async (t) => {
+	const h = harness(t, "app");
+	await h.start();
+	const child = childOf(await h.call(startParams));
+	await h.shutdown("resume");
+	await anotherPi(t, child, 60_000);
+	const [theirs] = h.guardians(child.hostName);
+	// `ps` cannot read that one process, so nothing says whether it is the guardian that serves the child.
+	useFakePs(t, `if [ "$4" = "${theirs}" ]; then exit 1; fi\nexec /bin/ps "$@"`);
+
+	const next = h.load();
+	await next.start("resume");
+
+	assert.deepEqual(h.guardians(child.hostName), [theirs], "no guardian of this Pi was started beside it, and it was not ended");
+	assert.equal(next.notified.length, 1);
+	assert.equal(next.notified[0].type, "warning");
+	assert.match(next.notified[0].message, /"review"[\s\S]*guardian/);
+	assert.match((await next.call({ action: "list" })).content[0].text, /^- review: pending/, "the child is adopted all the same");
 });
 
 for (const host of ["app", "tui"] as const) {

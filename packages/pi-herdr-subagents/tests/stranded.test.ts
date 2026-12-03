@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 
 import { type Guard, guardFile, writeGuard } from "../guardian.ts";
 import { childOf, converse, harness, newSession, startParams, untilGuarded } from "./harness.ts";
-import { guardianPids, until } from "./support.ts";
+import { anotherPi, bounded, guardianPids } from "./support.ts";
 
 /** What a guardian leaves when it gave up: the guard file stays, with a note of what the host last said. */
 const stranded = (hostName: string, extra: Partial<Guard> = {}): Guard => ({
@@ -47,7 +47,8 @@ test("a child whose guardian gave up is reported at the next session start, with
 test("a TUI child is reported with its tab, or with its label when the tab was never known, and with the commands the cleanup runs", async (t) => {
 	const h = harness(t, "tui");
 	writeGuard(guardFile("fix-bbbbbb"), stranded("fix-bbbbbb", { host: "tui", name: "fix", address: undefined, tabId: "w1:t-fix", paneId: "w1:p-fix" }));
-	writeGuard(guardFile("lost-cccccc"), stranded("lost-cccccc", { host: "tui", name: "lost", address: undefined }));
+	// The tab of the second was made in another workspace than the one this Pi runs in.
+	writeGuard(guardFile("lost-cccccc"), stranded("lost-cccccc", { host: "tui", name: "lost", address: undefined, workspaceId: "w2" }));
 
 	await h.start("startup");
 
@@ -56,7 +57,7 @@ test("a TUI child is reported with its tab, or with its label when the tab was n
 	assert.match(content, /stranded: fix \(host name fix-bbbbbb\) is still on Herdr tab w1:t-fix\./);
 	assert.match(content, /Remove it by hand: herdr agent send-keys fix-bbbbbb ctrl\+d, then herdr tab close w1:t-fix\./);
 	assert.match(content, /stranded: lost \(host name lost-cccccc\) is still on a Herdr tab labelled lost-cccccc\./);
-	assert.match(content, /Remove it by hand: herdr agent send-keys lost-cccccc ctrl\+d, then herdr tab list --workspace w1, then herdr tab close <tab id> for the tab labelled lost-cccccc\./);
+	assert.match(content, /Remove it by hand: herdr agent send-keys lost-cccccc ctrl\+d, then herdr tab list --workspace w2, then herdr tab close <tab id> for the tab labelled lost-cccccc\./);
 });
 
 test("a quit reports nothing, because the session is ending and what it sent would be neither seen nor kept: the next session start still has it to report", async (t) => {
@@ -111,6 +112,22 @@ test("a guard is kept until the parent's transcript holds its report: one that n
 	const other = h.load({ session: newSession("session-2") });
 	await other.start("new");
 	assert.equal(other.sent.length, 0, "the parent has been told, so nothing is left to tell another session");
+});
+
+test("a report that Pi holds in memory and never wrote to the session file lets no guard go: another session tells it again", async (t) => {
+	const h = harness(t, "app");
+	writeGuard(guardFile("ghost-aaaaaa"), stranded("ghost-aaaaaa"));
+	// The conversation is on disk, and then writes fail, as on a full disk: Pi appends the report to its memory, and the file never has it.
+	converse(h.session);
+	h.session.failWrites = true;
+	await h.start("startup");
+	assert.equal(h.sent.length, 1);
+	await h.endRun();
+
+	const other = h.load({ session: newSession("session-2") });
+	await other.start("new");
+
+	assert.equal(reported(other.sent).length, 1, "the file never held the report, so it is told again");
 });
 
 test("a session without a conversation writes no transcript, so its report is no reason to let the guard go: another session tells it again", async (t) => {
@@ -190,14 +207,7 @@ test("a child that another Pi adopted since is that Pi's: it is neither reported
 	const hostName = "ghost-aaaaaa";
 	writeGuard(guardFile(hostName), stranded(hostName, { name: "review", address: "t-review" }));
 	// Another Pi, as a process of its own, takes the child over and guards it again.
-	const script = fileURLToPath(new URL("./guard-script.ts", import.meta.url));
-	const pi = spawn(process.execPath, ["--experimental-strip-types", script, hostName, "60000"], { stdio: ["ignore", "pipe", "inherit"] });
-	t.after(() => {
-		pi.kill("SIGKILL");
-	});
-	let output = "";
-	pi.stdout.setEncoding("utf8").on("data", (chunk: string) => (output += chunk));
-	await until(() => output.includes("ready"));
+	await anotherPi(t, { host: "app", name: "review", hostName, address: "t-review" }, 60_000);
 
 	await h.start("startup");
 
@@ -215,7 +225,7 @@ test("a guardian that gives up after its limit leaves what the next session star
 	t.after(() => {
 		guardian.kill("SIGKILL");
 	});
-	await new Promise((resolve) => guardian.once("exit", resolve));
+	await bounded(new Promise((resolve) => guardian.once("exit", resolve)));
 
 	await h.start("startup");
 

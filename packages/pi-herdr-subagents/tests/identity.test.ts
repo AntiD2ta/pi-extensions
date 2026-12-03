@@ -3,7 +3,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import test from "node:test";
 
 import { childOf, HC_DONE, harness, hcExited, newSession, startParams, untilSettled, untilUnguarded } from "./harness.ts";
-import { assistant, toolUse, until, user, writeSession } from "./support.ts";
+import { assistant, bounded, toolUse, until, user, writeSession } from "./support.ts";
 
 function alive(pid: number): boolean {
 	try {
@@ -77,7 +77,7 @@ test("a name used again gives a new record, the old one stays, and a report queu
 
 	// Both reports reach the parent, in one message or two, whichever the window made of them.
 	const reports = () => h.sent.map((sent) => sent.message.content).join("\n");
-	await until(() => reports().includes("report of the first") && reports().includes("report of the second"), 60_000);
+	await until(() => reports().includes("report of the first") && reports().includes("report of the second"));
 
 	assert.match(reports(), /report of the first/);
 	assert.match(reports(), /report of the second/);
@@ -96,7 +96,7 @@ test("stop that arrives while the tab is still being made waits for the start, a
 	assert.deepEqual(h.calls().map((call) => call[2]), ["create"], "the stop has not touched anything yet");
 
 	h.hosts.open(gate);
-	const [started, stopped] = await Promise.all([starting, stopping]);
+	const [started, stopped] = await bounded(Promise.all([starting, stopping]));
 
 	assert.equal(childOf(started).status, "pending");
 	assert.equal(childOf(stopped).status, "stopped");
@@ -121,7 +121,7 @@ test("stop that arrives while a steer is being sent leaves the child stopped, no
 	assert.ok(!h.calls().some((call) => call[1] === "kill"), "the stop waits for the steer");
 
 	h.hosts.open(gate);
-	await Promise.all([steering, stopping]);
+	await bounded(Promise.all([steering, stopping]));
 
 	assert.deepEqual(h.calls().slice(-2).map((call) => call[1]), ["kill", "rm"]);
 	const [listed] = (await h.call({ action: "list", all: true })).details.children ?? [];
@@ -136,9 +136,9 @@ test("a steer asked for after a stop is refused, however close behind", async (t
 	const h = harness(t, "app");
 	await h.call(startParams);
 	const stopping = h.call({ action: "stop", name: "review" });
-	const steering = h.call({ action: "steer", name: "review", message: "more" });
-	await stopping;
-	await assert.rejects(steering, /"review" is stopped/);
+	const refused = assert.rejects(h.call({ action: "steer", name: "review", message: "more" }), /"review" is stopped/);
+	await bounded(stopping);
+	await bounded(refused);
 });
 
 test("two children start at once without waiting for each other", async (t) => {
@@ -147,9 +147,13 @@ test("two children start at once without waiting for each other", async (t) => {
 	h.hosts.respond("hc run|slow", { gate, stdout: '{"address":"t-slow"}' });
 	const slow = h.call({ ...startParams, name: "slow" });
 	await until(() => h.calls().length === 1);
-	assert.equal(childOf(await h.call({ ...startParams, name: "fast" })).status, "pending");
-	h.hosts.open(gate);
-	await slow;
+	// A start that waited for the slow one would never end here, and the slow one is held until this ends.
+	try {
+		assert.equal(childOf(await bounded(h.call({ ...startParams, name: "fast" }))).status, "pending");
+	} finally {
+		h.hosts.open(gate);
+	}
+	await bounded(slow);
 });
 
 test("shutdown aborts a probe that is still running, so nothing is left asking the host", async (t) => {
@@ -165,11 +169,11 @@ test("shutdown aborts a probe that is still running, so nothing is left asking t
 	const pid = h.hosts.pids()[h.hosts.calls().findIndex((call) => call[1] === "get")];
 	assert.ok(alive(pid));
 
-	await next.shutdown("reload");
+	await bounded(next.shutdown("reload"));
 
 	// The probe's own timeout would end it after 10 seconds, so it must be shut down well before that.
 	await until(() => !alive(pid), 5_000);
-	await starting;
+	await bounded(starting);
 });
 
 test("shutdown aborts a monitor's probe too", async (t) => {
@@ -181,7 +185,7 @@ test("shutdown aborts a monitor's probe too", async (t) => {
 	await until(() => h.probes().length === 1);
 	const pid = h.hosts.pids()[h.hosts.calls().findIndex((call) => call[1] === "get")];
 
-	await h.shutdown("reload");
+	await bounded(h.shutdown("reload"));
 
 	// The probe's own timeout would end it after 10 seconds, so it must be shut down well before that.
 	await until(() => !alive(pid), 5_000);
@@ -216,8 +220,8 @@ test("a shutdown that cuts the adoption short schedules nothing: the result that
 	const starting = next.start("reload");
 	await until(() => h.probes().length === 1);
 
-	await next.shutdown("reload");
-	await starting;
+	await bounded(next.shutdown("reload"));
+	await bounded(starting);
 
 	await next.endRun();
 	assert.equal(next.sent.length, 0);
@@ -244,8 +248,8 @@ test("a shutdown that comes while the adoption waits for a retirement guards not
 	await until(() => h.calls().some((call) => call[1] === "rm" && call[2] === "t-review"));
 	const shutting = next.shutdown("reload");
 	h.hosts.open(removal);
-	await starting;
-	await shutting;
+	await bounded(starting);
+	await bounded(shutting);
 
 	assert.deepEqual(h.guardians(live.hostName), [], "the runtime was over, so it guarded nothing");
 });
@@ -273,7 +277,7 @@ test("a steer that is still being sent cannot revive a child the monitor has fou
 	} finally {
 		h.hosts.open(send);
 	}
-	await steering;
+	await bounded(steering);
 	await until(async () => (await h.call({ action: "list", all: true })).details.children?.[0]?.status === "stopped");
 	assert.ok(h.calls().some((call) => call[1] === "rm"), "then the child is removed");
 	await untilUnguarded(h, child.hostName);
@@ -296,7 +300,7 @@ test("an exit the monitor saw before a steer is not reported as the answer to th
 	// The monitor has seen the exit, and what it saw is queued behind the steer.
 	await until(() => h.queued() > queued);
 	h.hosts.open(send);
-	await steering;
+	await bounded(steering);
 	await until(() => h.sent.length >= 1);
 
 	const reports = h.sent.map((sent) => sent.message.content).join("\n");
@@ -322,8 +326,8 @@ test("a retirement queued behind a steer when the runtime shuts down is dropped:
 
 	const shutting = h.shutdown("reload");
 	h.hosts.open(send);
-	await steering;
-	await shutting;
+	await bounded(steering);
+	await bounded(shutting);
 	const entries = h.session.entries.length;
 	const calls = h.calls().length;
 	await sleep(500);
@@ -356,7 +360,7 @@ test("a stop queued behind a steer is not undone by the retirement queued behind
 	h.hosts.open(exit);
 	await until(() => h.queued() > queued);
 	h.hosts.open(send);
-	await Promise.all([steering, stopping]);
+	await bounded(Promise.all([steering, stopping]));
 	// A read takes its turn in the child's queue, after the retirement that was queued before it.
 	await h.call({ action: "result", name: "review" });
 
@@ -386,8 +390,8 @@ test("a result read while a steer is being sent waits for the steer, and then re
 	} finally {
 		h.hosts.open(send);
 	}
-	await steering;
-	const result = await reading;
+	await bounded(steering);
+	const result = await bounded(reading);
 	assert.match(result.content[0].text, /^pending: review \(id [\w-]+, round \d+\)/, "the old reply is not the answer to the new steer");
 	assert.equal(childOf(result).round, 1);
 });

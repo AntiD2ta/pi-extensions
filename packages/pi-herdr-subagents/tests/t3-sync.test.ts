@@ -6,7 +6,7 @@ import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { agentDir, buildPiArgs, capabilityArgs, loadProfileFile, resolveProfiles } from "../profiles.ts";
-import { setEnv, tempDir, touch, useProfiles } from "./support.ts";
+import { setEnv, tempDir, touch, useProfiles, WAIT_MS } from "./support.ts";
 
 const cli = fileURLToPath(new URL("../t3-sync.ts", import.meta.url));
 
@@ -60,7 +60,8 @@ function setup(t: TestContext, options: { settings?: unknown; extension?: string
 }
 
 function run(...args: string[]) {
-	const result = spawnSync(process.execPath, ["--experimental-strip-types", cli, ...args], { encoding: "utf8", env: process.env });
+	// The command ends by itself. One that does not fails the test, as any wait in the suite does, and does not hang the run.
+	const result = spawnSync(process.execPath, ["--experimental-strip-types", cli, ...args], { encoding: "utf8", env: process.env, timeout: WAIT_MS });
 	return { code: result.status, stdout: result.stdout, stderr: result.stderr };
 }
 

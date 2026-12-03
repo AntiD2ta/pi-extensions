@@ -81,6 +81,7 @@ function parseChild(value: unknown): Child | undefined {
 		address: text(value.address),
 		tabId: text(value.tabId),
 		paneId: text(value.paneId),
+		workspaceId: text(value.workspaceId),
 		cwd,
 		sessionDir,
 		outlive,

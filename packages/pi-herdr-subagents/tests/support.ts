@@ -1,9 +1,12 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import type { TestContext } from "node:test";
+import { fileURLToPath } from "node:url";
+
+import type { ChildRef } from "../host.ts";
 
 /** A temp directory that is removed when the test ends. It is named by its real path, which is how the extension names a folder. */
 export function tempDir(t: TestContext, prefix = "herdr-subagents-"): string {
@@ -89,6 +92,13 @@ export interface FakeHosts {
 	open(gate: string): void;
 	/** Write another fake herdr under a different file name, for HERDR_BIN_PATH. */
 	extraBinary(name: string): string;
+	/**
+	 * From now on, have the fake note, as a call reaches it, the guardians that run at that moment: the processes whose command
+	 * line holds `text`. What is running when the host is asked is a fact only the host can see, so the fake looks.
+	 */
+	watch(text: string): void;
+	/** For each call in call order, the guardians that ran when it reached the fake. Empty for a call made before `watch`. */
+	watched(): number[][];
 }
 
 // Stands in for hc and herdr: logs argv as JSON and answers from a canned-response file.
@@ -100,7 +110,10 @@ const fs = require("node:fs");
 const path = require("node:path");
 const bin = path.basename(process.argv[1]);
 const argv = process.argv.slice(2);
-fs.appendFileSync(process.env.FAKE_HOST_LOG, JSON.stringify({ bin, argv, pid: process.pid, at: Date.now() }) + "\\n");
+// What runs at the moment the host is asked, for a test that watches for it: the guardians whose command line holds the text.
+const watch = process.env.FAKE_HOST_WATCH;
+const watching = watch ? require("node:child_process").execFileSync("ps", ["-axww", "-o", "pid=,command="], { encoding: "utf8" }).split("\\n").filter((line) => line.includes("guardian.ts") && line.includes(watch)).map((line) => Number(line.trim().split(/\\s+/)[0])) : undefined;
+fs.appendFileSync(process.env.FAKE_HOST_LOG, JSON.stringify({ bin, argv, pid: process.pid, at: Date.now(), watching }) + "\\n");
 const lines = fs.readFileSync(process.env.FAKE_HOST_LOG, "utf8").split("\\n").filter(Boolean).map((line) => JSON.parse(line));
 const calls = lines.filter((line) => line.bin === bin && JSON.stringify(line.argv) === JSON.stringify(argv)).length;
 let responses = {};
@@ -174,7 +187,7 @@ export function installFakeHosts(t: TestContext): FakeHosts {
 		FAKE_HOST_LOG: log,
 		FAKE_HOST_RESPONSES: responsesFile,
 	});
-	type Line = { bin: string; argv: string[]; pid: number; at: number } | { daemon: number };
+	type Line = { bin: string; argv: string[]; pid: number; at: number; watching?: number[] } | { daemon: number };
 	const lines = () => readFileSync(log, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line) as Line);
 	const entries = () => lines().flatMap((line) => ("bin" in line ? [line] : []));
 	return {
@@ -190,6 +203,8 @@ export function installFakeHosts(t: TestContext): FakeHosts {
 		gate: (label) => join(root, `gate-${label}`),
 		open: (gate) => writeFileSync(gate, ""),
 		extraBinary: install,
+		watch: (text) => setEnv(t, { FAKE_HOST_WATCH: text }),
+		watched: () => entries().map((entry) => entry.watching ?? []),
 	};
 }
 
@@ -229,11 +244,60 @@ export function guardianPids(served: string): number[] {
 		.map((line) => Number(line.trim().split(/\s+/)[0]));
 }
 
-/** Poll until the condition holds, or fail after `ms`. The default is long, because a slow machine only costs time. */
-export async function until(condition: () => boolean | Promise<boolean>, ms = 30_000): Promise<void> {
+/** The one bound every wait in the suite has. It is long, because a slow machine only costs time. */
+export const WAIT_MS = 30_000;
+
+/** Poll until the condition holds, or fail after `ms`. */
+export async function until(condition: () => boolean | Promise<boolean>, ms = WAIT_MS): Promise<void> {
 	const deadline = Date.now() + ms;
 	while (!(await condition())) {
 		if (Date.now() > deadline) throw new Error("condition not met in time");
 		await sleep(20);
 	}
 }
+
+/**
+ * A promise's outcome, waited for no longer than `until` waits for anything. A promise that only settles if the code under
+ * test behaves then fails the test, whose teardown still runs, and does not hang the run.
+ */
+export async function bounded<T>(promise: Promise<T>): Promise<T> {
+	const settled: { outcome?: { value: T } | { error: unknown } } = {};
+	promise.then(
+		(value) => (settled.outcome = { value }),
+		(error: unknown) => (settled.outcome = { error }),
+	);
+	await until(() => settled.outcome !== undefined);
+	if (settled.outcome && "error" in settled.outcome) throw settled.outcome.error;
+	return (settled.outcome as { value: T }).value;
+}
+
+/** Put a `ps` of the test's own first on PATH for the rest of the test, as a shell script: `exec /bin/ps "$@"` is the real one. */
+export function useFakePs(t: TestContext, body: string): void {
+	const dir = tempDir(t, "herdr-subagents-ps-");
+	writeFileSync(join(dir, "ps"), `#!/bin/sh\n${body}\n`, { mode: 0o755 });
+	setEnv(t, { PATH: `${dir}${delimiter}${process.env.PATH}` });
+}
+
+/**
+ * Run a script of this suite as a process of its own, which is killed when the test ends. Resolves once the script has printed
+ * `ready`, or the line named in `ready`. `env` is added to what the script runs with, and what it starts runs with the same.
+ */
+export async function runScript(t: TestContext, script: string, args: string[], options: { env?: Record<string, string>; ready?: string } = {}) {
+	const proc = spawn(process.execPath, ["--experimental-strip-types", fileURLToPath(new URL(script, import.meta.url)), ...args], { stdio: ["ignore", "pipe", "inherit"], env: { ...process.env, ...options.env } });
+	const exited = new Promise<void>((resolve) => proc.once("exit", () => resolve()));
+	t.after(() => {
+		proc.kill("SIGKILL");
+	});
+	let output = "";
+	proc.stdout.setEncoding("utf8").on("data", (chunk: string) => (output += chunk));
+	const said = (text: string) => until(() => output.includes(text));
+	await said(options.ready ?? "ready");
+	return { proc, exited, said, kill: () => proc.kill("SIGKILL") };
+}
+
+/**
+ * Another Pi, as a process of its own: it names a guardian for `child` and lives until it is killed or the test ends. It is
+ * ready once its guardian is named. With a `gate` it loads first, says it is waiting, and names its guardian once the file exists.
+ */
+export const anotherPi = (t: TestContext, child: ChildRef, guardMs: number, options: { gate?: string; env?: Record<string, string> } = {}) =>
+	runScript(t, "./guard-script.ts", [JSON.stringify(child), String(guardMs), ...(options.gate ? [options.gate] : [])], { env: options.env, ready: options.gate ? "waiting" : "ready" });
