@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { setTimeout as sleep } from "node:timers/promises";
 import test from "node:test";
 
-import { childOf, HC_DONE, harness, hcExited, newSession, startParams, untilSettled } from "./harness.ts";
+import { childOf, HC_DONE, harness, hcExited, newSession, startParams, untilSettled, untilUnguarded } from "./harness.ts";
 import { assistant, toolUse, until, user, writeSession } from "./support.ts";
 
 function alive(pid: number): boolean {
@@ -101,9 +101,9 @@ test("stop that arrives while the tab is still being made waits for the start, a
 	assert.equal(childOf(started).status, "pending");
 	assert.equal(childOf(stopped).status, "stopped");
 	const child = childOf(started);
-	assert.deepEqual(h.calls().map((call) => call.slice(1, 3).join(" ")), ["tab create", "agent start", "agent prompt", "agent send-keys", "tab close"], "the tab it made is closed, none is left");
+	assert.deepEqual(h.calls().map((call) => call.slice(1, 3).join(" ")), ["tab create", "tab rename", "agent start", "agent prompt", "agent send-keys", "tab close"], "the tab it made is closed, none is left");
 	assert.ok(h.calls().at(-2)?.includes(child.hostName));
-	assert.deepEqual(h.guards(), []);
+	await untilUnguarded(h, child.hostName);
 	await sleep(300);
 	assert.equal(h.waits().length <= 1, true, "and nothing watches it afterwards");
 });
@@ -276,7 +276,7 @@ test("a steer that is still being sent cannot revive a child the monitor has fou
 	await steering;
 	await until(async () => (await h.call({ action: "list", all: true })).details.children?.[0]?.status === "stopped");
 	assert.ok(h.calls().some((call) => call[1] === "rm"), "then the child is removed");
-	assert.deepEqual(h.guards(), [], "and it is not guarded any more");
+	await untilUnguarded(h, child.hostName);
 });
 
 test("an exit the monitor saw before a steer is not reported as the answer to the steer", async (t) => {

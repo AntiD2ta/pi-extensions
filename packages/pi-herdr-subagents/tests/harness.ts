@@ -1,4 +1,3 @@
-import { execFileSync } from "node:child_process";
 import { mkdirSync, readdirSync } from "node:fs";
 import { basename, join } from "node:path";
 import type { TestContext } from "node:test";
@@ -8,7 +7,7 @@ import { CHILD_ENTRY, type Child } from "../children.ts";
 import { GUARD_TIMING } from "../guardian.ts";
 import extension, { type Delivered, type Details, type Timing } from "../index.ts";
 import { REPORT_INTRO } from "../report.ts";
-import { type FakeHosts, installFakeHosts, restored, setEnv, tempDir, touch, until, useProfiles } from "./support.ts";
+import { type FakeHosts, guardianPids, installFakeHosts, restored, setEnv, tempDir, touch, until, useProfiles } from "./support.ts";
 
 /** What a report starts with: it says once that what follows is a child's output. */
 export const intro = REPORT_INTRO;
@@ -40,6 +39,9 @@ interface RegisteredTool {
 	execute: Execute;
 }
 
+/** What a test may read of the registered tool. Its executor is not here: `call` is the only way to run it, and it refuses once the environment is restored. */
+export type ToolMetadata = Pick<RegisteredTool, "name" | "description" | "parameters">;
+
 /** One `pi.sendMessage` call. */
 export interface Sent {
 	message: { customType: string; content: string; display: boolean; details: Delivered };
@@ -53,6 +55,8 @@ export type ShutdownReason = "quit" | "reload" | "new" | "resume" | "fork";
 /** What a session keeps: the entries an extension appends, shared by every runtime that opens it. */
 export interface Session {
 	id: string;
+	/** The file Pi writes the session to, or undefined for a session that is not kept. */
+	file: string | undefined;
 	entries: Array<Record<string, unknown>>;
 	/** The child records persisted so far, in order, as `[event, record]`. */
 	children(): Array<[string, Child]>;
@@ -62,6 +66,7 @@ export function newSession(id: string): Session {
 	const entries: Array<Record<string, unknown>> = [];
 	return {
 		id,
+		file: `/sessions/${id}.jsonl`,
 		entries,
 		children: () =>
 			entries.flatMap((entry) => {
@@ -70,6 +75,9 @@ export function newSession(id: string): Session {
 			}),
 	};
 }
+
+/** Give a session a conversation. Pi writes a session's entries to its file only once it holds a user or assistant message. */
+export const converse = (session: Session) => session.entries.push({ type: "message", id: `message-${session.entries.length}`, message: { role: "user", content: "hello" } });
 
 const hostEnv: Record<HostName, Record<string, string>> = {
 	app: { HC_TERMINAL_ID: "t1w" },
@@ -88,7 +96,7 @@ const isProbe = (call: string[]) => (call[0] === "hc" ? call[1] === "get" : call
 
 /** One loaded copy of the extension, as Pi holds it between a `session_start` and a `session_shutdown`. */
 export interface Runtime {
-	tool: RegisteredTool | undefined;
+	tool: ToolMetadata | undefined;
 	/** Messages this runtime sent to the parent. */
 	sent: Sent[];
 	/** Hold messages as Pi's queue does while the parent is busy: they land only when `land` says so. */
@@ -138,10 +146,8 @@ export interface Harness extends Runtime {
 	probes(): string[][];
 	/** Every child session dir created so far, whichever parent session it belongs to. */
 	sessionDirs(): string[];
-	/** The host names of the children that a guardian ends if Pi dies, in name order. */
-	guards(): string[];
-	/** Process ids of the guardian of a child. */
-	guardians(hostName: string): number[];
+	/** Process ids of the guardian of a child, or of every child of this agent dir when no host name is given. */
+	guardians(hostName?: string): number[];
 }
 
 const harnessed = new WeakSet<TestContext>();
@@ -190,7 +196,7 @@ export function harness(t: TestContext, host: HostName, options: { timing?: Part
 		const landed = new Set<number>();
 		const state = { hold: false, holdResults: false, queued: 0 };
 		const heldResults: Array<() => void> = [];
-		const ctx = { cwd, sessionManager: { getEntries: () => target.entries, getSessionId: () => target.id } };
+		const ctx = { cwd, sessionManager: { getEntries: () => target.entries, getSessionId: () => target.id, getSessionFile: () => target.file } };
 		// Whatever is on PATH once the environment is restored may be the real hc and herdr: nothing here runs then.
 		const refuseRestored = () => {
 			if (restored.has(t)) throw new Error("the harness's environment was restored: it runs no host commands now");
@@ -233,7 +239,7 @@ export function harness(t: TestContext, host: HostName, options: { timing?: Part
 		});
 		const runtime: Runtime = {
 			get tool() {
-				return tool;
+				return tool && { name: tool.name, description: tool.description, parameters: tool.parameters };
 			},
 			sent,
 			get hold() {
@@ -295,7 +301,6 @@ export function harness(t: TestContext, host: HostName, options: { timing?: Part
 	};
 	const sessionsRoot = join(agentDir, "subagents");
 	const guardDir = join(sessionsRoot, ".guard");
-	const guardFiles = () => names(guardDir).filter((name) => name.endsWith(".json")).sort().map((name) => join(guardDir, name));
 	const calls = () => hosts.calls().filter((call) => !isWait(call) && !isProbe(call));
 	const first = load();
 	return {
@@ -340,16 +345,7 @@ export function harness(t: TestContext, host: HostName, options: { timing?: Part
 			names(sessionsRoot)
 				.filter((parent) => parent !== ".guard")
 				.flatMap((parent) => names(join(sessionsRoot, parent)).map((child) => join(sessionsRoot, parent, child))),
-		guards: () => guardFiles().map((file) => basename(file, ".json")),
-		guardians: (hostName) => {
-			// Match the guardian's own command line, not a shell that merely mentions the path.
-			const file = join(guardDir, `${hostName}.json`);
-			const listing = execFileSync("ps", ["-axww", "-o", "pid=,command="], { encoding: "utf8" });
-			return listing
-				.split("\n")
-				.filter((line) => line.includes("guardian.ts") && line.includes(file))
-				.map((line) => Number(line.trim().split(/\s+/)[0]));
-		},
+		guardians: (hostName) => guardianPids(hostName === undefined ? `${guardDir}/` : join(guardDir, `${hostName}.json`)),
 	};
 }
 
@@ -395,6 +391,18 @@ export async function settleTogether(h: Pick<Harness, "call" | "startRun" | "end
 	for (const name of names) await untilSettled(h, name);
 	await h.endRun();
 }
+
+/** The name the host was first asked to call the child: the App's terminal name, or the label of the TUI's tab. */
+export function hostNameOf(calls: string[][]): string {
+	const [first] = calls;
+	return first[first.indexOf(first[0] === "hc" ? "--name" : "--label") + 1];
+}
+
+/** Wait until the child has a guardian process of its own: what ends it if Pi dies. */
+export const untilGuarded = (h: Pick<Harness, "guardians">, hostName: string) => until(() => h.guardians(hostName).length === 1);
+
+/** Wait until no guardian process serves the child, or, with no name, any child: it was removed, or never guarded. A guardian ends a moment after the child is let go. */
+export const untilUnguarded = (h: Pick<Harness, "guardians">, hostName?: string) => until(() => h.guardians(hostName).length === 0);
 
 /** Wait until the monitors have asked the host `count` more times: that many more cycles of deciding what the host said. */
 export async function untilWaits(h: Pick<Harness, "waits">, count: number) {

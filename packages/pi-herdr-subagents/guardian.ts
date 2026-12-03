@@ -29,15 +29,21 @@ export interface Owner {
 	start?: string;
 }
 
+/** The guardian that serves a guard file: the id it was started with, and its process, which is told from a later one that was given the same pid by its start time. */
+interface Guardian {
+	id: string;
+	pid?: number;
+	start?: string;
+}
+
 /** What a guardian needs to remove a child, and whose it is. */
 export interface Guard extends ChildRef {
 	owner: Owner;
 	/**
-	 * The guardian that serves the file: the id it was started with, and its pid, so that a later runtime of the same Pi
-	 * starts no second one. Only the guardian the file names acts on the child or on the file: one that finds another id
-	 * there has been replaced, and ends.
+	 * The guardian that serves the file, so that a later runtime of the same Pi starts no second one. Only the guardian the
+	 * file names acts on the child or on the file: one that finds another id there has been replaced, and ends.
 	 */
-	guardian?: { id: string; pid?: number };
+	guardian?: Guardian;
 	/** Remove the child now, though its owner lives: a start that failed and could not be rolled back. */
 	abandoned?: boolean;
 	/** The guardian gave up after `giveUpMs` without the host confirming the removal. The next Pi in this agent dir reports it. */
@@ -88,14 +94,20 @@ function isAlive(pid: number): boolean {
 	}
 }
 
-/** When a process started, as `ps` prints it, or undefined when that cannot be read. */
-export function processStart(pid: number): string | undefined {
+/** A field of a process, as `ps` prints it, or undefined when that cannot be read. */
+function processField(pid: number, field: "lstart" | "stat"): string | undefined {
 	try {
-		return execFileSync("ps", ["-o", "lstart=", "-p", String(pid)], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 5000 }).trim() || undefined;
+		return execFileSync("ps", ["-o", `${field}=`, "-p", String(pid)], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 5000 }).trim() || undefined;
 	} catch {
 		return undefined;
 	}
 }
+
+/** When a process started, as `ps` prints it, or undefined when that cannot be read. */
+export const processStart = (pid: number) => processField(pid, "lstart");
+
+/** Alive, and not only waiting for its parent to collect it. */
+const isRunning = (pid: number) => isAlive(pid) && !processField(pid, "stat")?.startsWith("Z");
 
 /** This Pi process. */
 let self: Owner | undefined;
@@ -109,20 +121,48 @@ function ownerAlive({ pid, start }: Owner): boolean {
 	return now === undefined || now === start;
 }
 
+/** Whether the guardian a file names is still that process. A start time that cannot be read says nothing. */
+const guardianAlive = ({ pid, start }: Guardian) => pid !== undefined && ownerAlive({ pid, start });
+
+/** The longest a guardian is given to end after each signal. */
+const STOP_WAIT_MS = 1000;
+
+/**
+ * End the guardian a file names, and wait until it is gone. Only the process the file names is signalled: one that holds
+ * its pid now, and started at another time, is some other process.
+ */
+function stopGuardian({ pid, start }: Guardian): void {
+	if (pid === undefined || start === undefined || !isRunning(pid) || processStart(pid) !== start) return;
+	for (const signal of ["SIGTERM", "SIGKILL"] as const) {
+		try {
+			process.kill(pid, signal);
+		} catch {
+			return;
+		}
+		// A takeover is one step, so this waits where it stands, without giving up the thread.
+		const deadline = Date.now() + STOP_WAIT_MS;
+		while (isRunning(pid) && Date.now() < deadline) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
+		if (!isRunning(pid)) return;
+	}
+}
+
 /**
  * Make sure a guardian serves the child, and knows where the host holds it. This runs before the host makes anything,
  * with the name alone, and again as the host's ids become known. A live guardian of this Pi is kept. A guard another
- * process left, or a guardian that died, is taken over: the new guardian is named in the file before it starts, and the
- * one it replaces finds another id there and ends, without touching the host or the file.
+ * process left, or a guardian that died, is taken over: the guardian the file names is ended first, and only then is the
+ * new one named in the file, so that two never run for one child. The note of a guardian that gave up stays until the
+ * parent has been told of it.
  */
 export function guardChild({ host, name, hostName, address, tabId, paneId }: ChildRef, timing: GuardTiming, abandoned = false): void {
 	const file = guardFile(hostName);
 	const held = readGuard(file);
-	const guard: Guard = { host, name, hostName, address, tabId, paneId, owner: me(), abandoned: abandoned || held?.abandoned };
-	if (held?.guardian?.pid !== undefined && isMine(held.owner) && isAlive(held.guardian.pid)) return writeGuard(file, { ...guard, guardian: held.guardian });
+	const guard: Guard = { host, name, hostName, address, tabId, paneId, owner: me(), abandoned: abandoned || held?.abandoned, gaveUp: held?.gaveUp };
+	if (held?.guardian && isMine(held.owner) && guardianAlive(held.guardian)) return writeGuard(file, { ...guard, guardian: held.guardian });
+	if (held?.guardian) stopGuardian(held.guardian);
 	const id = randomBytes(6).toString("hex");
 	writeGuard(file, { ...guard, guardian: { id } });
-	writeGuard(file, { ...guard, guardian: { id, pid: spawnGuardian(file, id, timing) } });
+	const pid = spawnGuardian(file, id, timing);
+	writeGuard(file, { ...guard, guardian: { id, pid, start: pid === undefined ? undefined : processStart(pid) } });
 }
 
 /** The child is removed, so its guardian has nothing left to do. */
@@ -144,8 +184,20 @@ function allGuards(): Guard[] {
 /** The children of this Pi that have a guard. */
 export const ownGuards = (): Guard[] => allGuards().filter((guard) => isMine(guard.owner));
 
-/** The children whose guardian gave up on removing them, whoever owned them. */
-export const strandedGuards = (): Guard[] => allGuards().filter((guard) => guard.gaveUp !== undefined);
+/**
+ * The children whose guardian gave up on removing them: those that no guardian serves now, whoever owned them, and those that
+ * this Pi adopted since, whose note stays until the parent has been told. One that a guardian of another Pi serves is that Pi's.
+ */
+export const strandedGuards = (): Guard[] =>
+	allGuards().filter((guard) => guard.gaveUp !== undefined && (isMine(guard.owner) || !(guard.guardian && guardianAlive(guard.guardian))));
+
+/** The parent has been told: a guard that nothing serves goes, and one that a guardian of this Pi serves loses only its note. */
+export function releaseStranded(hostName: string): void {
+	const file = guardFile(hostName);
+	const held = readGuard(file);
+	if (held && isMine(held.owner)) writeGuard(file, { ...held, gaveUp: undefined });
+	else rmSync(file, { force: true });
+}
 
 /** Wait `ms`, looking at the file every `slice`, so a guardian that is replaced or released does not sleep it out. */
 async function pause(file: string, id: string, ms: number, slice: number): Promise<void> {
@@ -161,7 +213,8 @@ async function cleanUp(file: string, id: string, { guardMs, giveUpMs }: GuardTim
 	for (let attempt = 0; ; attempt++) {
 		const held = readGuard(file);
 		if (held?.guardian?.id !== id) return;
-		const warnings = await hostOps(held.host).cleanup(held);
+		// Another guardian that takes the child over in the middle of it ends this one before its next command.
+		const warnings = await hostOps(held.host).cleanup(held, false, () => readGuard(file)?.guardian?.id === id);
 		const now = readGuard(file);
 		if (now?.guardian?.id !== id) return;
 		if (warnings.length === 0) return rmSync(file, { force: true });

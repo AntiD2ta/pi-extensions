@@ -3,7 +3,7 @@ import { existsSync } from "node:fs";
 import { setTimeout as sleep } from "node:timers/promises";
 import test from "node:test";
 
-import { childOf, fenced, HC_BLOCKED, HC_DONE as HC_DONE_APP, type Harness, harness, hcExited, intro, labelOf, type Runtime, startParams } from "./harness.ts";
+import { childOf, fenced, HC_BLOCKED, HC_DONE as HC_DONE_APP, type Harness, harness, hcExited, intro, labelOf, type Runtime, startParams, untilGuarded, untilUnguarded } from "./harness.ts";
 import { assistant, toolUse, until, user, writeSession } from "./support.ts";
 
 /** The command that removes what the host holds for the child. */
@@ -46,7 +46,7 @@ for (const host of ["app", "tui"] as const) {
 
 		assert.equal(next.sent[0].message.content, `${intro}\n\ncomplete: ${labelOf(child)}\n${fenced("review", "it finished")}`);
 		assert.equal(h.waits().length, waits, "no monitor for a child that is gone");
-		assert.deepEqual(h.guards(), [], "and it is not guarded any more");
+		await untilUnguarded(h, child.hostName);
 		assert.ok(existsSync(child.sessionDir), "the session dir stays, because it holds the result");
 
 		// The parent has the report, and the child is stopped, so another reload says nothing and asks nothing.
@@ -116,8 +116,7 @@ for (const host of ["app", "tui"] as const) {
 		await until(() => h.waits().length > waits);
 		assert.deepEqual(h.calls().slice(before), []);
 		assert.match((await next.call({ action: "list" })).content[0].text, /^- review: pending/);
-		assert.equal(h.guards().length, 1, "it is still guarded, so Pi dying cannot leave it running");
-		await until(() => h.guardians(child.hostName).length === 1);
+		await untilGuarded(h, child.hostName);
 	});
 
 	// Words that say "not found" are not the host's answer that the child is gone: that is hc's exit 3, or herdr's own error code.
@@ -187,7 +186,7 @@ for (const host of ["app", "tui"] as const) {
 		await untilStopped(h);
 		assert.ok(!asksToEnd(h));
 		assert.equal(h.waits().length, 1, "the loop ends");
-		assert.deepEqual(h.guards(), [], "the child is not guarded any more");
+		await untilUnguarded(h, child.hostName);
 		const [listed] = (await h.call({ action: "list", all: true })).details.children ?? [];
 		assert.deepEqual([listed.status, listed.delivered], ["stopped", true]);
 	});
@@ -255,7 +254,7 @@ test("App: a child whose program exited is delivered as failed, then stopped and
 	await until(() => hasRemoval(h, "app"));
 	await untilStopped(h);
 	assert.ok(!asksToEnd(h));
-	assert.deepEqual(h.guards(), []);
+	await untilUnguarded(h, child.hostName);
 });
 
 test("App: a child that finished and then exited has its result delivered, and is stopped and removed", async (t) => {
@@ -415,7 +414,7 @@ for (const host of ["app", "tui"] as const) {
 
 		assert.equal(h.sent.length, 1, "nothing more is sent");
 		assert.ok(!asksToEnd(h));
-		assert.deepEqual(h.guards(), []);
+		await untilUnguarded(h, child.hostName);
 	});
 }
 
@@ -449,13 +448,13 @@ test("a removal that fails leaves the child running, listed and guarded, and the
 
 	const [listed] = (await h.call({ action: "list" })).details.children ?? [];
 	assert.notEqual(listed.status, "stopped", "the record is still there, so the child is not stopped");
-	assert.equal(h.guards().length, 1, "and its guardian still has it");
+	await untilGuarded(h, child.hostName);
 
 	await h.shutdown("reload");
 	h.hosts.respond("hc rm", {});
 	const next = h.load();
 	await next.start("reload");
 	await until(async () => (await next.call({ action: "list", all: true })).details.children?.[0].status === "stopped");
-	assert.deepEqual(h.guards(), []);
+	await untilUnguarded(h, child.hostName);
 	assert.equal(next.sent.length, 0, "the result is not sent again");
 });

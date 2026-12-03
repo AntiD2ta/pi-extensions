@@ -3,7 +3,7 @@ import { spawn } from "node:child_process";
 import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { harness } from "./harness.ts";
+import { harness, hostNameOf, untilGuarded, untilUnguarded } from "./harness.ts";
 import { until } from "./support.ts";
 
 const script = fileURLToPath(new URL("./parent-harness.ts", import.meta.url));
@@ -32,7 +32,7 @@ const perHost = {
 		removal: "hc rm",
 	},
 	tui: {
-		started: 3,
+		started: 4,
 		ended: (hostName: string) => [["herdr", "agent", "send-keys", hostName, "ctrl+d"], ["herdr", "tab", "close", "w1:t-orphan"]],
 		done: (calls: string[][]) => calls.some((call) => call[2] === "close"),
 		removal: "herdr tab close",
@@ -46,15 +46,15 @@ for (const host of ["app", "tui"] as const) {
 		const h = harness(t, host);
 		const { parent, exited } = await startParent(t);
 		assert.equal(h.calls().length, perHost[host].started);
-		assert.equal(h.guards().length, 1, "the parent left its child with a guardian");
-		const [hostName] = h.guards();
+		const hostName = hostNameOf(h.calls());
+		await untilGuarded(h, hostName);
 
 		parent.kill("SIGKILL");
 		await exited;
 		await until(() => perHost[host].done(h.calls()), 60_000);
 
 		assert.deepEqual(h.calls().slice(perHost[host].started), endedBy(host, hostName));
-		await until(() => h.guards().length === 0);
+		await untilUnguarded(h, hostName);
 	});
 }
 
@@ -62,11 +62,8 @@ test("after a clean shutdown the guardian stands down: the parent's exit trigger
 	const h = harness(t, "app");
 	const { exited } = await startParent(t, "clean");
 	await exited;
-	const [run] = h.calls();
-	const hostName = run[run.indexOf("--name") + 1];
-	// The guardian ends on its own once it finds its file gone, and only then can it be said to have done nothing.
-	await until(() => h.guardians(hostName).length === 0, 30_000);
-	assert.deepEqual(h.guards(), []);
+	// The guardian ends on its own once the child is let go, and only then can it be said to have done nothing.
+	await untilUnguarded(h, hostNameOf(h.calls()));
 	assert.deepEqual(h.calls().slice(1), [["hc", "kill", "t-orphan"], ["hc", "rm", "t-orphan"]]);
 });
 
@@ -76,17 +73,15 @@ for (const host of ["app", "tui"] as const) {
 			const h = harness(t, host);
 			const { parent, exited } = await startParent(t, mode);
 			assert.equal(h.calls().length, perHost[host].started, "the reload or switch ended nothing");
-			assert.equal(h.guards().length, 1);
-			const [hostName] = h.guards();
-			const [guardian] = h.guardians(hostName);
-			assert.ok(guardian, "a guardian is running");
+			const hostName = hostNameOf(h.calls());
+			await untilGuarded(h, hostName);
 
 			parent.kill("SIGKILL");
 			await exited;
 			await until(() => perHost[host].done(h.calls()), 60_000);
 
 			assert.deepEqual(h.calls().slice(perHost[host].started), endedBy(host, hostName));
-			await until(() => h.guards().length === 0);
+			await untilUnguarded(h, hostName);
 		});
 	}
 
@@ -97,19 +92,20 @@ for (const host of ["app", "tui"] as const) {
 			const { removal, done } = perHost[host];
 			h.hosts.respond(removal, { code: 1, stderr: "the host is busy\n" });
 			const { parent, exited } = await startParent(t, mode);
-			assert.equal(h.guards().length, 1, "the child is still guarded");
+			const hostName = hostNameOf(h.calls());
+			await untilGuarded(h, hostName);
 			const asked = () => h.calls().filter((call) => call.join(" ").startsWith(removal)).length;
 			const before = asked();
 
 			parent.kill("SIGKILL");
 			await exited;
 			await until(() => asked() > before, 60_000);
-			assert.equal(h.guards().length, 1, "the host has not let the guardian remove it yet");
+			assert.equal(h.guardians(hostName).length, 1, "the host has not let the guardian remove it yet");
 			await until(() => asked() > before + 1, 60_000);
 
 			// The host is better now.
 			h.hosts.respond(removal, {});
-			await until(() => h.guards().length === 0, 60_000);
+			await untilUnguarded(h, hostName);
 			assert.ok(done(h.calls()));
 		});
 	}
@@ -120,16 +116,15 @@ test("App: a parent killed while its terminal is still being made leaves none be
 	h.hosts.respond("hc run", { gate: h.hosts.gate("run") });
 	const { parent, exited } = await startParent(t, "creating");
 	await until(() => h.calls().some((call) => call[1] === "run"));
-	const [hostName] = h.guards();
-	assert.ok(hostName, "a guardian was started before the host was asked for anything");
-	assert.equal(h.calls()[0][h.calls()[0].indexOf("--name") + 1], hostName);
+	const hostName = hostNameOf(h.calls());
+	await untilGuarded(h, hostName);
 
 	parent.kill("SIGKILL");
 	await exited;
 	await until(() => h.calls().some((call) => call[1] === "rm"), 60_000);
 
 	assert.deepEqual(h.calls().slice(1), [["hc", "kill", hostName], ["hc", "rm", hostName]]);
-	await until(() => h.guards().length === 0);
+	await untilUnguarded(h, hostName);
 });
 
 test("TUI: a parent killed while the tab is still being made leaves no tab behind: the guardian finds it by the label it was made with", async (t) => {
@@ -137,10 +132,9 @@ test("TUI: a parent killed while the tab is still being made leaves no tab behin
 	h.hosts.respond("herdr tab create", { gate: h.hosts.gate("tab") });
 	const { parent, exited } = await startParent(t, "creating");
 	await until(() => h.calls().some((call) => call[2] === "create"));
-	const [hostName] = h.guards();
-	assert.ok(hostName, "a guardian was started before the host was asked for anything");
-	const create = h.calls()[0];
-	assert.equal(create[create.indexOf("--label") + 1], hostName, "the tab is made with the host name for its label");
+	// The tab is made with the host name for its label, and the guardian of that name is running before the host answers.
+	const hostName = hostNameOf(h.calls());
+	await untilGuarded(h, hostName);
 	// The host made the tab, and Pi died before the answer reached it: the tab is there, and nobody holds its id.
 	h.hosts.respond("herdr tab list", { stdout: JSON.stringify({ result: { type: "tab_list", tabs: [{ tab_id: "w1:t-orphan", label: hostName }, { tab_id: "w1:t-other", label: "orphan" }] } }) });
 
@@ -149,7 +143,7 @@ test("TUI: a parent killed while the tab is still being made leaves no tab behin
 	await until(() => h.calls().some((call) => call[2] === "close"), 60_000);
 
 	assert.deepEqual(h.calls().slice(1), [["herdr", "agent", "send-keys", hostName, "ctrl+d"], ["herdr", "tab", "list", "--workspace", "w1"], ["herdr", "tab", "close", "w1:t-orphan"]]);
-	await until(() => h.guards().length === 0);
+	await untilUnguarded(h, hostName);
 });
 
 test("TUI: a parent killed while it closes a tab it cannot use leaves no tab behind: the tab's id was saved before it was used", async (t) => {
@@ -159,15 +153,15 @@ test("TUI: a parent killed while it closes a tab it cannot use leaves no tab beh
 	h.hosts.respond("herdr tab close", [{ gate: h.hosts.gate("close") }, {}]);
 	const { parent, exited } = await startParent(t, "creating");
 	await until(() => h.calls().some((call) => call[2] === "close"));
-	const [hostName] = h.guards();
-	assert.ok(hostName);
+	const hostName = hostNameOf(h.calls());
+	await untilGuarded(h, hostName);
 
 	parent.kill("SIGKILL");
 	await exited;
 	await until(() => h.calls().filter((call) => call[2] === "close").length === 2, 60_000);
 
 	assert.deepEqual(h.calls().filter((call) => call[2] === "close"), [["herdr", "tab", "close", "w1:t-orphan"], ["herdr", "tab", "close", "w1:t-orphan"]], "the guardian closed the tab by its id");
-	await until(() => h.guards().length === 0);
+	await untilUnguarded(h, hostName);
 });
 
 test("TUI: a parent killed while the agent is still starting leaves no tab behind: the guardian was told which one", async (t) => {
@@ -175,13 +169,29 @@ test("TUI: a parent killed while the agent is still starting leaves no tab behin
 	h.hosts.respond("herdr agent start", { gate: h.hosts.gate("start") });
 	const { parent, exited } = await startParent(t, "creating");
 	await until(() => h.calls().some((call) => call[2] === "start"));
-	const [hostName] = h.guards();
-	assert.ok(hostName);
+	const hostName = hostNameOf(h.calls());
+	await untilGuarded(h, hostName);
+
+	parent.kill("SIGKILL");
+	await exited;
+	await until(() => h.calls().some((call) => call[2] === "close"), 60_000);
+
+	assert.deepEqual(h.calls().slice(3), [["herdr", "agent", "send-keys", hostName, "ctrl+d"], ["herdr", "tab", "close", "w1:t-orphan"]]);
+	await untilUnguarded(h, hostName);
+});
+
+test("TUI: a parent killed while the tab is being renamed leaves no tab behind: its id was saved before the rename, so the guardian needs no list", async (t) => {
+	const h = harness(t, "tui");
+	h.hosts.respond("herdr tab rename", { gate: h.hosts.gate("rename") });
+	const { parent, exited } = await startParent(t, "creating");
+	await until(() => h.calls().some((call) => call[2] === "rename"));
+	const hostName = hostNameOf(h.calls());
+	await untilGuarded(h, hostName);
 
 	parent.kill("SIGKILL");
 	await exited;
 	await until(() => h.calls().some((call) => call[2] === "close"), 60_000);
 
 	assert.deepEqual(h.calls().slice(2), [["herdr", "agent", "send-keys", hostName, "ctrl+d"], ["herdr", "tab", "close", "w1:t-orphan"]]);
-	await until(() => h.guards().length === 0);
+	await untilUnguarded(h, hostName);
 });

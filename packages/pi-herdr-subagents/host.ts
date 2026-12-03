@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import { setTimeout as sleep } from "node:timers/promises";
 
-import { isRecord } from "./util.ts";
+import { clip, isRecord } from "./util.ts";
 
 export type Host = "tui" | "app";
 
@@ -61,7 +61,8 @@ interface HostWait {
 }
 
 export interface HostOps {
-	start(input: StartInput): Promise<void>;
+	/** Start the child. Returns what the host could not do that the start can do without. */
+	start(input: StartInput): Promise<string[]>;
 	/**
 	 * Why the host no longer has the child, when it says so. Undefined when it still has it, and when the host says
 	 * nothing sure: a command that could not run or failed for another reason.
@@ -80,8 +81,11 @@ export interface HostOps {
 	/**
 	 * End the child, unless the host already says it is gone, and remove what the host holds for it. What was
 	 * already done is no problem. Returns what went wrong, which is empty once the child is removed. Never throws.
+	 * `proceed` is asked before each command: a caller that has been replaced says no, and nothing more is run.
 	 */
-	cleanup(child: ChildRef, gone?: boolean): Promise<string[]>;
+	cleanup(child: ChildRef, gone?: boolean, proceed?: () => boolean): Promise<string[]>;
+	/** The commands that do by hand what `cleanup` does, for a person to run when it cannot. */
+	manualCleanup(child: ChildRef): string;
 }
 
 const AGENT_START_TIMEOUT_MS = 120_000;
@@ -176,15 +180,22 @@ function herdrMissing(result: ExecResult): boolean {
 	return result.code !== 0 && (code === "agent_not_found" || code === "tab_not_found");
 }
 
-/** Run the cleanup commands in order. A command that finds nothing to clean is no problem. */
-async function runCleanup(steps: Array<[string, () => Promise<ExecResult>]>, missing: (result: ExecResult) => boolean): Promise<string[]> {
+/** What a cleanup says when it was stopped before it was done. */
+const REPLACED = "stopped before it was done: another guardian has the child now";
+
+/** Run the cleanup commands in order, until `proceed` says no. A command that finds nothing to clean is no problem. */
+async function runCleanup(steps: Array<[string, () => Promise<ExecResult>]>, missing: (result: ExecResult) => boolean, proceed: () => boolean): Promise<string[]> {
 	const warnings: string[] = [];
 	for (const [what, step] of steps) {
+		if (!proceed()) break;
 		const done = await step();
 		if (done.code !== 0 && !missing(done)) warnings.push(failure(what, done).message);
 	}
 	return warnings;
 }
+
+/** A command as a person types it. */
+const command = (bin: string, args: string[]) => [bin, ...args].join(" ");
 
 /** A start that failed after the host had made something that its rollback could not remove. A guardian keeps trying. */
 export class RollbackFailed extends Error {
@@ -205,6 +216,10 @@ async function rollback(ops: HostOps, ref: ChildRef, error: Error, gone = false)
 /** An App child is found by its terminal address. Only a start that got no address falls back to its name. */
 const terminal = (child: ChildRef) => child.address ?? child.hostName;
 
+/** The arguments of the commands that end an App child and remove its terminal. The cleanup runs them, and a person is told them. */
+const killTerminal = (child: ChildRef) => ["kill", terminal(child)];
+const removeTerminal = (child: ChildRef) => ["rm", terminal(child)];
+
 const appOps: HostOps = {
 	async start({ name, hostName, cwd, piArgs, task, outlive, onCreated }) {
 		const result = await hc(["run", "--bg", "--json", "--name", hostName, "--cwd", cwd, "--no-notify", ...(outlive ? ["--outlive-parent"] : []), "--", "pi", ...piArgs, task]);
@@ -213,6 +228,7 @@ const appOps: HostOps = {
 		// Nothing came back to find it by, so end and remove whatever may have started under its name.
 		if (typeof address !== "string") return rollback(appOps, { host: "app", name, hostName }, new Error(`hc run returned no address: ${result.stdout.trim()}`));
 		onCreated({ host: "app", name, hostName, address });
+		return [];
 	},
 
 	async gone(child, signal) {
@@ -242,13 +258,16 @@ const appOps: HostOps = {
 		if (result.code !== 0) throw failure("hc send", result);
 	},
 
-	cleanup(child, gone = false) {
+	async cleanup(child, gone = false, proceed = () => true) {
 		const options = { timeoutMs: CLEANUP_TIMEOUT_MS };
 		const steps: Array<[string, () => Promise<ExecResult>]> = [];
-		if (!gone) steps.push(["hc kill", () => hc(["kill", terminal(child)], options)]);
-		steps.push(["hc rm", () => hc(["rm", terminal(child)], options)]);
-		return runCleanup(steps, hcMissing);
+		if (!gone) steps.push(["hc kill", () => hc(killTerminal(child), options)]);
+		steps.push(["hc rm", () => hc(removeTerminal(child), options)]);
+		const warnings = await runCleanup(steps, hcMissing, proceed);
+		return proceed() ? warnings : [...warnings, REPLACED];
 	},
+
+	manualCleanup: (child) => `${command("hc", killTerminal(child))}, then ${command("hc", removeTerminal(child))}`,
 };
 
 const agentGet = (child: ChildRef, signal?: AbortSignal) => herdr(["agent", "get", child.hostName], { timeoutMs: PROBE_TIMEOUT_MS, signal });
@@ -256,10 +275,18 @@ const agentGet = (child: ChildRef, signal?: AbortSignal) => herdr(["agent", "get
 /** Tabs are made, and looked for, in the workspace Pi runs in. */
 const workspaceArgs = () => (process.env.HERDR_WORKSPACE_ID ? ["--workspace", process.env.HERDR_WORKSPACE_ID] : []);
 
-/** The tabs a `herdr tab list` answer shows with this label: the host name is the label a child's tab is made with, so no other child's has it. */
-function tabsLabelled(stdout: string, label: string): string[] {
+/** The arguments of the commands that end a TUI child and remove its tab. The cleanup runs them, and a person is told them. */
+const sendKeys = (child: ChildRef) => ["agent", "send-keys", child.hostName, "ctrl+d"];
+const listTabs = () => ["tab", "list", ...workspaceArgs()];
+const closeTab = (tabId: string) => ["tab", "close", tabId];
+
+/**
+ * The tabs a `herdr tab list` answer shows with this label: the host name is the label a child's tab is made with, so no
+ * other child's has it. Undefined when the answer holds no list of tabs, which says nothing about this one.
+ */
+function tabsLabelled(stdout: string, label: string): string[] | undefined {
 	const tabs = field(parseJson(stdout), "result", "tabs");
-	if (!Array.isArray(tabs)) return [];
+	if (!Array.isArray(tabs)) return undefined;
 	return tabs.flatMap((tab) => {
 		const id = field(tab, "tab_id");
 		return field(tab, "label") === label && typeof id === "string" ? [id] : [];
@@ -283,6 +310,9 @@ const tuiOps: HostOps = {
 			if (typeof tabId === "string") return rollback(tuiOps, ref, unusable, true);
 			throw unusable;
 		}
+		// The id is saved, so the tab no longer needs the label that only a guardian that never got it looks for: it takes the name the person knows.
+		const renamed = await herdr(["tab", "rename", tabId, name], { signal });
+		const warnings = renamed.code === 0 ? [] : [`the tab keeps the label ${hostName}: ${failure("herdr tab rename", renamed).message}`];
 		try {
 			const args = ["agent", "start", hostName, "--kind", "pi", "--pane", paneId, "--timeout", String(AGENT_START_TIMEOUT_MS), "--", ...piArgs];
 			let started = await herdr(args, { signal });
@@ -297,6 +327,7 @@ const tuiOps: HostOps = {
 		} catch (error) {
 			return rollback(tuiOps, ref, error instanceof Error ? error : new Error(String(error)), true);
 		}
+		return warnings;
 	},
 
 	async gone(child, signal) {
@@ -327,26 +358,36 @@ const tuiOps: HostOps = {
 		if (result.code !== 0) throw failure("herdr agent prompt", result);
 	},
 
-	async cleanup(child, gone = false) {
+	async cleanup(child, gone = false, proceed = () => true) {
 		const options = { timeoutMs: CLEANUP_TIMEOUT_MS };
 		const { tabId } = child;
 		const steps: Array<[string, () => Promise<ExecResult>]> = [];
-		if (!gone) steps.push(["herdr agent send-keys", () => herdr(["agent", "send-keys", child.hostName, "ctrl+d"], options)]);
+		if (!gone) steps.push(["herdr agent send-keys", () => herdr(sendKeys(child), options)]);
 		// A tab whose id never reached anyone is found by its label.
 		const found: string[] = [];
 		if (!tabId) {
 			steps.push([
 				"herdr tab list",
 				async () => {
-					const listed = await herdr(["tab", "list", ...workspaceArgs()], options);
-					if (listed.code === 0) found.push(...tabsLabelled(listed.stdout, child.hostName));
+					const listed = await herdr(listTabs(), options);
+					if (listed.code !== 0) return listed;
+					const labelled = tabsLabelled(listed.stdout, child.hostName);
+					// An answer that holds no list of tabs says nothing about this one: it is no proof that there is none.
+					if (!labelled) return { ...listed, code: 1, stderr: `its answer could not be read: ${clip(listed.stdout.trim(), 200)}` };
+					found.push(...labelled);
 					return listed;
 				},
 			]);
 		}
-		const warnings = await runCleanup(steps, herdrMissing);
-		const closings = (tabId ? [tabId] : found).map((tab): [string, () => Promise<ExecResult>] => ["herdr tab close", () => herdr(["tab", "close", tab], options)]);
-		return [...warnings, ...(await runCleanup(closings, herdrMissing))];
+		const warnings = await runCleanup(steps, herdrMissing, proceed);
+		const closings = (tabId ? [tabId] : found).map((tab): [string, () => Promise<ExecResult>] => ["herdr tab close", () => herdr(closeTab(tab), options)]);
+		const all = [...warnings, ...(await runCleanup(closings, herdrMissing, proceed))];
+		return proceed() ? all : [...all, REPLACED];
+	},
+
+	manualCleanup(child) {
+		const close = child.tabId ? command("herdr", closeTab(child.tabId)) : `${command("herdr", listTabs())}, then ${command("herdr", closeTab("<tab id>"))} for the tab labelled ${child.hostName}`;
+		return `${command("herdr", sendKeys(child))}, then ${close}`;
 	},
 };
 

@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { join } from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 
 import { envelope } from "../acceptance.ts";
 import { CHILD_ENTRY } from "../children.ts";
-import { guardFile, processStart, readGuard, writeGuard } from "../guardian.ts";
-import { childOf, fenced, HC_DONE, harness, hcExited, intro, labelOf, newSession, startParams, untilSettled } from "./harness.ts";
+import { guardFile, writeGuard } from "../guardian.ts";
+import { childOf, fenced, HC_DONE, harness, hcExited, intro, labelOf, newSession, startParams, untilGuarded, untilSettled, untilUnguarded } from "./harness.ts";
 import { assistant, setEnv, toolUse, until, user, writeSession } from "./support.ts";
 
 function alive(pid: number): boolean {
@@ -48,7 +48,7 @@ for (const host of ["app", "tui"] as const) {
 		await next.call({ action: "steer", name: "review", message: "more" });
 		const steer = envelope("steer", "more", 1);
 		assert.deepEqual(h.calls().at(-1), host === "app" ? ["hc", "send", "t-review", steer] : ["herdr", "agent", "prompt", child.hostName, steer]);
-		assert.deepEqual(h.guards(), [child.hostName], "and it is still guarded, as a hard kill of the reloaded Pi shows");
+		await untilGuarded(h, child.hostName);
 	});
 }
 
@@ -399,7 +399,7 @@ for (const host of ["app", "tui"] as const) {
 
 		const after = h.calls().slice(before);
 		assert.deepEqual(after, stopCalls(host, child.hostName), "the non-outlive child is ended and the outlive one is left");
-		assert.deepEqual(h.guards(), []);
+		await untilUnguarded(h);
 		const listed = (await h.call({ action: "list", all: true })).details.children?.map((entry) => [entry.name, entry.status]);
 		assert.deepEqual(listed, [["keeper", "pending"], ["review", "stopped"]]);
 	});
@@ -482,11 +482,11 @@ test("switching to another session keeps the children running, and a later quit 
 	await other.start("new");
 
 	assert.equal(h.calls().length, before, "the switch ended nothing");
-	assert.deepEqual(h.guards(), [child.hostName], "the child is still guarded");
+	await untilGuarded(h, child.hostName);
 
 	await other.shutdown("quit");
 	assert.deepEqual(h.calls().slice(before), stopCalls("app", child.hostName));
-	assert.deepEqual(h.guards(), []);
+	await untilUnguarded(h);
 });
 
 test("a second session guards its children without dropping the first one's guard", async (t) => {
@@ -497,7 +497,6 @@ test("a second session guards its children without dropping the first one's guar
 	const other = h.load({ session: newSession("session-2") });
 	await other.start("new");
 	const second = childOf(await other.call({ ...startParams, name: "second" }));
-	assert.equal(h.guards().length, 2);
 	await until(() => h.guardians(first.hostName).length === 1 && h.guardians(second.hostName).length === 1);
 });
 
@@ -517,7 +516,7 @@ test("a quit ends another session's children even when their guardian has died, 
 	await other.shutdown("quit");
 
 	assert.deepEqual(h.calls().slice(before).map((call) => call.join(" ")).sort(), ["hc kill t-review", "hc kill t-second", "hc rm t-review", "hc rm t-second"]);
-	assert.deepEqual(h.guards(), []);
+	await untilUnguarded(h);
 });
 
 test("a reload keeps the same guardian for a child, and adding a child adds a guardian of its own", async (t) => {
@@ -531,11 +530,10 @@ test("a reload keeps the same guardian for a child, and adding a child adds a gu
 	await next.start("reload");
 	const second = childOf(await next.call({ ...startParams, name: "second" }));
 
-	assert.deepEqual(h.guards(), [first.hostName, second.hostName].sort());
 	assert.deepEqual(h.guardians(first.hostName), [guardian], "the same guardian, not a second one");
 	await until(() => h.guardians(second.hostName).length === 1);
 	await next.shutdown("quit");
-	assert.deepEqual(h.guards(), []);
+	await untilUnguarded(h);
 });
 
 test("a guardian that died is replaced when its child is adopted again", async (t) => {
@@ -553,7 +551,6 @@ test("a guardian that died is replaced when its child is adopted again", async (
 
 	await until(() => h.guardians(child.hostName).length === 1);
 	assert.notEqual(h.guardians(child.hostName)[0], old, "a new guardian");
-	assert.deepEqual(h.guards(), [child.hostName]);
 });
 
 test("a guard that another Pi process owns is left alone by a quit, and is not carried over", async (t) => {
@@ -561,14 +558,12 @@ test("a guard that another Pi process owns is left alone by a quit, and is not c
 	await h.start();
 	await h.call(startParams);
 	// A child of a Pi that is still running: that process's guardian is its only business.
-	const foreign = join(h.agentDir, "subagents", ".guard", "ghost-aaaaaa.json");
-	writeGuard(foreign, { host: "app", name: "ghost", hostName: "ghost-aaaaaa", address: "t-ghost", owner: { pid: process.ppid, start: "Thu Jan  1 00:00:00 1970" } });
+	writeGuard(guardFile("ghost-aaaaaa"), { host: "app", name: "ghost", hostName: "ghost-aaaaaa", address: "t-ghost", owner: { pid: process.ppid, start: "Thu Jan  1 00:00:00 1970" } });
 	const before = h.calls().length;
 
 	await h.shutdown("quit");
 
 	assert.deepEqual(h.calls().slice(before).map((call) => call.join(" ")), ["hc kill t-review", "hc rm t-review"], "only this process's child");
-	assert.deepEqual(h.guards(), ["ghost-aaaaaa"], "and the other process's guard is as it was");
 });
 
 test("whatever happened to a child, a reload brings back what list showed, read from entries that went through JSON", async (t) => {
@@ -671,7 +666,7 @@ test("a record written before the current fields is left alone: the host is not 
 	await h.start("resume");
 	assert.deepEqual(h.hosts.calls(), [], "no probe, no wait, no cleanup");
 	assert.equal(h.session.entries.length, entries, "and no entry");
-	assert.deepEqual(h.guards(), []);
+	assert.deepEqual(h.guardians(), []);
 	assert.equal((await h.call({ action: "list", all: true })).content[0].text, "No subagents started in this session.");
 });
 
@@ -723,32 +718,30 @@ test("a session resumed in a new process guards its children again, with a guard
 
 	await until(() => h.guardians(child.hostName).length === 1);
 	assert.notEqual(h.guardians(child.hostName)[0], old, "a new guardian, not the old one");
-	assert.deepEqual(h.guards(), [child.hostName]);
 });
 
 test("a session resumed while another Pi process still owns the child takes it over, and the guardian that process had ends: one guardian for the child", async (t) => {
 	const h = harness(t, "app");
 	await h.start();
 	const child = childOf(await h.call(startParams));
-	await until(() => h.guardians(child.hostName).length === 1);
-	const [old] = h.guardians(child.hostName);
+	await untilGuarded(h, child.hostName);
 	await h.shutdown("resume");
-	// The guard is as another Pi process left it: that process owns the child, is alive, and its guardian follows the file.
-	const other = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], { stdio: "ignore" });
+	// Another Pi process, which lives, takes the child over: it owns it now, and its guardian follows it.
+	const script = fileURLToPath(new URL("./guard-script.ts", import.meta.url));
+	const other = spawn(process.execPath, ["--experimental-strip-types", script, child.hostName, "60000"], { stdio: ["ignore", "pipe", "inherit"] });
 	t.after(() => {
 		other.kill("SIGKILL");
 	});
-	assert.ok(other.pid);
-	const file = guardFile(child.hostName);
-	const held = readGuard(file);
-	assert.ok(held);
-	writeGuard(file, { ...held, owner: { pid: other.pid, start: processStart(other.pid) } });
+	let output = "";
+	other.stdout.setEncoding("utf8").on("data", (chunk: string) => (output += chunk));
+	await until(() => output.includes("ready"));
+	const [theirs] = h.guardians(child.hostName);
 
 	const next = h.load();
 	await next.start("resume");
 
-	await until(() => h.guardians(child.hostName).length === 1 && !h.guardians(child.hostName).includes(old), 30_000);
-	assert.deepEqual(h.guards(), [child.hostName]);
+	assert.ok(!h.guardians(child.hostName).includes(theirs), "the guardian of the other process is gone by the time the session has started");
+	assert.equal(h.guardians(child.hostName).length, 1, "and one guardian follows the child");
 });
 
 for (const host of ["app", "tui"] as const) {

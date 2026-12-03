@@ -5,6 +5,7 @@ import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, truncateHead } from "@earendil-wo
 import type { Steering, Verdict } from "./acceptance.ts";
 import type { Child, Notice, Report } from "./children.ts";
 import type { Guard } from "./guardian.ts";
+import { hostOps } from "./host.ts";
 import { clip } from "./util.ts";
 
 /** Said once at the top of every report, because Pi shows the parent a report as a message from the user. */
@@ -167,22 +168,13 @@ export function makeReport(child: Subject, verdict: Verdict): Report {
 	return report;
 }
 
-/**
- * Children whose guardian gave up removing them: where each is, what the host last said, and how to remove it by hand.
- * `total` is how many there are, of which `guards` are the ones this message names.
- */
-export function renderStranded(guards: readonly Guard[], total: number): string {
-	const items = guards.map(({ host, name, hostName, address, tabId, gaveUp }) => {
-		const app = address ?? hostName;
-		const place = host === "app" ? `App terminal ${app}` : tabId ? `Herdr tab ${tabId}` : `a Herdr tab labelled ${hostName}`;
-		const remove =
-			host === "app"
-				? `hc kill ${app}, then hc rm ${app}`
-				: `herdr agent send-keys ${hostName} ctrl+d, then ${tabId ? `herdr tab close ${tabId}` : `herdr tab list, then herdr tab close for the tab labelled ${hostName}`}`;
+/** Children whose guardian gave up removing them: where each is, what the host last said, and how to remove it by hand. */
+export function renderStranded(guards: readonly Guard[]): string {
+	const items = guards.map((guard) => {
+		const { host, name, hostName, address, tabId, gaveUp } = guard;
+		const place = host === "app" ? `App terminal ${address ?? hostName}` : tabId ? `Herdr tab ${tabId}` : `a Herdr tab labelled ${hostName}`;
 		const said = gaveUp ? ` Its guardian gave up on ${new Date(gaveUp.at).toISOString()} without the host confirming the removal. The host last said: ${flat(gaveUp.warnings.join("; "), MAX_NOTE)}.` : "";
-		return `stranded: ${name} (host name ${hostName}) is still on ${place}.${said} Remove it by hand: ${remove}.`;
+		return `stranded: ${name} (host name ${hostName}) is still on ${place}.${said} Remove it by hand: ${hostOps(host).manualCleanup(guard)}.`;
 	});
-	const rest = total - guards.length;
-	const more = rest > 0 ? `\n\n${rest} more ${rest === 1 ? "child is" : "children are"} stranded, and are reported at the next session start or quit.` : "";
-	return within(`${REPORT_INTRO}\n\n${items.join("\n\n")}${more}`, WHOLE);
+	return within(`${REPORT_INTRO}\n\n${items.join("\n\n")}`, WHOLE);
 }

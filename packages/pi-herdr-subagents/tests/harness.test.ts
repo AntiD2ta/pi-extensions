@@ -9,6 +9,10 @@ test("a second harness in one test is refused: it would quit after the first one
 	assert.throws(() => harness(t, "tui"), /one harness per test/);
 });
 
+test("a harness hands its tests the tool's metadata, never its executor: running it goes through `call`", (t) => {
+	assert.deepEqual(Object.keys(harness(t, "app").tool ?? {}).sort(), ["description", "name", "parameters"]);
+});
+
 test("a harness runs no host command once its environment is restored", async (t) => {
 	// Stands for the real hc and herdr: the PATH that comes back when the harness's test ends has it first.
 	const real = installFakeHosts(t);

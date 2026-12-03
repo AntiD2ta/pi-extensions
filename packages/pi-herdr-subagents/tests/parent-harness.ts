@@ -30,7 +30,7 @@ function load(entries: Entries, id: string) {
 	};
 	// A short guardian poll keeps the tests that kill this process quick.
 	extension(pi as unknown as ExtensionAPI, { guardMs: 100 });
-	const ctx = { cwd: process.cwd(), sessionManager: { getEntries: () => entries, getSessionId: () => id } };
+	const ctx = { cwd: process.cwd(), sessionManager: { getEntries: () => entries, getSessionId: () => id, getSessionFile: () => `/sessions/${id}.jsonl` } };
 	return {
 		start: (reason: string) => handlers.get("session_start")?.({ type: "session_start", reason }, ctx),
 		shutdown: (reason: string) => handlers.get("session_shutdown")?.({ type: "session_shutdown", reason }, ctx),

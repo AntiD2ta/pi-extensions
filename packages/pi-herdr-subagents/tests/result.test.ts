@@ -12,8 +12,11 @@ async function started(t: TestContext, host: "app" | "tui") {
 	return { h, child };
 }
 
-test("result reads the final reply from the session file, without waiting on the host", { timeout: 30_000 }, async (t) => {
+test("result reads the final reply from the session file, without waiting on the host", async (t) => {
 	const { h, child } = await started(t, "app");
+	// The host holds the monitor's wait, and never answers it in this test: whatever result does, it does without the host.
+	await until(() => h.waits().length === 1);
+	const asked = h.hosts.calls();
 	writeSession(child.sessionDir, [user("Review src/x.ts"), toolUse(), assistant("No findings.", "stop")]);
 	const result = await h.call({ action: "result", name: "review" });
 	assert.equal(result.content[0].text, `complete: ${labelOf(child)}\n${fenced("review", "No findings.")}`);
@@ -21,7 +24,7 @@ test("result reads the final reply from the session file, without waiting on the
 	assert.equal(result.details.verdict?.status, "complete");
 	assert.equal(childOf(result).status, "complete");
 	assert.notEqual(result.isError, true);
-	assert.deepEqual(h.calls().slice(1), [], "result runs no host command");
+	assert.deepEqual(h.hosts.calls(), asked, "result asked the host nothing, and so waited for nothing it said");
 });
 
 test("result on a child that is still working says so and tells the parent not to poll", async (t) => {

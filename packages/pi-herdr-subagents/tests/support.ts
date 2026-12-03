@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
@@ -216,6 +217,16 @@ export function writeSession(dir: string, entries: Entry[]): string {
 	const path = join(dir, "2026-01-01T00-00-00-000Z_s1.jsonl");
 	writeFileSync(path, jsonl([sessionHeader, ...entries]));
 	return path;
+}
+
+/** Process ids of the guardians whose command line names `served`: a guard file, or a directory that ends with a slash for every guard file under it. */
+export function guardianPids(served: string): number[] {
+	// Match the guardian's own command line, not a shell that merely mentions the path.
+	const listing = execFileSync("ps", ["-axww", "-o", "pid=,command="], { encoding: "utf8" });
+	return listing
+		.split("\n")
+		.filter((line) => line.includes("guardian.ts") && line.includes(served))
+		.map((line) => Number(line.trim().split(/\s+/)[0]));
 }
 
 /** Poll until the condition holds, or fail after `ms`. The default is long, because a slow machine only costs time. */

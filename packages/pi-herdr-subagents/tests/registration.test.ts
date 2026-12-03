@@ -51,6 +51,6 @@ for (const host of ["t3", "none"] as const) {
 		await h.start("startup");
 		await h.shutdown("quit");
 		assert.deepEqual(h.hosts.calls(), []);
-		assert.deepEqual(h.guards(), []);
+		assert.deepEqual(h.guardians(), []);
 	});
 }

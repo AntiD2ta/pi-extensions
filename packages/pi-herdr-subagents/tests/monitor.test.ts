@@ -176,7 +176,7 @@ test("a steer starts a new round: the next result is delivered once more", async
 	assert.equal(h.sent.length, 2);
 });
 
-test("children that settle together are delivered in one message, and a later one in the next", async (t) => {
+test("children that settle while the parent is in a run are delivered in one message when it settles, and a later one in the next", async (t) => {
 	const h = harness(t, "app");
 	const gates = { a: h.hosts.gate("a"), b: h.hosts.gate("b"), c: h.hosts.gate("c") };
 	for (const [name, gate] of Object.entries(gates)) h.hosts.respond(`hc wait|${name}`, { gate, stdout: HC_DONE });
@@ -196,19 +196,36 @@ test("children that settle together are delivered in one message, and a later on
 	assert.equal(h.sent[1].message.content, `${intro}\n\ncomplete: ${labelOf(h.sent[1].message.details.results[0].child)}\n${fenced("c", "reply of c")}`);
 });
 
-test("the batch window is about two seconds: a result is not sent before it is over", async (t) => {
+test("children that settle within two seconds of the first go out in one message, and one that settles after it in the next", async (t) => {
+	// The window is the one timer under control: it ends when the test says two seconds have passed, not when the machine gets to it.
+	t.mock.timers.enable({ apis: ["setTimeout"] });
 	const h = harness(t, "app", { realTiming: true });
-	const { child, gate } = await startGated(h);
-	writeSession(child.sessionDir, [user("x"), assistant("a reply", "stop")]);
-	await until(() => h.waits().length >= 1);
-	h.hosts.open(gate);
-	await untilSettled(h);
-	const settledAt = Date.now();
+	const gates = { a: h.hosts.gate("a"), b: h.hosts.gate("b"), c: h.hosts.gate("c") };
+	for (const [name, gate] of Object.entries(gates)) h.hosts.respond(`hc wait|${name}`, { gate, stdout: HC_DONE });
+	for (const name of ["a", "b", "c"]) {
+		const child = childOf(await h.call({ ...startParams, name }));
+		writeSession(child.sessionDir, [user("x"), assistant(`reply of ${name}`, "stop")]);
+	}
+	const sentBy = () => h.sent.map((sent) => sent.message.details.results.map((result) => result.child.name).sort());
 
-	await until(() => h.sent.length === 1, 10_000);
+	// The parent is idle, so the window decides. `a` settles at 0 ms, and `b` 1000 ms later.
+	h.hosts.open(gates.a);
+	await untilSettled(h, "a");
+	t.mock.timers.tick(1000);
+	h.hosts.open(gates.b);
+	await untilSettled(h, "b");
+	t.mock.timers.tick(999);
+	assert.deepEqual(sentBy(), [], "1999 ms after the first, the window is not over");
+	t.mock.timers.tick(1);
+	assert.deepEqual(sentBy(), [["a", "b"]], "2000 ms after the first, both go out together");
 
-	// A load that delays the test only makes this longer, so it is a lower bound on the window.
-	assert.ok(Date.now() - settledAt >= 1800, `${Date.now() - settledAt} ms from the child settling to its report`);
+	// `c` starts a window of its own.
+	h.hosts.open(gates.c);
+	await untilSettled(h, "c");
+	t.mock.timers.tick(1999);
+	assert.deepEqual(sentBy(), [["a", "b"]]);
+	t.mock.timers.tick(1);
+	assert.deepEqual(sentBy(), [["a", "b"], ["c"]]);
 });
 
 test("stop aborts the monitor: its wait command is killed and nothing is delivered", async (t) => {

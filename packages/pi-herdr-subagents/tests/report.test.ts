@@ -84,5 +84,5 @@ test("a report of stranded children is within Pi's limits too, whatever the host
 		owner: { pid: 1 },
 		gaveUp: { at: 0, warnings: [emoji.repeat(1000), "\n".repeat(5000)] },
 	}));
-	within(renderStranded(guards, 1000), "stranded");
+	within(renderStranded(guards), "stranded");
 });

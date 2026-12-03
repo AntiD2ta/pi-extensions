@@ -10,7 +10,7 @@ import { installFakeHosts, tempDir, until } from "./support.ts";
 
 const script = fileURLToPath(new URL("./spawn-guardian-script.ts", import.meta.url));
 
-test("the guardian leads its own process group, frees its parent's stdout, and lets the parent end", { timeout: 60_000 }, async (t) => {
+test("the guardian leads its own process group, frees its parent's stdout, and lets the parent end", async (t) => {
 	const hosts = installFakeHosts(t);
 	const file = join(tempDir(t), "review-1a2b3c.json");
 	const parent = spawn(process.execPath, ["--experimental-strip-types", script, file], { stdio: ["ignore", "pipe", "inherit"] });
@@ -21,7 +21,7 @@ test("the guardian leads its own process group, frees its parent's stdout, and l
 	parent.stdout.setEncoding("utf8").on("data", (chunk: string) => (output += chunk));
 	const closed = new Promise<void>((resolve) => parent.once("close", () => resolve()));
 
-	// A guardian that keeps its parent alive, or holds its stdout, leaves this waiting until the test's own timeout.
+	// The parent ends, and its stdout closes, only if the guardian neither keeps it alive nor holds the pipe.
 	await closed;
 
 	const guardianPid = Number(output.trim());
@@ -30,7 +30,7 @@ test("the guardian leads its own process group, frees its parent's stdout, and l
 	assert.equal(group, guardianPid, "detached: the guardian is not in its parent's process group");
 
 	// The parent is gone, so the guardian, which was given its pid, now cleans up.
-	await until(() => hosts.calls().some((call) => call[1] === "rm"), 60_000);
+	await until(() => hosts.calls().some((call) => call[1] === "rm"));
 	assert.deepEqual(hosts.calls(), [["hc", "kill", "t-review"], ["hc", "rm", "t-review"]]);
 });
 

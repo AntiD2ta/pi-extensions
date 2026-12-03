@@ -2,12 +2,12 @@ import { randomBytes } from "node:crypto";
 import { mkdirSync, mkdtempSync, rmdirSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { StringEnum } from "@earendil-works/pi-ai";
-import { defineTool, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { defineTool, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { type Static, Type } from "typebox";
 
 import { checkSession, envelope, failedWith, type Verdict } from "./acceptance.ts";
 import { CHILD_ENTRY, type Child, type ChildEntry, type Notice, type Report, restoreChildren, restoreReports } from "./children.ts";
-import { GUARD_TIMING, type GuardTiming, guardChild, ownGuards, releaseGuard, strandedGuards } from "./guardian.ts";
+import { GUARD_TIMING, type Guard, type GuardTiming, guardChild, ownGuards, releaseGuard, releaseStranded, strandedGuards } from "./guardian.ts";
 import { detectHost, hostOps, RollbackFailed } from "./host.ts";
 import { watchChild } from "./monitor.ts";
 import { agentDir, buildPiArgs, loadProfileFile, resolvePaths, resolveProfiles, trustedFolder } from "./profiles.ts";
@@ -20,6 +20,8 @@ const RESULT_MESSAGE = "subagent-result";
 /** Longest row of `list`, in bytes, and most rows in a page of it. */
 const MAX_ROW = 500;
 const PAGE = 20;
+/** Longest list of tool names that a reply or the details of `list` show, in bytes. */
+const MAX_TOOLS = 300;
 
 /** Delays in milliseconds. Pi passes none, so these are the defaults. Tests pass shorter ones. A guardian's are `guardMs` and `giveUpMs`. */
 export interface Timing extends GuardTiming {
@@ -64,9 +66,10 @@ type Recorded = Omit<Verdict, "text" | "detail">;
 
 /**
  * A child as the details of `list` hold it: the record, with how many messages it was sent in place of their text, which is
- * as long as the parent made it, and without what the host said, which its row shows cut.
+ * as long as the parent made it, and without what the host said, which its row shows cut. Its tools and its paths are cut to
+ * the size their row allows, so that a page of them has a size too.
  */
-export type Listed = Omit<Child, "steers" | "hostNote"> & { steered: number };
+export type Listed = Omit<Child, "steers" | "hostNote" | "tools"> & { steered: number; tools: string };
 
 export interface Details {
 	action: Params["action"];
@@ -78,9 +81,13 @@ export interface Details {
 	final?: boolean;
 }
 
-/** The details of a subagent-result message: one entry per child in it. A notice is a child that needs attention but has no result yet. */
+/**
+ * The details of a subagent-result message: one entry per child in it. A notice is a child that needs attention but has no
+ * result yet. A message about stranded children has no results, and names them instead, so that a transcript tells which it holds.
+ */
 export interface Delivered {
 	results: Array<{ child: Child; verdict: Recorded; notice?: Notice }>;
+	stranded?: string[];
 }
 
 /** What waits out the batch window for a child. */
@@ -90,6 +97,9 @@ function need(value: string | undefined, field: string, action: string): string 
 	if (value === undefined || value === "") throw new Error(`${action} requires ${field}`);
 	return value;
 }
+
+/** A list of tool names as a reply shows it. */
+const toolText = (tools: readonly string[]) => clip(tools.join(",") || "none", MAX_TOOLS);
 
 function withoutReply(verdict: Verdict): Recorded {
 	const { text: _reply, detail: _detail, ...rest } = verdict;
@@ -107,6 +117,19 @@ function carried(details: unknown): Array<{ sessionDir: string; round: number }>
 	return children.flatMap((child) => (isRecord(child) && typeof child.sessionDir === "string" && typeof child.round === "number" ? [{ sessionDir: child.sessionDir, round: child.round }] : []));
 }
 
+/** What a stranded child's report is told apart by: its host name, and when its guardian gave up. */
+const strandedKey = ({ hostName, gaveUp }: Guard) => `${hostName}@${gaveUp?.at}`;
+
+/** The stranded children whose report the transcript holds. */
+function toldIn(entries: readonly unknown[]): Set<string> {
+	const told = new Set<string>();
+	for (const entry of entries) {
+		if (!isRecord(entry) || entry.type !== "custom_message" || entry.customType !== RESULT_MESSAGE || !isRecord(entry.details) || !Array.isArray(entry.details.stranded)) continue;
+		for (const key of entry.details.stranded) if (typeof key === "string") told.add(key);
+	}
+	return told;
+}
+
 const reply = (text: string, details: Details, isError?: boolean) => ({
 	content: [{ type: "text" as const, text }],
 	// A snapshot, because the children change after the result is recorded.
@@ -117,7 +140,7 @@ const reply = (text: string, details: Details, isError?: boolean) => ({
 /** What a test can watch of the extension's inside. Pi passes none of it. */
 export interface Probes {
 	/** What a monitor saw of a child went into the child's queue, behind whatever was queued before it. */
-	queued(child: Child): void;
+	queued(): void;
 }
 
 export default function (pi: ExtensionAPI, { queued, ...delays }: Partial<Timing> & Partial<Probes> = {}) {
@@ -299,7 +322,7 @@ export default function (pi: ExtensionAPI, { queued, ...delays }: Partial<Timing
 					if (controller.signal.aborted || lifetime.signal.aborted || child.round !== round) return "stale";
 					return decide(judge(child), child.delivered || inFlight.has(child.sessionDir));
 				});
-				queued?.(child);
+				queued?.();
 				return decided;
 			},
 			onNote: (note) => {
@@ -337,16 +360,34 @@ export default function (pi: ExtensionAPI, { queued, ...delays }: Partial<Timing
 		});
 
 	/**
-	 * Tell the parent of the children whose guardian gave up on removing them, in this agent dir, whoever started them: at
-	 * most MAX_BATCH at a time. They are let go once told, with where each is and how to remove it by hand. It does not wake
-	 * the parent, because it is not an answer to anything the parent is waiting for.
+	 * Tell the parent of the children whose guardian gave up on removing them, in this agent dir, whoever started them, with
+	 * where each is and how to remove it by hand: every one, in as many messages as it takes, unless the transcript has its
+	 * report already. It does not wake the parent, because it is not an answer to anything the parent is waiting for.
 	 */
-	const reportStranded = () => {
+	const reportStranded = (ctx: ExtensionContext) => {
 		const stranded = strandedGuards();
 		if (stranded.length === 0) return;
-		const shown = stranded.slice(0, MAX_BATCH);
-		pi.sendMessage<Delivered>({ customType: RESULT_MESSAGE, content: renderStranded(shown, stranded.length), display: true, details: { results: [] } });
-		for (const { hostName } of shown) releaseGuard(hostName);
+		const told = toldIn(ctx.sessionManager.getEntries());
+		const untold = stranded.filter((guard) => !told.has(strandedKey(guard)));
+		for (let first = 0; first < untold.length; first += MAX_BATCH) {
+			const batch = untold.slice(first, first + MAX_BATCH);
+			pi.sendMessage<Delivered>({ customType: RESULT_MESSAGE, content: renderStranded(batch), display: true, details: { results: [], stranded: batch.map(strandedKey) } });
+		}
+	};
+
+	/**
+	 * A stranded child is let go once the parent's transcript holds its report, and Pi has written the transcript. A session
+	 * that holds no conversation writes none, and one that is not kept writes none at all: its report would be lost, so the
+	 * guard stays, and the next session tells it again.
+	 */
+	const letGoOfTold = (ctx: ExtensionContext) => {
+		const stranded = strandedGuards();
+		if (stranded.length === 0 || ctx.sessionManager.getSessionFile() === undefined) return;
+		const entries = ctx.sessionManager.getEntries();
+		// Pi writes a session's entries to its file only once the session holds a user or assistant message.
+		if (!entries.some((entry) => entry.type === "message" && (entry.message.role === "user" || entry.message.role === "assistant"))) return;
+		const told = toldIn(entries);
+		for (const guard of stranded) if (told.has(strandedKey(guard))) releaseStranded(guard.hostName);
 	};
 
 	/** Stop every monitor and probe, and drop what was waiting to be sent. The children are left alone. */
@@ -405,10 +446,11 @@ export default function (pi: ExtensionAPI, { queued, ...delays }: Partial<Timing
 		};
 		children.set(sessionDir, child);
 		return exclusive(child, async () => {
+			let warnings: string[];
 			try {
 				// The guardian is there before the host makes anything, and learns where it is kept as soon as it is.
 				if (!child.outlive) guardChild(child, timing);
-				await ops.start({
+				warnings = await ops.start({
 					name,
 					hostName,
 					cwd: dir,
@@ -438,7 +480,7 @@ export default function (pi: ExtensionAPI, { queued, ...delays }: Partial<Timing
 			persist("start", child);
 			arm(child);
 			return reply(
-				`Started "${name}" on ${where(child)}. Tools: ${tools.join(",") || "none"}. Session dir: ${sessionDir}. Its result will arrive as a subagent-result message; do not poll.`,
+				`Started "${name}" on ${where(child)}. Tools: ${toolText(tools)}. Session dir: ${sessionDir}. Its result will arrive as a subagent-result message; do not poll.${warnings.map((warning) => `\nNote: ${clip(warning, 300)}`).join("")}`,
 				{ action: "start", child },
 			);
 		});
@@ -574,12 +616,13 @@ export default function (pi: ExtensionAPI, { queued, ...delays }: Partial<Timing
 		if (page.length === 0) return reply(`No record at offset ${offset}: the list has ${records.length}.`, { action: "list", children: [] });
 		const rows = page.map((child) => {
 			const note = child.status === "pending" && child.hostNote ? `, host said: ${flat(child.hostNote, 300)}` : "";
-			return clip(`- ${child.name}: ${child.status}, ${where(child)}, tools: ${child.tools.join(",") || "none"}, outlive: ${child.outlive}, session dir: ${child.sessionDir}${note}`, MAX_ROW);
+			return clip(`- ${child.name}: ${child.status}, ${where(child)}, tools: ${toolText(child.tools)}, outlive: ${child.outlive}, session dir: ${child.sessionDir}${note}`, MAX_ROW);
 		});
 		const last = offset + page.length;
 		const more = last < records.length ? ` List again with ${params.all ? "all: true and " : ""}offset: ${last} to go on.` : "";
 		const footer = page.length < records.length ? `\nShowing ${offset + 1}-${last} of ${records.length}, ${records.length - page.length} not shown.${more}` : "";
-		return reply(`${rows.join("\n")}${footer}`, { action: "list", children: page.map(({ steers, hostNote: _note, ...record }): Listed => ({ ...record, steered: steers.length })) });
+		const details = page.map(({ steers, hostNote: _note, tools, ...record }): Listed => ({ ...record, cwd: clip(record.cwd, MAX_ROW), sessionDir: clip(record.sessionDir, MAX_ROW), tools: toolText(tools), steered: steers.length }));
+		return reply(`${rows.join("\n")}${footer}`, { action: "list", children: details });
 	};
 
 	pi.registerTool(
@@ -612,9 +655,10 @@ export default function (pi: ExtensionAPI, { queued, ...delays }: Partial<Timing
 	pi.on("agent_start", () => {
 		busy = true;
 	});
-	pi.on("agent_settled", () => {
+	pi.on("agent_settled", (_event, ctx) => {
 		busy = false;
 		flush();
+		letGoOfTold(ctx);
 	});
 
 	// A report, or a `result` read, counts as delivered when it lands in the parent's transcript, not when it is queued or
@@ -686,7 +730,8 @@ export default function (pi: ExtensionAPI, { queued, ...delays }: Partial<Timing
 		if (lifetime.signal.aborted) return;
 		// Pi may be a new process, and a guardian of an earlier one is gone or on its way out: these children are guarded again.
 		for (const child of live()) if (!child.outlive) guardChild(child, timing);
-		reportStranded();
+		reportStranded(ctx);
+		letGoOfTold(ctx);
 	});
 
 	// A reload and a switch to another session keep the children running: the next session_start adopts
@@ -710,6 +755,5 @@ export default function (pi: ExtensionAPI, { queued, ...delays }: Partial<Timing
 				}),
 		]);
 		// What could not be removed stays guarded, and its guardian tries again once Pi is gone.
-		reportStranded();
 	});
 }
