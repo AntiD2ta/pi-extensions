@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 
-import { childOf, type Harness, harness, hostNameOf, startParams, untilGuarded, untilUnguarded } from "./harness.ts";
+import { childOf, type Harness, harness, hostNameOf, startParams, untilGuarded, untilUnguarded, wideProfile } from "./harness.ts";
 import { assistant, bounded, until, user, writeSession } from "./support.ts";
 
 const appStop = [["hc", "kill", "t-review"], ["hc", "rm", "t-review"]];
@@ -277,27 +277,37 @@ test("the offset of list is a whole number from zero", (t) => {
 
 /** A tool list as long as a profile file can make it, and a working directory as deep as a path can be. */
 async function wideChild(h: Harness) {
-	const tools = Array.from({ length: 60 }, (_, index) => `tool_number_${index}`);
-	writeFileSync(join(h.agentDir, "subagent-profiles.json"), JSON.stringify({ profiles: { wide: { tools } } }));
+	const tools = wideProfile(h);
 	const deep = join(h.cwd, "d".repeat(200), "d".repeat(200), "d".repeat(200));
 	mkdirSync(deep, { recursive: true });
 	return { tools, deep, started: await h.call({ ...startParams, profiles: ["wide"], cwd: deep }) };
 }
 
-test("a row of list is cut when it is too long", async (t) => {
-	const h = harness(t, "app");
-	// The host answers with an address as long as a host may make one.
-	h.hosts.respond("hc run|review", { stdout: JSON.stringify({ address: `t-${"a".repeat(600)}` }) });
-	await wideChild(h);
-	const other = childOf(await h.call({ ...startParams, name: "other", profiles: [] }));
+/** What each host makes for a child whose place is as long as a host may make it. */
+const longPlace = {
+	app: { command: "hc run|review", answer: { address: `t-${"a".repeat(600)}` }, shown: "App terminal t-aaaa" },
+	tui: { command: "herdr tab create|review", answer: { result: { tab: { tab_id: `w1:t-${"a".repeat(600)}` }, root_pane: { pane_id: "w1:p-review" } } }, shown: "Herdr tab w1:t-aaaa" },
+} as const;
 
-	const [wide, plain] = (await h.call({ action: "list" })).content[0].text.split("\n");
+for (const host of ["app", "tui"] as const) {
+	test(`${host}: a row of list is at most 500 bytes however long its parts are: the place and the end of the row are cut, never the tools, which are the names the details show`, async (t) => {
+		const h = harness(t, host);
+		h.hosts.respond(longPlace[host].command, { stdout: JSON.stringify(longPlace[host].answer) });
+		await wideChild(h);
+		const other = childOf(await h.call({ ...startParams, name: "other", profiles: [] }));
 
-	assert.equal(wide.length, 501, "500 characters and an ellipsis");
-	assert.ok(wide.endsWith("…"));
-	assert.ok(wide.startsWith("- review: pending, App terminal t-aaaa"));
-	assert.equal(plain.includes(other.sessionDir), true, "a row of ordinary length is whole");
-});
+		const listing = await h.call({ action: "list" });
+		const [wide, plain] = listing.content[0].text.split("\n");
+		const [listed] = listing.details.children ?? [];
+
+		assert.ok(Buffer.byteLength(wide) <= 500, `${Buffer.byteLength(wide)} bytes`);
+		assert.ok(wide.endsWith("…"), "the row says it was cut");
+		assert.ok(wide.startsWith(`- review: pending, ${longPlace[host].shown}`));
+		assert.equal(listed.tools.at(-1), "…", "the details cut the list");
+		assert.ok(wide.includes(`, tools: ${listed.tools.join(",")}, outlive: false`), "and the row shows the same names, whole, with the same cut");
+		assert.equal(plain.includes(other.sessionDir), true, "a row of ordinary length is whole");
+	});
+}
 
 test("the tools of a child, and its paths, are cut to a size in a reply that starts it and in the details of list, where the full record does not stay", async (t) => {
 	const h = harness(t, "app");

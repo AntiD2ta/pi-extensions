@@ -84,16 +84,18 @@ function stubborn(t: TestContext) {
 }
 
 test("exec kills outright a command that ignores the signal that asked it to end, and answers", async (t) => {
+	// The timeout and the pause before the kill end when the test says so: the command ignores SIGTERM by then, however long it took to start.
+	t.mock.timers.enable({ apis: ["setTimeout"] });
 	const command = stubborn(t);
-	const started = Date.now();
-
-	// The timeout is long enough for the command to have started: a SIGTERM that comes first would end it.
 	const running = exec(process.execPath, command.args, { timeoutMs: 1500 });
 	const pid = await command.ready();
+
+	t.mock.timers.tick(1500);
+	await until(() => command.termed());
+	t.mock.timers.tick(60_000);
 	const result = await bounded(running);
 
 	assert.match(result.error ?? "", /killed by SIGKILL/);
-	assert.ok(Date.now() - started < 20_000);
 	await until(() => !alive(pid));
 });
 
@@ -111,14 +113,17 @@ test("exec kills outright a command that ignores an abort, which asks it to end,
 });
 
 test("exec kills outright a command that ignores the signal its timeout sent, though the abort comes before the kill", async (t) => {
+	t.mock.timers.enable({ apis: ["setTimeout"] });
 	const command = stubborn(t);
 	const controller = new AbortController();
 	const running = exec(process.execPath, command.args, { timeoutMs: 1500, signal: controller.signal });
 	const pid = await command.ready();
+	t.mock.timers.tick(1500);
 	await until(() => command.termed());
 
 	controller.abort();
 	await bounded(running);
+	t.mock.timers.tick(60_000);
 
 	await until(() => !alive(pid));
 });

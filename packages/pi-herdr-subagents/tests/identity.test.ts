@@ -221,14 +221,14 @@ test("a shutdown that cuts the adoption short schedules nothing: the result that
 	assert.equal(h.waits().length, 1, "and no monitor was started for the child");
 });
 
-test("a shutdown that comes while the adoption waits for a retirement guards nothing: no guardian starts after it", async (t) => {
+test("a shutdown that comes while the adoption waits for a retirement finds the live child taken already: a guardian serves it, and the next runtime keeps that one", async (t) => {
 	const h = harness(t, "app");
 	await h.start();
 	const gone = childOf(await h.call(startParams));
 	const live = childOf(await h.call({ ...startParams, name: "second" }));
 	await until(() => h.guardians(gone.hostName).length === 1 && h.guardians(live.hostName).length === 1);
 	await h.shutdown("reload");
-	// The guardians of an earlier Pi are gone, so adopting the live child would start a new one.
+	// The guardians of an earlier Pi are gone, so adopting the live child starts a new one.
 	for (const pid of [...h.guardians(gone.hostName), ...h.guardians(live.hostName)]) process.kill(pid, "SIGKILL");
 	await until(() => h.guardians(live.hostName).length === 0);
 	// One child is gone, and the host holds up the removal of its record.
@@ -238,13 +238,22 @@ test("a shutdown that comes while the adoption waits for a retirement guards not
 
 	const next = h.load();
 	const starting = next.start("reload");
-	await until(() => h.calls().some((call) => call[1] === "rm" && call[2] === "t-review"));
-	const shutting = next.shutdown("reload");
-	h.hosts.open(removal);
+	let shutting: Promise<void> | undefined;
+	// A failed assertion must not leave the removal held, because the test's cleanup waits for it.
+	try {
+		await until(() => h.calls().some((call) => call[1] === "rm" && call[2] === "t-review"));
+		assert.equal(h.guardians(live.hostName).length, 1, "the live child was taken before the retirement began");
+		shutting = next.shutdown("reload");
+	} finally {
+		h.hosts.open(removal);
+	}
 	await bounded(starting);
 	await bounded(shutting);
+	const [guardian] = h.guardians(live.hostName);
 
-	assert.deepEqual(h.guardians(live.hostName), [], "the runtime was over, so it guarded nothing");
+	const after = h.load();
+	await bounded(after.start("reload"));
+	assert.deepEqual(h.guardians(live.hostName), [guardian], "no second guardian was started beside it");
 });
 
 test("a steer that is still being sent cannot revive a child the monitor has found gone", async (t) => {

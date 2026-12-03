@@ -69,6 +69,8 @@ export interface FakeResponse {
 	gate?: string;
 	/** Leave a background process holding the output pipes open after the fake exits. */
 	daemon?: boolean;
+	/** Ignore SIGTERM, and stay when the process that started it is gone. Writes this file once the signal is ignored, and the test ends the fake. */
+	ignoreTerm?: string;
 }
 
 export interface FakeHosts {
@@ -146,6 +148,10 @@ if (!response) {
 		response.sleepMs = 600000;
 	}
 }
+if (response.ignoreTerm) {
+	process.on("SIGTERM", () => {});
+	fs.writeFileSync(response.ignoreTerm, "");
+}
 const parent = process.ppid;
 const orphaned = () => process.ppid !== parent || process.ppid === 1;
 const answer = () => {
@@ -165,7 +171,7 @@ if (response.gate) {
 	}, 20);
 } else {
 	setTimeout(answer, response.sleepMs ?? 0);
-	if ((response.sleepMs ?? 0) > 1000) setInterval(() => { if (orphaned()) process.exit(1); }, 200).unref();
+	if ((response.sleepMs ?? 0) > 1000 && !response.ignoreTerm) setInterval(() => { if (orphaned()) process.exit(1); }, 200).unref();
 }
 `;
 

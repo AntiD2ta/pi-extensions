@@ -8,6 +8,7 @@ import { CHILD_ENTRY, type Child } from "../children.ts";
 import { GUARD_TIMING } from "../guardian.ts";
 import extension, { type Delivered, type Details, type Timing } from "../index.ts";
 import { REPORT_INTRO } from "../report.ts";
+import { errorMessage } from "../util.ts";
 import { bounded, type FakeHosts, guardianPids, installFakeHosts, jsonl, restored, setEnv, tempDir, touch, until, useProfiles, WAIT_MS } from "./support.ts";
 
 /** What a report starts with: it says once that what follows is a child's output. */
@@ -170,24 +171,26 @@ export interface Harness extends Runtime {
 }
 
 /**
- * Quit every runtime that has not quit yet, one after the other. A quit that is held up for longer than a wait may take fails the
- * test, and does not hang the run, nor keep the runtimes after it from quitting: what holds it up is let go with `release`, so that
- * it ends here, with the fake hosts still first on PATH, and not after the environment is back. The first failure is thrown last.
+ * End every runtime of a test, one after the other: a quit the test began is waited for, and the others are made here. A quit that is
+ * held up for longer than a wait may take fails the test, and does not hang the run, nor keep the runtimes after it from quitting:
+ * what holds it up is let go with `release`, so that it ends here, with the fake hosts still first on PATH, and not after the
+ * environment is back. One that is held after that fails the test too. Every failure is reported.
  */
-export async function quitAll(runtimes: readonly Runtime[], quitting: ReadonlySet<Runtime>, release: () => void, ms = WAIT_MS) {
-	let failure: unknown;
+export async function quitAll(runtimes: readonly Runtime[], begun: ReadonlyMap<Runtime, Promise<void>>, release: () => void, ms = WAIT_MS) {
+	const failures: unknown[] = [];
 	for (const runtime of runtimes) {
-		if (quitting.has(runtime)) continue;
-		const quit = runtime.shutdown("quit");
+		// How a quit the test began ended is for the test to have seen. Whether it ended is for the teardown.
+		const quit = begun.get(runtime)?.catch(() => undefined) ?? runtime.shutdown("quit");
 		try {
 			await bounded(quit, ms);
 		} catch (error) {
-			failure ??= error;
+			failures.push(error);
 			release();
-			await bounded(quit.catch(() => undefined), ms).catch(() => undefined);
+			await bounded(quit.catch(() => undefined), ms).catch((late: unknown) => failures.push(late));
 		}
 	}
-	if (failure !== undefined) throw failure;
+	if (failures.length > 1) throw new AggregateError(failures, failures.map(errorMessage).join("; "));
+	if (failures.length === 1) throw failures[0];
 }
 
 const harnessed = new WeakSet<TestContext>();
@@ -200,8 +203,9 @@ export function harness(t: TestContext, host: HostName, options: { timing?: Part
 	// Hooks run in registration order. Quit every runtime first, while PATH still holds the fake
 	// hosts, so cleanup commands can never reach a real hc or herdr.
 	const runtimes: Runtime[] = [];
-	const quitting = new Set<Runtime>();
-	t.after(() => quitAll(runtimes, quitting, () => hosts.release()));
+	/** The quits the test began itself, by runtime: the teardown waits for them. */
+	const begun = new Map<Runtime, Promise<void>>();
+	t.after(() => quitAll(runtimes, begun, () => hosts.release()));
 	const root = tempDir(t);
 	const cwd = join(root, "work");
 	const tmp = join(root, "tmp");
@@ -326,8 +330,9 @@ export function harness(t: TestContext, host: HostName, options: { timing?: Part
 			},
 			shutdown: async (reason = "quit") => {
 				refuseRestored();
-				if (reason === "quit") quitting.add(runtime);
-				await handlers.get("session_shutdown")?.({ type: "session_shutdown", reason }, ctx);
+				const ended = Promise.resolve(handlers.get("session_shutdown")?.({ type: "session_shutdown", reason }, ctx));
+				if (reason === "quit") begun.set(runtime, ended);
+				await ended;
 			},
 		};
 		runtimes.push(runtime);
@@ -391,6 +396,22 @@ export function harness(t: TestContext, host: HostName, options: { timing?: Part
 		guardians: (hostName) => guardianPids(hostName === undefined ? `${guardDir}/` : join(guardDir, `${hostName}.json`)),
 		watchGuardians: () => hosts.watch(`${guardDir}/`),
 	};
+}
+
+/** A tool list as long as a profile file can make it: the profile `wide`, written to the agent dir. Returns its names, as the profile holds them. */
+export function wideProfile(h: Pick<Harness, "agentDir">): string[] {
+	const tools = Array.from({ length: 60 }, (_, index) => `tool_number_${index}`);
+	writeFileSync(join(h.agentDir, "subagent-profiles.json"), JSON.stringify({ profiles: { wide: { tools } } }));
+	return tools;
+}
+
+/** From now until the test ends there is no node to start a guardian with: spawn gives no pid. */
+export function withoutNode(t: TestContext, h: Pick<Harness, "tmp">) {
+	const real = process.execPath;
+	process.execPath = join(h.tmp, "node");
+	t.after(() => {
+		process.execPath = real;
+	});
 }
 
 export const startParams = {

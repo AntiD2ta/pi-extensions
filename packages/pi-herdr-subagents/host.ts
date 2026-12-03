@@ -1,4 +1,4 @@
-import { type ChildProcessByStdio, spawn } from "node:child_process";
+import { type ChildProcess, type ChildProcessByStdio, spawn } from "node:child_process";
 import type { Readable } from "node:stream";
 import { setTimeout as sleep } from "node:timers/promises";
 
@@ -112,6 +112,17 @@ export function detectHost(env: NodeJS.ProcessEnv = process.env): Host | "t3" | 
 	return undefined;
 }
 
+/** The commands an abort has told to end, until they have exited. */
+const ending = new Set<ChildProcess>();
+
+/**
+ * Kill outright the commands that an abort told to end and that still run. The kill that follows the request comes after a pause,
+ * and Pi may be gone by then, so a quit does it now.
+ */
+export function killEnding(): void {
+	for (const proc of ending) proc.kill("SIGKILL");
+}
+
 export function exec(command: string, args: string[], options: ExecOptions = {}): Promise<ExecResult> {
 	return new Promise((resolve) => {
 		let stdout = "";
@@ -151,7 +162,10 @@ export function exec(command: string, args: string[], options: ExecOptions = {})
 		proc.on("error", (error) => {
 			finish(null, error.message);
 			// An abort has asked the command to end with SIGTERM, as a timeout does, and one that ignores it is killed outright all the same.
-			if (proc.pid !== undefined) setTimeout(() => proc.kill("SIGKILL"), KILL_GRACE_MS).unref();
+			if (proc.pid === undefined) return;
+			ending.add(proc);
+			proc.once("exit", () => ending.delete(proc));
+			setTimeout(() => proc.kill("SIGKILL"), KILL_GRACE_MS).unref();
 		});
 		proc.on("close", (code, signal) => finish(code, killedBy(signal)));
 		// A descendant that keeps the pipes open would hold `close` back. Give output a moment to drain, then go.

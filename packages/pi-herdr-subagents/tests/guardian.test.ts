@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
 import { type ChildProcess, execFileSync, spawn } from "node:child_process";
-import { existsSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { type Guard, type GuardTiming, guard, guardChild, guardFile, processStart, readGuard, releaseGuard, writeGuard } from "../guardian.ts";
+import { chargeOf, type Guard, type GuardTiming, guard, guardChild, guardFile, processStart, readGuard, releaseGuard, releaseStranded, writeGuard } from "../guardian.ts";
 import { anotherPi, bounded, fakeParent, goneParent, guardianPids, installFakeHosts, setEnv, tempDir, until, useFakePs, zombie } from "./support.ts";
 
 const appChild = { host: "app", name: "review", hostName: "review-1a2b3c", address: "t-review" } as const;
@@ -506,6 +506,24 @@ test("letting a child's guard go leaves the guard of a child that another Pi own
 	assert.deepEqual(hosts.calls(), [["hc", "kill", "t-review"], ["hc", "rm", "t-review"]]);
 });
 
+test("letting go of a stranded guard is for the incident the parent was told of: the guard of that incident goes, and one that another Pi wrote since stays", async (t) => {
+	setEnv(t, { PI_CODING_AGENT_DIR: tempDir(t, "herdr-subagents-agent-") });
+	const file = guardFile(appChild.hostName);
+	const dead = await goneParent(t);
+	const live = fakeParent(t);
+	const told = { ...appChild, owner: { pid: dead.pid }, guardian: { id: "first", pid: dead.pid }, gaveUp: { at: 1, warnings: [] } };
+	writeGuard(file, told);
+
+	releaseStranded(told);
+	assert.deepEqual(chargeOf(readGuard(file)), { who: "free" }, "the guard of the incident the parent was told of goes");
+
+	// Another Pi guards the child again, which is a new incident of the same host name.
+	const start = processStart(live.pid);
+	writeGuard(file, { ...appChild, owner: { pid: live.pid, start }, guardian: { id: "second", pid: live.pid, start } });
+	releaseStranded(told);
+	assert.deepEqual(chargeOf(readGuard(file)), { who: "other", pid: live.pid }, "its guard stays, and the child is that Pi's");
+});
+
 test("a guardian that cannot be started is a problem, not a guarded child: nothing is left that says one serves it, so a retry that can start one gets it", async (t) => {
 	setEnv(t, { PI_CODING_AGENT_DIR: tempDir(t, "herdr-subagents-agent-") });
 	const file = guardFile(appChild.hostName);
@@ -522,6 +540,18 @@ test("a guardian that cannot be started is a problem, not a guarded child: nothi
 	process.execPath = real;
 	assert.equal(guardChild(appChild, { guardMs: 60_000, giveUpMs: 60_000 }), undefined);
 	await until(() => guardianPids(file).length === 1);
+});
+
+test("a guard that cannot be written is a problem the caller is told, not an exception: nothing says a guardian serves the child", async (t) => {
+	const agent = tempDir(t, "herdr-subagents-agent-");
+	setEnv(t, { PI_CODING_AGENT_DIR: agent });
+	// Where the directory of the guards belongs there is a file, which not even root can write a guard in.
+	mkdirSync(join(agent, "subagents"), { recursive: true });
+	writeFileSync(join(agent, "subagents", ".guard"), "");
+
+	assert.match(guardChild(appChild, { guardMs: 60_000, giveUpMs: 60_000 }) ?? "", /its guard could not be written \(/);
+
+	assert.deepEqual(guardianPids(guardFile(appChild.hostName)), [], "no guardian was started");
 });
 
 test("a guardian of this Pi that is a zombie, which only waits to be collected, serves nothing: another one is started", async (t) => {

@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
+import { existsSync } from "node:fs";
+import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 
 import { type Harness, harness, hostNameOf, untilGuarded, untilUnguarded } from "./harness.ts";
-import { bounded, runScript, until } from "./support.ts";
+import { alive, bounded, runScript, until } from "./support.ts";
 
-type Mode = "clean" | "reload" | "switch" | "read" | "creating" | "stuck";
+type Mode = "clean" | "reload" | "switch" | "read" | "creating" | "stuck" | "signal";
 
 /** Run the parent harness as its own process and resolve once it is ready: its child started, or, for `creating`, being started. */
 async function startParent(t: TestContext, mode?: Mode) {
@@ -60,6 +62,29 @@ test("after a clean shutdown the guardian stands down: the parent's exit trigger
 	// The guardian ends on its own once the child is let go, and only then can it be said to have done nothing.
 	await untilUnguarded(h, hostNameOf(h.calls()));
 	assert.deepEqual(h.calls().slice(1), [["hc", "kill", "t-orphan"], ["hc", "rm", "t-orphan"]]);
+});
+
+test("a quit leaves no host wait behind that ignores the request to end: Pi exits before the kill that follows the request would come", async (t) => {
+	const h = harness(t, "app");
+	const ignored = join(h.tmp, "ignored");
+	h.hosts.respond("hc wait", { sleepMs: 120_000, ignoreTerm: ignored });
+	const { parent, exited } = await startParent(t, "signal");
+	// The monitor's wait runs, and ignores SIGTERM: nothing but a kill ends it, so a failed assertion must not leave it running.
+	await until(() => h.waitPids().length === 1);
+	const [wait] = h.waitPids();
+	t.after(() => {
+		try {
+			process.kill(wait, "SIGKILL");
+		} catch {
+			// It ended on its own.
+		}
+	});
+	await until(() => existsSync(ignored));
+
+	parent.kill("SIGTERM");
+	await bounded(exited);
+
+	await until(() => !alive(wait));
 });
 
 for (const host of ["app", "tui"] as const) {

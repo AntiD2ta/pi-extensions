@@ -11,7 +11,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { type ChildRef, hostOps } from "./host.ts";
 import { agentDir } from "./profiles.ts";
-import { clip, isRecord, isStringArray } from "./util.ts";
+import { clip, errorMessage, isRecord, isStringArray } from "./util.ts";
 
 /** How often a guardian looks at the Pi that owns its child, and how long it goes on trying to remove the child before it gives up. */
 export interface GuardTiming {
@@ -141,27 +141,31 @@ const ownerAlive = (owner: Owner) => lifeOf(owner) !== "gone";
  * with the name alone, and again as the host's ids become known. A guardian of this Pi that runs, or that cannot be told from
  * another process, is kept, and one that is gone is replaced, so that two never run for one child. A child that another Pi owns is
  * that Pi's: nothing here takes it, and the guard stays as it is. Returns undefined once a guardian of this Pi serves the child,
- * and otherwise why none does.
+ * and otherwise why none does, a guard that cannot be written included.
  */
 export function guardChild({ host, name, hostName, workspaceId, address, tabId, paneId }: ChildRef, timing: GuardTiming, abandoned = false): string | undefined {
 	const file = guardFile(hostName);
 	const held = readGuard(file);
 	if (held && !isMine(held.owner)) return `its guard names another Pi as its owner (pid ${held.owner.pid}), which keeps the child`;
 	const guard: Guard = { host, name, hostName, workspaceId, address, tabId, paneId, owner: me(), abandoned: abandoned || held?.abandoned, gaveUp: held?.gaveUp };
-	if (held?.guardian && lifeOf(held.guardian) !== "gone") {
-		writeGuard(file, { ...guard, guardian: held.guardian });
-		return undefined;
+	try {
+		if (held?.guardian && lifeOf(held.guardian) !== "gone") {
+			writeGuard(file, { ...guard, guardian: held.guardian });
+			return undefined;
+		}
+		const id = randomBytes(6).toString("hex");
+		writeGuard(file, { ...guard, guardian: { id } });
+		const pid = spawnGuardian(file, id, timing);
+		if (pid === undefined) {
+			// No guardian serves the file: it is put back as it was, so that nothing says one does.
+			if (held) writeGuard(file, held);
+			else rmSync(file, { force: true });
+			return "its guardian could not be started";
+		}
+		writeGuard(file, { ...guard, guardian: { id, pid, start: processStart(pid) } });
+	} catch (error) {
+		return `its guard could not be written (${errorMessage(error)})`;
 	}
-	const id = randomBytes(6).toString("hex");
-	writeGuard(file, { ...guard, guardian: { id } });
-	const pid = spawnGuardian(file, id, timing);
-	if (pid === undefined) {
-		// No guardian serves the file: it is put back as it was, so that nothing says one does.
-		if (held) writeGuard(file, held);
-		else rmSync(file, { force: true });
-		return "its guardian could not be started";
-	}
-	writeGuard(file, { ...guard, guardian: { id, pid, start: processStart(pid) } });
 }
 
 /** The child is removed, so its guardian has nothing left to do. Only the guard of this Pi goes: another Pi's is its own. */
@@ -207,8 +211,23 @@ export function chargeOf(guard: Guard | undefined): Charge {
 /** The children no guardian will remove, because it gave up or is gone with its owner: whoever owned them, they are told to the parent. */
 export const strandedGuards = (): Guard[] => allGuards().filter((guard) => chargeOf(guard).who === "stranded");
 
-/** The parent has been told of a stranded child, so its guard has nothing more to keep. Nothing serves it, whoever it names as its owner. */
-export const releaseStranded = (hostName: string) => rmSync(guardFile(hostName), { force: true });
+/**
+ * What the parent is told a stranded child by, and what its transcript acknowledges: the host name, which no other child ever has, and
+ * the guardian its guard names, which no other guard of that host name ever has. A child that is guarded again and strands again is a
+ * new incident, so an acknowledgement of the earlier one does not hide it, and does not let its guard go.
+ */
+export const incidentOf = ({ hostName, guardian }: Pick<Guard, "hostName" | "guardian">) => `${hostName}:${guardian?.id ?? ""}`;
+
+/**
+ * The parent has been told of a stranded child, so its guard has nothing more to keep. Nothing serves it, whoever it names as its
+ * owner. Only the incident it was told of goes: a Pi that guarded the child again since has written a guard of its own, which stays.
+ * The file is read again as it goes, as close to the removal as a file system allows without a lock.
+ */
+export function releaseStranded(told: Pick<Guard, "hostName" | "guardian">): void {
+	const file = guardFile(told.hostName);
+	const held = readGuard(file);
+	if (held && incidentOf(held) === incidentOf(told)) rmSync(file, { force: true });
+}
 
 /** Wait `ms`, looking at the file every `slice`, so a guardian that is replaced or released does not sleep it out. */
 async function pause(file: string, id: string, ms: number, slice: number): Promise<void> {

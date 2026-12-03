@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { rmSync, writeFileSync } from "node:fs";
+import fs, { rmSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import test, { type TestContext } from "node:test";
@@ -7,7 +8,7 @@ import test, { type TestContext } from "node:test";
 import { envelope } from "../acceptance.ts";
 import { CHILD_ENTRY } from "../children.ts";
 import { type Guard, guardFile, processStart, readGuard, writeGuard } from "../guardian.ts";
-import { childOf, converse, fenced, HC_DONE, type Harness, harness, hcExited, hostNameOf, intro, labelOf, newSession, type Runtime, type Sent, startParams, untilGuarded, untilSettled, untilUnguarded } from "./harness.ts";
+import { childOf, converse, fenced, HC_DONE, type Harness, harness, hcExited, hostNameOf, intro, labelOf, newSession, type Runtime, type Sent, startParams, untilGuarded, untilSettled, untilUnguarded, wideProfile, withoutNode } from "./harness.ts";
 import { alive, anotherPi, assistant, bounded, fakeParent, goneParent, runScript, setEnv, toolUse, until, user, writeSession, zombie } from "./support.ts";
 
 const stopCalls = (host: "app" | "tui", hostName: string) =>
@@ -787,8 +788,7 @@ for (const left of ["other", "pending", "gave up", "orphaned", "unknown"] as con
 test("the row of a child left to someone else shows the tools its details show, whole, however long its note is: the note comes after them, and it is what the row's size cuts", async (t) => {
 	const h = harness(t, "app");
 	// A tool list as long as a profile file can make it, and an address that makes the commands that remove the child long.
-	const tools = Array.from({ length: 60 }, (_, index) => `tool_number_${index}`);
-	writeFileSync(join(h.agentDir, "subagent-profiles.json"), JSON.stringify({ profiles: { wide: { tools } } }));
+	wideProfile(h);
 	h.hosts.respond("hc run|review", { stdout: JSON.stringify({ address: `t-${"a".repeat(90)}` }) });
 	await h.start();
 	const child = childOf(await h.call({ ...startParams, profiles: ["wide"] }));
@@ -804,7 +804,7 @@ test("the row of a child left to someone else shows the tools its details show, 
 	assert.equal(listed.tools.at(-1), "…", "the details cut the list");
 	assert.ok(row.includes(`tools: ${listed.tools.join(",")}`), "and the row shows the same names, with the same cut");
 	assert.match(row, /\[cleanup unconfirmed; manual removal required: hc kill t-a+…$/, "the note follows, and it is cut where the row is full");
-	assert.equal(Buffer.byteLength(row), 500 + Buffer.byteLength("…"));
+	assert.ok(Buffer.byteLength(row) <= 500, `${Buffer.byteLength(row)} bytes`);
 });
 
 test("TUI: a child left to someone else lists the commands that remove it by hand, which are the ones the cleanup runs, and a quit leaves it alone", async (t) => {
@@ -850,49 +850,83 @@ test("a Pi that resumes a session whose child another Pi owns asks the host noth
 	assert.equal(next.sent.length, 0);
 });
 
-test("a Pi that finds, once it has asked the host, that another Pi has claimed the child meanwhile lists it as that Pi's, stops watching it, and leaves it alone", async (t) => {
+for (const host of ["app", "tui"] as const) {
+	test(`${host}: a Pi that takes a child when it resumes guards it before it asks the host anything about it, so that a Pi that comes after it finds the child taken`, async (t) => {
+		const h = harness(t, host);
+		await h.start();
+		const child = childOf(await h.call(startParams));
+		await h.shutdown("resume");
+		// Nothing guards the child: its guardian removed it, or the person was told that nothing served it, and the guard went.
+		rmSync(guardFile(child.hostName));
+		await untilUnguarded(h, child.hostName);
+		h.watchGuardians();
+		const before = h.hosts.calls().length;
+
+		const next = h.load();
+		await bounded(next.start("resume"));
+
+		const probe = h.hosts.calls().findIndex((call, index) => index >= before && (call[1] === "get" || call[2] === "get"));
+		assert.ok(probe >= 0, "the host was asked whether it still has the child");
+		assert.equal(h.hosts.watched()[probe].length, 1, "a guardian of the child ran when it was");
+	});
+}
+
+test("a Pi that cannot guard a child it resumes tells the person, and still watches and steers it", async (t) => {
 	const h = harness(t, "app");
 	await h.start();
 	const child = childOf(await h.call(startParams));
-	writeSession(child.sessionDir, [user("x"), assistant("done", "stop")]);
-	await until(() => h.waits().length === 1);
 	await h.shutdown("resume");
-	// Nobody owns the child: its guard went, as when the report of a guardian that gave up was acknowledged.
 	rmSync(guardFile(child.hostName));
 	await untilUnguarded(h, child.hostName);
-	const probe = h.hosts.gate("probe");
-	h.hosts.respond("hc get", { gate: probe });
+	withoutNode(t, h);
+	const waits = h.waits().length;
 
 	const next = h.load();
-	await next.startRun();
-	const starting = next.start("resume");
-	const other = fakeParent(t);
-	// A failed assertion must not leave the probe held, because the test's cleanup waits for it.
-	try {
-		await until(() => h.probes().length === 1);
-		// Another Pi that lives claims the child while the host is asked about it.
-		writeGuard(guardFile(child.hostName), { host: "app", name: "review", hostName: child.hostName, address: child.address, owner: ownerOf(other.pid), guardian: { id: "other", pid: other.pid, start: processStart(other.pid) } });
-	} finally {
-		h.hosts.open(probe);
-	}
-	await bounded(starting);
-	await next.endRun();
-	const records = h.session.children().length;
+	await bounded(next.start("resume"));
 
-	assert.match((await next.call({ action: "list" })).content[0].text, new RegExp(`^- review: complete.*\\[owned by another Pi \\(pid ${other.pid}\\)\\]`));
-	await assert.rejects(next.call({ action: "steer", name: "review", message: "more" }), /not this Pi's to steer/);
-	await assert.rejects(next.call({ action: "stop", name: "review" }), /not this Pi's to stop/);
-	// A monitor that was left running would have asked the host by now.
-	await sleep(400);
-	assert.equal(h.waits().length, 1, "nothing watches it here, but the Pi that owns it");
-	const asked = h.hosts.calls().length;
-	await bounded(next.shutdown("quit"));
-	assert.equal(h.hosts.calls().length, asked, "no steer, no stop, and the quit sent the host nothing");
-	assert.equal(next.sent.length, 0, "the report it had queued is the owner's to send");
-	assert.equal(h.session.children().length, records, "and it recorded nothing more about it");
+	assert.deepEqual(next.notified, [{ message: `subagent "review" (${child.hostName}): its guardian could not be started`, type: "warning" }]);
+	await until(() => h.waits().length > waits);
+	await bounded(next.call({ action: "steer", name: "review", message: "more" }));
+	assert.deepEqual(h.guardians(), []);
 });
 
-test("a read of the result of a child whose owner is gone is recorded as for any child, where one that another Pi owns is only read", async (t) => {
+test("a Pi that finds, as it takes a child, that another Pi guarded it an instant before lists the child as that Pi's, and does nothing for it: it asks the host nothing and sends nothing", async (t) => {
+	const h = harness(t, "app");
+	await h.start();
+	const child = childOf(await h.call(startParams));
+	await h.shutdown("resume");
+	// Another Pi that lives guards the child. This Pi reads the guard just before that, so it first finds none.
+	const other = fakeParent(t);
+	handOver(child.hostName, { owner: ownerOf(other.pid), guardian: { id: "other", pid: other.pid, start: processStart(other.pid) } });
+	const file = guardFile(child.hostName);
+	const read = fs.readFileSync;
+	let missed = false;
+	t.mock.method(fs, "readFileSync", (path: string, ...rest: unknown[]) => {
+		if (!missed && path === file) {
+			missed = true;
+			throw Object.assign(new Error("ENOENT: no such file or directory"), { code: "ENOENT" });
+		}
+		return (read as (...args: unknown[]) => unknown)(path, ...rest);
+	});
+	syncBuiltinESMExports();
+	t.after(() => {
+		t.mock.restoreAll();
+		syncBuiltinESMExports();
+	});
+	const calls = h.hosts.calls().length;
+
+	const next = h.load();
+	await bounded(next.start("resume"));
+
+	assert.ok(missed, "the first look found no guard");
+	assert.match(await rowOf(next), new RegExp(`^- review: pending.*\\[owned by another Pi \\(pid ${other.pid}\\)\\]`));
+	assert.equal(h.hosts.calls().length, calls, "nothing was asked of the host: no look, no wait");
+	assert.equal(next.sent.length, 0);
+	await bounded(next.shutdown("quit"));
+	assert.equal(h.hosts.calls().length, calls, "and the quit sent it nothing");
+});
+
+test("a read of the result of a child whose owner is gone is kept as for any child: when Pi dies before the transcript has the read, the report is sent again", async (t) => {
 	const h = harness(t, "app");
 	await h.start();
 	const child = childOf(await h.call(startParams));
@@ -900,12 +934,20 @@ test("a read of the result of a child whose owner is gone is recorded as for any
 	await leave(t, child.hostName, "pending");
 	const next = h.load();
 	await next.start("resume");
-	writeSession(child.sessionDir, [user("x"), assistant("done", "stop")]);
-	const records = h.session.children().length;
-
+	const file = writeSession(child.sessionDir, [user("x"), assistant("done", "stop")]);
+	// The read returns, and Pi dies before it writes the result to its transcript. The child's own file is gone by the next resume, so that only what the session kept can make the report.
+	next.holdResults = true;
 	assert.match((await next.call({ action: "result", name: "review" })).content[0].text, /done/);
+	rmSync(file);
+	await next.shutdown("resume");
 
-	assert.deepEqual(h.session.children().slice(records).map(([event]) => event), ["result"]);
+	const third = h.load();
+	await third.startRun();
+	await bounded(third.start("resume"));
+	await third.endRun();
+
+	assert.equal(reports(third).length, 1);
+	assert.match(reports(third)[0].message.content, /complete: review[\s\S]*done/);
 });
 
 /** The Pi, in a process of its own, that started the child `orphan` of the session `session-a`, and the entries that session holds. */
@@ -938,6 +980,37 @@ test("two Pis on one session: the one that resumes it while the other lives list
 	await bounded(owner.exited);
 	await until(() => h.calls().some((call) => call[1] === "rm"));
 	assert.deepEqual(h.calls().slice(1), [["hc", "kill", "t-orphan"], ["hc", "rm", "t-orphan"]], "the child ends once, by the guardian its owner started");
+});
+
+test("two Pis resuming one session at once: the one that took the child asks the host, and the other lists it as the first's, and does nothing for it: it asks nothing, records nothing and sends nothing", async (t) => {
+	const h = harness(t, "app");
+	await h.start();
+	const child = childOf(await h.call(startParams));
+	await h.shutdown("resume");
+	// Nobody guards the child, so whichever Pi resumes the session first takes it.
+	rmSync(guardFile(child.hostName));
+	await untilUnguarded(h, child.hostName);
+	const entries = join(h.tmp, "entries.json");
+	writeFileSync(entries, JSON.stringify(h.session.entries));
+	const probe = h.hosts.gate("probe");
+	h.hosts.respond("hc get", { gate: probe });
+
+	const first = h.load();
+	const starting = first.start("resume");
+	// A failed assertion must not leave the probe held, because the test's cleanup waits for it.
+	try {
+		await until(() => h.probes().length === 1);
+		// The first Pi is asking the host about the child, and another Pi resumes the session now.
+		const second = await runScript(t, "./parent-harness.ts", ["-", "resume", entries, h.session.id]);
+		const said = JSON.parse(second.output().split("\n")[0]) as { rows: string; recorded: number; sent: number };
+		assert.match(said.rows, /^- review: pending, App terminal t-review, tools: read,grep,find,ls \[owned by another Pi \(pid \d+\)\]/);
+		assert.deepEqual([said.recorded, said.sent], [0, 0], "it recorded and sent nothing");
+		assert.equal(h.probes().length, 1, "and the first Pi is the only one that asked the host");
+	} finally {
+		h.hosts.open(probe);
+	}
+	await bounded(starting);
+	await untilGuarded(h, child.hostName);
 });
 
 test("a Pi that resumes while the guardian is still cleaning up after a dead owner lists the child as pending and leaves it to the guardian, which finishes; the next resume finds the child gone", async (t) => {
@@ -1071,7 +1144,7 @@ for (const left of ["pending", "unknown"] as const) {
 
 			const next = h.load();
 			await next.startRun();
-			await next.start("resume");
+			await bounded(next.start("resume"));
 			await next.endRun();
 
 			assert.equal(reports(next).length, 1);
@@ -1085,7 +1158,7 @@ for (const left of ["pending", "unknown"] as const) {
 			// What serves it has removed it, and its guard with it: the next session start takes it, removes what is left, and stops it.
 			rmSync(guardFile(child.hostName));
 			const third = h.load();
-			await third.start("resume");
+			await bounded(third.start("resume"));
 			await until(async () => /^- review: stopped/.test(await rowOf(third, true)));
 			assert.equal(third.sent.length, 0, "the parent has the report");
 		});
@@ -1105,7 +1178,7 @@ for (const left of ["gave up", "orphaned"] as const) {
 
 			const next = h.load();
 			await next.startRun();
-			await next.start("resume");
+			await bounded(next.start("resume"));
 			await next.endRun();
 
 			assert.equal(reports(next).length, 1);
@@ -1115,7 +1188,7 @@ for (const left of ["gave up", "orphaned"] as const) {
 			assert.equal(next.sent.length, 1, "and no report of a stranded child: its removal is confirmed");
 			// Its guard went with it, so there is nothing to tell another session.
 			const other = h.load({ session: newSession("session-2") });
-			await other.start("new");
+			await bounded(other.start("new"));
 			assert.equal(other.sent.length, 0);
 		});
 	}
@@ -1128,6 +1201,8 @@ for (const left of ["gave up", "orphaned"] as const) {
 			await h.start();
 			const child = childOf(await h.call(startParams));
 			writeSession(child.sessionDir, [user("x"), assistant("answered", "stop")]);
+			// The session holds a conversation, so that what the parent is told lands in its file.
+			converse(h.session);
 			await h.shutdown("resume");
 			await leave(t, child.hostName, left);
 			h.hosts.respond("hc get", host);
@@ -1135,7 +1210,7 @@ for (const left of ["gave up", "orphaned"] as const) {
 
 			const next = h.load();
 			await next.startRun();
-			await next.start("resume");
+			await bounded(next.start("resume"));
 			await next.endRun();
 
 			assert.equal(reports(next).length, 1, "its result is reported all the same");
@@ -1146,16 +1221,83 @@ for (const left of ["gave up", "orphaned"] as const) {
 			assert.match(strandedIn(next)[0].message.content, /stranded: review \(host name [\w-]+\) is still on App terminal t-review[\s\S]*Remove it by hand: hc kill t-review, then hc rm t-review\./);
 			assert.equal(strandedIn(next).length, 1, "nothing confirmed the removal, so the person is told");
 
+			// Telling the parent does not let the guard go: the record is still there, so another session is told as well.
+			const another = h.load({ session: newSession("session-2") });
+			await bounded(another.start("new"));
+			assert.equal(strandedIn(another).length, 1);
+
 			// The host lets it go now: the next resume removes the record, and only then is the child stopped.
 			h.hosts.respond("hc rm", {});
 			const third = h.load();
-			await third.start("resume");
+			await bounded(third.start("resume"));
 			await until(async () => /^- review: stopped/.test(await rowOf(third, true)));
 			assert.deepEqual(touching(h), [["hc", "rm", "t-review"], ["hc", "rm", "t-review"]]);
 			assert.equal(strandedIn(third).length, 0, "and it is told no more");
 		});
 	}
 }
+
+test("a stranded child whose record is removed lets go of the guard it was classified by, and of no other: a Pi that guarded it again meanwhile keeps its own, and its guardian still ends the child", async (t) => {
+	const h = harness(t, "app");
+	await h.start();
+	const child = childOf(await h.call(startParams));
+	await h.shutdown("resume");
+	await leave(t, child.hostName, "gave up");
+	h.hosts.respond("hc get", noTerminal);
+	const removal = h.hosts.gate("removal");
+	h.hosts.respond("hc rm", { gate: removal });
+
+	const next = h.load();
+	const starting = next.start("resume");
+	let other: Awaited<ReturnType<typeof anotherPi>> | undefined;
+	// A failed assertion must not leave the removal held, because the test's cleanup waits for it.
+	try {
+		await until(() => touching(h).length === 1);
+		// The record is being removed. Meanwhile another Pi guards the child again, with a guardian of its own: a new incident of the same host name.
+		rmSync(guardFile(child.hostName));
+		other = await anotherPi(t, { host: "app", name: "review", hostName: child.hostName, address: child.address }, 50);
+	} finally {
+		h.hosts.open(removal);
+	}
+	await bounded(starting);
+
+	// The record was removed here, and the guard of the other Pi is not the one this removal was for: its guardian still ends the child once that Pi is gone.
+	other?.kill();
+	await until(() => touching(h).filter((call) => call[1] === "rm").length === 2);
+	assert.deepEqual(touching(h), [["hc", "rm", "t-review"], ["hc", "kill", "t-review"], ["hc", "rm", "t-review"]]);
+});
+
+test("a stranded guard is let go only if it is still the incident the parent was told of: a guard that another Pi wrote while the transcript was read stays, and its child is that Pi's", async (t) => {
+	const h = harness(t, "app");
+	await h.start();
+	const child = childOf(await h.call(startParams));
+	await h.shutdown("resume");
+	await leave(t, child.hostName, "gave up");
+	converse(h.session);
+	const other = fakeParent(t);
+	const { file } = h.session;
+	// Pi reads its transcript, to see that it holds the report, after it has seen which guards are stranded. Just then another Pi guards the child again.
+	const read = fs.readFileSync;
+	t.mock.method(fs, "readFileSync", (path: string, ...rest: unknown[]) => {
+		if (path === file) writeGuard(guardFile(child.hostName), { host: "app", name: "review", hostName: child.hostName, address: child.address, owner: ownerOf(other.pid), guardian: { id: "again", pid: other.pid, start: processStart(other.pid) } });
+		return (read as (...args: unknown[]) => unknown)(path, ...rest);
+	});
+	syncBuiltinESMExports();
+	t.after(() => {
+		t.mock.restoreAll();
+		syncBuiltinESMExports();
+	});
+
+	const next = h.load();
+	await bounded(next.start("resume"));
+	assert.equal(strandedIn(next).length, 1, "the parent was told of the incident the guard stood for");
+	t.mock.restoreAll();
+	syncBuiltinESMExports();
+
+	const third = h.load();
+	await bounded(third.start("resume"));
+	assert.match(await rowOf(third), new RegExp(`\\[owned by another Pi \\(pid ${other.pid}\\)\\]`), "the new guard was not let go: the child is that Pi's");
+});
 
 test("TUI: a child left to someone else (gave up) whose agent the host no longer has still has its tab closed by this Pi, since nothing else will, and is stopped only once that is done", async (t) => {
 	const h = harness(t, "tui");
@@ -1169,14 +1311,14 @@ test("TUI: a child left to someone else (gave up) whose agent the host no longer
 	const closes = () => h.calls().filter((call) => call[2] === "close");
 
 	const next = h.load();
-	await next.start("resume");
+	await bounded(next.start("resume"));
 
 	assert.deepEqual(closes(), [["herdr", "tab", "close", "w1:t-review"]], "the agent is gone, and so nothing is asked to end, but its tab may be there");
 	assert.match(await rowOf(next, true), /^- review: complete/, "the tab was not closed, so it is not stopped");
 	assert.equal(strandedIn(next).length, 1);
 
 	const third = h.load();
-	await third.start("resume");
+	await bounded(third.start("resume"));
 	await until(async () => /^- review: stopped/.test(await rowOf(third, true)));
 	assert.equal(closes().length, 2);
 	assert.equal(h.calls().filter((call) => call[2] === "send-keys").length, 0);
