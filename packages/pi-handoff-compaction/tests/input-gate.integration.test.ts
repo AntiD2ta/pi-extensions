@@ -25,6 +25,8 @@ function handoffDocument() {
 	return requiredHandoffHeadings.map((heading) => `## ${heading}\n\ncontent`).join("\n\n");
 }
 
+const reloadFailure = "Handoff compaction failed before context replacement: the session was reloaded. The conversation was not compacted.";
+
 function messageText(content: unknown) {
 	if (typeof content === "string") return content;
 	if (!Array.isArray(content)) return "";
@@ -62,8 +64,14 @@ for (const [mode, source] of [
 		let resolveHandoff: ((message: ReturnType<typeof fauxAssistantMessage>) => void) | undefined;
 		let resolveHandoffStarted: (() => void) | undefined;
 		let resolveContinuationStarted: (() => void) | undefined;
+		let resolveSettlementHeld: (() => void) | undefined;
+		let releaseSettlement: (() => void) | undefined;
+		let holdNextSettlement = false;
 		const handoffStarted = new Promise<void>((resolve) => { resolveHandoffStarted = resolve; });
 		const continuationStarted = new Promise<void>((resolve) => { resolveContinuationStarted = resolve; });
+		const settlementHeld = new Promise<void>((resolve) => { resolveSettlementHeld = resolve; });
+		const settlementRelease = new Promise<void>((resolve) => { releaseSettlement = resolve; });
+		let promptAfterReload: string | undefined;
 		const pendingHandoff = new Promise<ReturnType<typeof fauxAssistantMessage>>((resolve) => { resolveHandoff = resolve; });
 		faux.setResponses([
 			(context) => {
@@ -79,7 +87,12 @@ for (const [mode, source] of [
 				resolveContinuationStarted?.();
 				return fauxAssistantMessage("Continuation complete.");
 			},
-			() => new Promise(() => {}),
+			// The second handoff turn ends without a write. The test holds its settlement and reloads there.
+			fauxAssistantMessage("Second handoff turn ended."),
+			(context) => {
+				promptAfterReload = messageText(context.messages.at(-1)?.content);
+				return fauxAssistantMessage("Prompt after reload handled.");
+			},
 		]);
 		const settingsManager = SettingsManager.inMemory({ compaction: { enabled: false, keepRecentTokens: 1 } }, { projectTrusted: false });
 		const modelRuntime = await ModelRuntime.create({
@@ -93,7 +106,16 @@ for (const [mode, source] of [
 			agentDir,
 			settingsManager,
 			extensionFactories: [
-				(pi) => { pi.registerProvider(faux.provider); },
+				(pi) => {
+					pi.registerProvider(faux.provider);
+					// Registered before the handoff extension, so its handler runs first.
+					pi.on("agent_settled", async () => {
+						if (!holdNextSettlement) return;
+						holdNextSettlement = false;
+						resolveSettlementHeld?.();
+						await settlementRelease;
+					});
+				},
 				handoffExtension,
 			],
 			noSkills: true,
@@ -119,14 +141,14 @@ for (const [mode, source] of [
 		});
 		t.after(() => session.dispose());
 
-		const notifications: Array<{ message: string; type?: string }> = [];
-		const errors: string[] = [];
+		// What the user sees: notifications in tui and rpc, stderr lines in json and print.
+		const shown: Array<{ message: string; type?: string }> = [];
 		const uiContext = {
-			notify(message: string, type?: string) { notifications.push({ message, type }); },
+			notify(message: string, type?: string) { shown.push({ message, type }); },
 		} as unknown as ExtensionUIContext;
 		if (mode === "json" || mode === "print") {
 			const originalError = console.error;
-			console.error = (message: unknown) => { errors.push(String(message)); };
+			console.error = (line: unknown) => { shown.push({ message: String(line), type: "error" }); };
 			t.after(() => { console.error = originalError; });
 		}
 		await session.bindExtensions({
@@ -142,8 +164,7 @@ for (const [mode, source] of [
 			false,
 		);
 		const message = "Handoff compaction is in progress. Wait for the continuation prompt to finish.";
-		if (mode === "tui" || mode === "rpc") assert.deepEqual(notifications, [{ message, type: "error" }]);
-		else assert.deepEqual(errors, [message]);
+		assert.deepEqual(shown, [{ message, type: "error" }]);
 
 		assert.ok(resolveHandoff);
 		assert.ok(handoffPath);
@@ -166,16 +187,109 @@ for (const [mode, source] of [
 		assert.doesNotMatch(compactedContext, /Earlier request/);
 		rmSync(handoffPath, { force: true });
 
+		// Reload while the second handoff is pending. Pi 1.5.1 and later refuse to reload while a response runs, but it
+		// has ended when `agent_settled` handlers run, which is where Pi's docs reload from. Hold one there and reload.
+		holdNextSettlement = true;
 		await assert.rejects(session.compact(), /Compaction cancelled/);
+		await settlementHeld;
 		await session.reload();
-		assert.equal(
-			manager.getEntries().some((entry) => (
-				entry.type === "custom"
-				&& entry.customType === "handoff-compaction-failure"
-				&& entry.data.reason === "the session was reloaded"
-			)),
-			true,
-		);
+		const assertShown = () => assert.deepEqual(shown, [{ message, type: "error" }, { message: reloadFailure, type: "error" }]);
+		assertShown();
+
+		// Pi defers prompts until its `agent_settled` handlers finish, so let the held one finish first.
+		const settled = new Promise<void>((resolve) => {
+			const unsubscribe = session.subscribe((event) => {
+				if (event.type !== "agent_settled") return;
+				unsubscribe();
+				resolve();
+			});
+		});
+		releaseSettlement?.();
+		await settled;
+		await session.prompt("Prompt after reload", { source });
+		assert.equal(promptAfterReload, "Prompt after reload");
+		assert.equal(messageText(session.messages.at(-1)?.content), "Prompt after reload handled.");
+		assertShown();
+	});
+}
+
+// The case above reloads once the handoff turn's response has ended, the last point Pi 1.5.1 and later allow. Before
+// 1.5.1 a reload also ran while the response was still streaming ("SDK and RPC reloads replacing extensions while a
+// response was running", fixed in #9222), which this case covers. Later releases refuse the reload, so there is
+// nothing to report and the case is skipped.
+for (const mode of ["tui", "print"] as const) {
+	test(`reloading while the handoff turn is still responding reports the failure in ${mode} mode`, async (t) => {
+		const root = mkdtempSync(join(tmpdir(), "pi-handoff-reload-"));
+		const agentDir = join(root, "agent");
+		mkdirSync(agentDir, { recursive: true });
+		t.after(() => rmSync(root, { recursive: true, force: true }));
+
+		const faux = fauxProvider({ provider: `pi-handoff-reload-${mode}`, models: [{ id: "test-model" }] });
+		let resolveHandoffStarted: (() => void) | undefined;
+		const handoffStarted = new Promise<void>((resolve) => { resolveHandoffStarted = resolve; });
+		faux.setResponses([
+			() => {
+				resolveHandoffStarted?.();
+				return new Promise(() => {});
+			},
+		]);
+		const settingsManager = SettingsManager.inMemory({ compaction: { enabled: false, keepRecentTokens: 1 } });
+		const modelRuntime = await ModelRuntime.create({
+			authPath: join(agentDir, "auth.json"),
+			modelsPath: null,
+			modelsStorePath: join(agentDir, "models-store.json"),
+			refreshOnCreate: false,
+		});
+		const resourceLoader = new DefaultResourceLoader({
+			cwd: root,
+			agentDir,
+			settingsManager,
+			extensionFactories: [(pi) => { pi.registerProvider(faux.provider); }, handoffExtension],
+			noSkills: true,
+			noPromptTemplates: true,
+			noThemes: true,
+			noContextFiles: true,
+		});
+		await resourceLoader.reload();
+
+		const manager = SessionManager.inMemory(root);
+		manager.appendMessage({ role: "user", content: "Earlier request", timestamp: Date.now() });
+		manager.appendMessage(fauxAssistantMessage("Earlier response"));
+		manager.appendMessage({ role: "user", content: "Latest request", timestamp: Date.now() });
+		const { session } = await createAgentSession({
+			cwd: root,
+			agentDir,
+			model: faux.getModel(),
+			modelRuntime,
+			resourceLoader,
+			settingsManager,
+			sessionManager: manager,
+			tools: ["write"],
+		});
+		t.after(() => session.dispose());
+
+		const shown: Array<{ message: string; type?: string }> = [];
+		const uiContext = {
+			notify(message: string, type?: string) { shown.push({ message, type }); },
+		} as unknown as ExtensionUIContext;
+		if (mode === "print") {
+			const originalError = console.error;
+			console.error = (line: unknown) => { shown.push({ message: String(line), type: "error" }); };
+			t.after(() => { console.error = originalError; });
+		}
+		await session.bindExtensions({ mode, ...(mode === "tui" ? { uiContext } : {}) });
+		await assert.rejects(session.compact(), /Compaction cancelled/);
+		await handoffStarted;
+
+		const reloaded = await session.reload().then(() => true, (error: unknown) => {
+			assert.match(String(error), /Wait for the current response to finish before reloading\./);
+			return false;
+		});
+		if (!reloaded) {
+			t.skip("Pi 1.5.1 and later refuse to reload while a response is running");
+			return;
+		}
+		assert.deepEqual(shown, [{ message: reloadFailure, type: "error" }]);
 	});
 }
 

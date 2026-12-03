@@ -112,10 +112,11 @@ async function readOnlySession(t: TestContext, options: { agentReplies: FauxResp
 	return { root, manager, session, notifications, reasons, turnEndTokens, unusedReplies: script.unusedReplies };
 }
 
-// About 9,700 tokens once read, enough to pass the extension's own 9,000-token trigger.
+// About 9,500 tokens once read, enough to pass the extension's own 9,000-token trigger. The estimate includes
+// Pi's system prompt, which changes between releases: Pi 1.5.0 shortened it by about 770 tokens.
 function writeLargeFile(root: string) {
 	const path = join(root, "large.txt");
-	writeFileSync(path, Array.from({ length: 300 }, (_, index) => `line ${index} ${"y".repeat(100)}`).join("\n"));
+	writeFileSync(path, Array.from({ length: 320 }, (_, index) => `line ${index} ${"y".repeat(100)}`).join("\n"));
 	return path;
 }
 

@@ -147,7 +147,8 @@ class CollapsibleText implements Component {
     this.footerText = new Text(`${ellipsis}\n${expandHint}`, 0, 0);
   }
 
-  render(width: number): string[] {
+  // No return type, so it matches `Component.render` on every Pi: `string[]` before Pi 1.6.0, `readonly string[]` after.
+  render(width: number) {
     if (this.expanded) {
       return this.fullText.render(width);
     }

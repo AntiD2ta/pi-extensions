@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
-import { Box, type Component } from "@earendil-works/pi-tui";
 import { renderEditDiffResult } from "../src/diff-renderer.ts";
 import type { ToolDisplayConfig } from "../src/types.ts";
+import { renderInsideToolBox } from "./render-inside-tool-box.ts";
 
 const theme = {
 	fg: (_color: string, text: string): string => text,
@@ -18,12 +18,6 @@ const diffConfig = {
 	diffIndicatorMode: "bars" as const,
 	expandedPreviewMaxLines: 32,
 };
-
-function renderInsideToolBox(component: Component, width: number): string[] {
-	const box = new Box(1, 1);
-	box.addChild(component);
-	return box.render(width);
-}
 
 function buildLargeUnifiedDiff(changeCount: number): string {
 	const lines = [

@@ -107,6 +107,27 @@ test("native user message final output cache does not return stale output after 
   assert.equal(second.some((line) => line.includes("first message")), false, "changed message should not reuse stale boxed output");
 });
 
+test("native user message final output cache does not return stale output after the markdown options change", () => {
+  const markdownTheme = {};
+  const instance = markdownUserMessageInstance("Hello", markdownTheme);
+  const prototype: PatchableUserMessagePrototype = {
+    render() {
+      throw new Error("markdown child should provide body lines without falling back to original render");
+    },
+  };
+
+  patchNativeUserMessagePrototype(prototype, () => undefined, () => true);
+
+  instance.children = [{ text: "Hello", theme: markdownTheme, options: { transform: (markdown: string) => markdown.toUpperCase() } }];
+  const first = prototype.render.call(instance, 48);
+  instance.children = [{ text: "Hello", theme: markdownTheme, options: { transform: (markdown: string) => `${markdown}!` } }];
+  const second = prototype.render.call(instance, 48);
+
+  assert.ok(first.some((line) => line.includes("HELLO")), "first render should apply the first transform");
+  assert.ok(second.some((line) => line.includes("Hello!")), "second render should apply the changed transform");
+  assert.equal(second.some((line) => line.includes("HELLO")), false, "changed options should not reuse stale boxed output");
+});
+
 test("native user message final output cache invalidates when the enabled state changes", () => {
   let enabled = true;
   const originalLines = ["disabled native fallback"];
@@ -127,6 +148,27 @@ test("native user message final output cache invalidates when the enabled state 
   assert.equal(enabledRenderAgain, enabledRender, "same width/theme/enabled state should hit final output cache");
   assert.equal(disabledRender, originalLines, "disabled native rendering must bypass any previously cached boxed output");
   assert.notEqual(disabledRender, enabledRender, "enabled-state change should invalidate final output cache");
+});
+
+test("native user message invalidation redraws a body that the original render now draws differently", () => {
+  let body = "before the change";
+  const prototype: PatchableUserMessagePrototype = {
+    render() {
+      return [body];
+    },
+    invalidate() {},
+  };
+  const instance = {};
+
+  patchNativeUserMessagePrototype(prototype, () => undefined, () => true);
+
+  assert.ok(prototype.render.call(instance, 52).some((line) => line.includes("before the change")));
+  body = "after the change";
+  prototype.invalidate?.call(instance);
+
+  const redrawn = prototype.render.call(instance, 52);
+  assert.ok(redrawn.some((line) => line.includes("after the change")), "invalidation should drop the cached body lines");
+  assert.equal(redrawn.some((line) => line.includes("before the change")), false);
 });
 
 test("native user message skips custom boxing for markdown text over the character threshold", () => {

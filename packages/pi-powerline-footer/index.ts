@@ -1999,6 +1999,8 @@ export default function powerlineFooter(pi: ExtensionAPI) {
 
   // Generate themed working message before agent starts (has access to user's prompt)
   pi.on("before_agent_start", async (event, ctx) => {
+    // Pi 1.2.0 and later also start runs from custom messages, which carry no prompt.
+    if (!("prompt" in event)) return;
     finishPendingQueueDelivery(event.prompt, ctx);
     lastUserPrompt = event.prompt;
     if (ctx.hasUI) {

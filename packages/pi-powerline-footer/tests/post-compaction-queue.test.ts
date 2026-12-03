@@ -222,6 +222,16 @@ test("new compaction cancellation and session replacement retire pending readine
   assert.equal(h.store.get(h.item.id)?.status, "queued");
 });
 
+// Pi 1.2.0 and later also fire before_agent_start for runs that a custom message starts, and those carry no prompt.
+test("a run started by a custom message leaves queued items alone", async (t) => {
+  const h = await readinessHarness(t);
+  await h.emit("before_agent_start", {
+    messageType: "custom",
+    message: { customType: "mcp-ui", content: "UI message", display: false },
+  });
+  assert.equal(h.store.get(h.item.id)?.status, "queued");
+});
+
 test("reload -> editor /compact -> captured prompt starts after delayed manual completion without agent_settled", { skip: !sdkPath, timeout: 10000 }, async (t) => {
   const sdk = await import(pathToFileURL(sdkPath!).href);
   const { KeybindingsManager } = await import(codingAgentModuleUrl("core/keybindings.js"));

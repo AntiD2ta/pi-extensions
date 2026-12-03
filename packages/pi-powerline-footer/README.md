@@ -45,7 +45,7 @@ Install this extension through the [monorepo README](../../README.md#installatio
 
 This is a supported shipped extension with its own release line. Under ADR-0005, it owns the footer and queue; `pi-visual-profile` owns non-footer presentation. Package filters can load either extension alone or both together.
 
-The declared Pi peer range is `>=0.81.0`. This workspace develops against the root `@earendil-works/pi-*` devDependencies. Change the peer ranges only with those root devDependencies.
+The declared Pi peer range is `>=0.81.0 <1.8.0`. Its tests and typecheck run on Pi 1.7.0, which the root `@earendil-works/pi-*` devDependencies pin. Change the peer ranges only with those root devDependencies.
 
 The optional subscription-usage segment feature-detects the AntiD2ta fork's `ModelRegistry.getUsageReport` method. Public Pi and older fork builds load with that segment hidden.
 

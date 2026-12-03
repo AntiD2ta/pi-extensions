@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { visibleWidth } from "@earendil-works/pi-tui";
+import { stripTerminalSequences, visibleWidth } from "@earendil-works/pi-tui";
 import {
   countWriteContentLines,
   getWriteContentSizeBytes,
@@ -274,7 +274,7 @@ test("native user message renderer inserts one blank spacer line before the box"
   const rendered = prototype.render(24);
 
   assert.equal(rendered[0], "");
-  assert.match(rendered[1] ?? "", /^╭/);
+  assert.match(stripTerminalSequences(rendered[1] ?? ""), /^╭/);
 });
 
 test("native user message renderer wraps body at the padded content width", () => {
@@ -296,9 +296,10 @@ test("native user message renderer wraps body at the padded content width", () =
   patchNativeUserMessagePrototype(prototype, () => undefined, () => true);
 
   const rendered = prototype.render(totalWidth);
-  const borderedRows = rendered.filter((line) =>
-    line.startsWith("│") || line.startsWith("╭") || line.startsWith("╰"),
-  );
+  const borderedRows = rendered.filter((line) => {
+    const row = stripTerminalSequences(line);
+    return row.startsWith("│") || row.startsWith("╭") || row.startsWith("╰");
+  });
 
   assert.equal(requestedWidths[0], contentWidth);
   assert.ok(

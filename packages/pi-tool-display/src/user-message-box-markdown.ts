@@ -4,6 +4,7 @@ interface MarkdownLike {
   text?: unknown;
   theme?: unknown;
   defaultTextStyle?: unknown;
+  options?: unknown;
 }
 
 interface UserMessageLike {
@@ -14,6 +15,7 @@ export interface UserMessageMarkdownState {
   text: string;
   theme: unknown;
   defaultTextStyle?: Record<string, unknown>;
+  options?: Record<string, unknown>;
 }
 
 function sanitizeDefaultTextStyle(value: unknown): Record<string, unknown> | undefined {
@@ -60,5 +62,6 @@ export function extractUserMessageMarkdownState(
     text: markdownChild.text,
     theme: markdownChild.theme,
     defaultTextStyle: sanitizeDefaultTextStyle(markdownChild.defaultTextStyle),
+    options: isRecord(markdownChild.options) ? markdownChild.options : undefined,
   };
 }
