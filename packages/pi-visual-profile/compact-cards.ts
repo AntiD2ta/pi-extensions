@@ -258,7 +258,7 @@ function mutationHeader(toolName: string, args: Args, context: RenderContext, st
  * Counts from pi-tool-display's summary rows, or from Pi's edit diff when another renderer drew it.
  * ponytail: pi-tool-display exposes counts only in rendered text; read details if it ever adds them.
  */
-function readMutation(rendered: string[], details: unknown): CardState["compactMutation"] {
+function readMutation(rendered: readonly string[], details: unknown): CardState["compactMutation"] {
 	let mutation: CardState["compactMutation"];
 	for (const line of rendered) {
 		const match = MUTATION_SUMMARY.exec(stripTerminalSequences(line));

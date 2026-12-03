@@ -16,8 +16,8 @@ const packageJson = JSON.parse(readFileSync(join(repoRoot, "package.json"), "utf
 };
 
 const hostPeerPackages = {
-  "@earendil-works/pi-ai": { peer: ">=0.84.1 <1.1.0", dev: "1.0.0" },
-  "@earendil-works/pi-tui": { peer: "*", dev: "1.0.0" },
+  "@earendil-works/pi-ai": { peer: ">=0.84.1 <1.8.0", dev: "1.7.0" },
+  "@earendil-works/pi-tui": { peer: "<1.8.0", dev: "1.7.0" },
   "typebox": { peer: "*", dev: "1.3.3" },
 };
 

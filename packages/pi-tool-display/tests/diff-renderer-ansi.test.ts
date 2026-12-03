@@ -1,19 +1,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { Box, type Component } from "@earendil-works/pi-tui";
 import { renderEditDiffResult } from "../src/diff-renderer.ts";
 import type { ToolDisplayConfig } from "../src/types.ts";
-
-function renderRawInsideToolBox(component: Component, width: number): string[] {
-	const box = new Box(1, 1);
-	box.addChild(component);
-	return box.render(width);
-}
+import { renderInsideToolBox } from "./render-inside-tool-box.ts";
 
 function renderAddedLineWithTheme(theme: {
 	fg(color: string, text: string): string;
 	bold(text: string): string;
-}): string[] {
+}): readonly string[] {
 	const component = renderEditDiffResult(
 		{
 			diff: "--- a/demo.ts\n+++ b/demo.ts\n@@ -0,0 +1 @@\n+const answer = 42;\n",
@@ -30,7 +24,7 @@ function renderAddedLineWithTheme(theme: {
 		"",
 	);
 
-	return renderRawInsideToolBox(component, 80);
+	return renderInsideToolBox(component, 80);
 }
 
 test("rgb foreground sequences with component value 49 do not trigger background reset restoration", () => {
