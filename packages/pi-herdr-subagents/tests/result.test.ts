@@ -13,19 +13,27 @@ async function started(t: TestContext, host: "app" | "tui") {
 }
 
 test("result reads the final reply from the session file, without waiting on the host", async (t) => {
-	const { h, child } = await started(t, "app");
-	// The host holds the monitor's wait, and never answers it in this test: whatever result does, it does without the host.
-	await until(() => h.waits().length === 1);
-	const asked = h.hosts.calls();
-	writeSession(child.sessionDir, [user("Review src/x.ts"), toolUse(), assistant("No findings.", "stop")]);
-	// A read that waited for the host would never end, so the wait for it is bounded.
-	const result = await bounded(h.call({ action: "result", name: "review" }));
-	assert.equal(result.content[0].text, `complete: ${labelOf(child)}\n${fenced("review", "No findings.")}`);
-	assert.equal(result.details.action, "result");
-	assert.equal(result.details.verdict?.status, "complete");
-	assert.equal(childOf(result).status, "complete");
-	assert.notEqual(result.isError, true);
-	assert.deepEqual(h.hosts.calls(), asked, "result asked the host nothing, and so waited for nothing it said");
+	const h = harness(t, "app");
+	// The host holds the monitor's wait, and never answers it while the test looks: whatever result does, it does without the host.
+	// The wait is let go at the end, so that a read that waited for it fails the test and still lets the teardown finish.
+	const hold = h.hosts.gate("wait");
+	h.hosts.respond("hc wait", { gate: hold });
+	const child = childOf(await h.call(startParams));
+	try {
+		await until(() => h.waits().length === 1);
+		const asked = h.hosts.calls();
+		writeSession(child.sessionDir, [user("Review src/x.ts"), toolUse(), assistant("No findings.", "stop")]);
+		// A read that waited for the host would never end, so the wait for it is bounded.
+		const result = await bounded(h.call({ action: "result", name: "review" }));
+		assert.equal(result.content[0].text, `complete: ${labelOf(child)}\n${fenced("review", "No findings.")}`);
+		assert.equal(result.details.action, "result");
+		assert.equal(result.details.verdict?.status, "complete");
+		assert.equal(childOf(result).status, "complete");
+		assert.notEqual(result.isError, true);
+		assert.deepEqual(h.hosts.calls(), asked, "result asked the host nothing, and so waited for nothing it said");
+	} finally {
+		h.hosts.open(hold);
+	}
 });
 
 test("result on a child that is still working says so and tells the parent not to poll", async (t) => {

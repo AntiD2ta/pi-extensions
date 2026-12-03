@@ -8,7 +8,7 @@ import { CHILD_ENTRY, type Child } from "../children.ts";
 import { GUARD_TIMING } from "../guardian.ts";
 import extension, { type Delivered, type Details, type Timing } from "../index.ts";
 import { REPORT_INTRO } from "../report.ts";
-import { type FakeHosts, guardianPids, installFakeHosts, jsonl, restored, setEnv, tempDir, touch, until, useProfiles } from "./support.ts";
+import { bounded, type FakeHosts, guardianPids, installFakeHosts, jsonl, restored, setEnv, tempDir, touch, until, useProfiles } from "./support.ts";
 
 /** What a report starts with: it says once that what follows is a child's output. */
 export const intro = REPORT_INTRO;
@@ -80,8 +80,6 @@ export function newSession(id: string): Session {
 	};
 }
 
-const isConversation = (entry: Record<string, unknown>) => entry.type === "message" && ["user", "assistant"].includes((entry.message as { role: string }).role);
-
 /**
  * Add an entry the way Pi's session manager does: to the session's memory first, and then to its file. The file is made once
  * the session holds a user or assistant message, with every entry so far, and entries are appended to it after.
@@ -90,7 +88,7 @@ function append(session: Session, entry: Record<string, unknown>) {
 	session.entries.push(entry);
 	if (session.file === undefined || session.failWrites) return;
 	if (existsSync(session.file)) appendFileSync(session.file, jsonl([entry]));
-	else if (session.entries.some(isConversation)) writeFileSync(session.file, jsonl(session.entries));
+	else if (session.entries.some((held) => held.type === "message" && ["user", "assistant"].includes((held.message as { role: string }).role))) writeFileSync(session.file, jsonl(session.entries));
 }
 
 /** Give a session a conversation. Pi writes a session's entries to its file only once it holds a user or assistant message. */
@@ -184,7 +182,8 @@ export function harness(t: TestContext, host: HostName, options: { timing?: Part
 	const quitting = new Set<Runtime>();
 	t.after(async () => {
 		for (const runtime of runtimes) {
-			if (!quitting.has(runtime)) await runtime.shutdown("quit");
+			// A quit that is held up by something that never ends fails the test, and does not hang the run.
+			if (!quitting.has(runtime)) await bounded(runtime.shutdown("quit"));
 		}
 	});
 	const root = tempDir(t);

@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
-import test from "node:test";
+import { rmSync } from "node:fs";
+import { setTimeout as sleep } from "node:timers/promises";
+import test, { type TestContext } from "node:test";
 
 import { envelope } from "../acceptance.ts";
 import { CHILD_ENTRY } from "../children.ts";
-import { guardFile, writeGuard } from "../guardian.ts";
-import { childOf, fenced, HC_DONE, harness, hcExited, intro, labelOf, newSession, startParams, untilGuarded, untilSettled, untilUnguarded } from "./harness.ts";
-import { anotherPi, assistant, setEnv, toolUse, until, useFakePs, user, writeSession } from "./support.ts";
+import { type Guard, guardFile, processStart, readGuard, writeGuard } from "../guardian.ts";
+import { childOf, converse, fenced, HC_DONE, type Harness, harness, hcExited, hostNameOf, intro, labelOf, newSession, type Sent, startParams, untilGuarded, untilSettled, untilUnguarded } from "./harness.ts";
+import { anotherPi, assistant, bounded, fakeParent, goneParent, runScript, setEnv, toolUse, until, user, writeSession, zombie } from "./support.ts";
 
 function alive(pid: number): boolean {
 	try {
@@ -715,61 +717,366 @@ test("a steered child is watched again after a reload, because its new round is 
 	await until(() => h.waits().length > waits);
 });
 
-test("a session resumed in a new process guards its children again, with a guardian of that process", async (t) => {
-	const h = harness(t, "app");
+/** Rewrite the guard of a child as another Pi would have, with `extra` in place of what it held. A guardian that the guard no longer names stands down. */
+function handOver(hostName: string, extra: Partial<Guard>) {
+	const file = guardFile(hostName);
+	const held = readGuard(file);
+	if (!held) throw new Error("the child has no guard");
+	writeGuard(file, { ...held, ...extra });
+}
+
+const ownerOf = (pid: number) => ({ pid, start: processStart(pid) });
+
+/** What the guard of a child can say of who answers for it, once another Pi owns it. */
+type Left = "other" | "pending" | "gave up" | "orphaned" | "unknown";
+
+/** Make the guard of the child say `left`, with a Pi that lives and one that is gone standing in for the others. */
+async function leave(t: TestContext, hostName: string, left: Left) {
+	const live = fakeParent(t);
+	const dead = await goneParent(t);
+	const serving = { id: "other", pid: live.pid, start: processStart(live.pid) };
+	const gone = { id: "other", pid: dead.pid };
+	const gaveUp = { at: Date.parse("2026-01-02T03:04:05Z"), warnings: ["hc rm failed: the terminal is still running"] };
+	handOver(hostName, {
+		other: { owner: ownerOf(live.pid), guardian: serving },
+		pending: { owner: ownerOf(dead.pid), guardian: serving },
+		"gave up": { owner: ownerOf(dead.pid), guardian: gone, gaveUp },
+		orphaned: { owner: ownerOf(dead.pid), guardian: gone },
+		unknown: { owner: ownerOf(dead.pid), guardian: { id: "other", pid: live.pid } },
+	}[left]);
+}
+
+/** What the person is told of each way a child can be left to someone else, in the row `list` shows for it. */
+const noted: Record<Left, RegExp> = {
+	other: /^- review: pending \[owned by another Pi \(pid \d+\)\], App terminal t-review/,
+	pending: /^- review: pending \[owner exited; cleanup pending\], App terminal t-review/,
+	"gave up": /^- review: pending \[cleanup unconfirmed; manual removal required: hc kill t-review, then hc rm t-review\], App terminal t-review/,
+	orphaned: /^- review: pending \[cleanup unconfirmed; manual removal required: hc kill t-review, then hc rm t-review\], App terminal t-review/,
+	unknown: /^- review: pending \[owner exited; whether its guardian is cleaning up cannot be told\], App terminal t-review/,
+};
+
+/** The messages that carry a child's report, not the one about stranded children. */
+const reports = (runtime: { sent: Sent[] }) => runtime.sent.filter((sent) => sent.message.details.results.length > 0);
+
+/** The calls that end a child or tell it something: what a Pi that leaves a child alone never makes. */
+const touching = (h: Harness) => h.calls().filter((call) => ["kill", "rm", "send"].includes(call[1]) || call.slice(1, 3).join(" ") === "agent prompt");
+
+for (const left of ["other", "pending", "gave up", "orphaned", "unknown"] as const) {
+	test(`a Pi that resumes a session whose child is left to someone else (${left}) says so, and leaves the child alone: it does not steer it, stop it, or end it at quit`, async (t) => {
+		const h = harness(t, "app");
+		await h.start();
+		const child = childOf(await h.call(startParams));
+		await h.shutdown("resume");
+		await leave(t, child.hostName, left);
+		// The guardian the first runtime started finds another one in the guard, and stands down.
+		await untilUnguarded(h, child.hostName);
+		const before = h.hosts.calls().length;
+
+		const next = h.load();
+		await next.start("resume");
+
+		const [row] = (await next.call({ action: "list" })).content[0].text.split("\n");
+		assert.match(row, noted[left]);
+		const [listed] = (await next.call({ action: "list" })).details.children ?? [];
+		assert.match(listed.elsewhere ?? "", /\w/, "the details say it too");
+		await assert.rejects(next.call({ action: "steer", name: "review", message: "more" }), /"review" is not this Pi's to steer/);
+		await assert.rejects(next.call({ action: "stop", name: "review" }), /"review" is not this Pi's to stop/);
+		await next.shutdown("quit");
+		assert.deepEqual(touching(h), [], "no steer, stop or quit cleanup reached the host");
+		assert.equal(h.hosts.calls().slice(before).filter((call) => call[1] !== "get").length, 0, "nothing but a look at whether the host still has it");
+		assert.deepEqual(h.guardians(child.hostName), [], "no guardian of this Pi was started for it");
+	});
+}
+
+test("TUI: a child left to someone else lists the commands that remove it by hand, which are the ones the cleanup runs, and a quit leaves it alone", async (t) => {
+	const h = harness(t, "tui");
 	await h.start();
 	const child = childOf(await h.call(startParams));
-	await until(() => h.guardians(child.hostName).length === 1);
-	const [old] = h.guardians(child.hostName);
 	await h.shutdown("resume");
-	// The Pi process that started the child is gone, and so is its guardian. Its guard file names it as the owner.
-	process.kill(old, "SIGKILL");
-	await until(() => h.guardians(child.hostName).length === 0);
-	const file = guardFile(child.hostName);
-	writeGuard(file, { host: "app", name: "review", hostName: child.hostName, address: "t-review", owner: { pid: 2 ** 22, start: "Thu Jan  1 00:00:00 1970" } });
+	await leave(t, child.hostName, "gave up");
+	const before = h.calls().length;
 
 	const next = h.load();
 	await next.start("resume");
 
-	await until(() => h.guardians(child.hostName).length === 1);
-	assert.notEqual(h.guardians(child.hostName)[0], old, "a new guardian, not the old one");
+	const [row] = (await next.call({ action: "list" })).content[0].text.split("\n");
+	assert.equal(row.split(", Herdr tab")[0], `- review: pending [cleanup unconfirmed; manual removal required: herdr agent send-keys ${child.hostName} ctrl+d, then herdr tab close w1:t-review]`);
+	await assert.rejects(next.call({ action: "steer", name: "review", message: "more" }), /"review" is not this Pi's to steer/);
+	await next.shutdown("quit");
+	assert.deepEqual(h.calls().slice(before), [], "nothing was sent to the host");
 });
 
-test("a session resumed while another Pi process still owns the child takes it over, and the guardian that process had ends: one guardian for the child", async (t) => {
+test("a Pi that resumes a session whose child another Pi owns asks the host nothing about it: no look, no wait, and no report written", async (t) => {
+	const h = harness(t, "app");
+	await h.start();
+	const child = childOf(await h.call(startParams));
+	await until(() => h.waits().length === 1);
+	await h.shutdown("resume");
+	await leave(t, child.hostName, "other");
+	const probes = h.probes().length;
+	const records = h.session.children().length;
+
+	const next = h.load();
+	await next.start("resume");
+	// A read of its result gives what its session file says, and writes nothing down about the child.
+	writeSession(child.sessionDir, [user("x"), assistant("done", "stop")]);
+	assert.match((await next.call({ action: "result", name: "review" })).content[0].text, /done/);
+	await next.shutdown("quit");
+	await sleep(300);
+
+	assert.equal(h.probes().length, probes, "the host was not asked whether it has the child");
+	assert.equal(h.waits().length, 1, "and nothing watches it but the Pi that owns it");
+	assert.equal(h.session.children().length, records, "nothing was recorded for it");
+	assert.equal(next.sent.length, 0);
+});
+
+/** The Pi, in a process of its own, that started the child `orphan` of the session `session-a`, and the entries that session holds. */
+async function startedElsewhere(t: TestContext) {
+	const owner = await runScript(t, "./parent-harness.ts", ["orphan"]);
+	const session = newSession("session-a");
+	session.entries.push(...(JSON.parse(owner.output().split("\n")[0]) as typeof session.entries));
+	return { owner, session, child: session.children()[0][1] };
+}
+
+test("two Pis on one session: the one that resumes it while the other lives lists who owns the child and sends nothing, and the owner's guardian still ends the child once the owner is gone", async (t) => {
+	const h = harness(t, "app");
+	const { owner, session } = await startedElsewhere(t);
+	const started = h.calls();
+	assert.equal(started.length, 1, "the owner started the child, and nothing else yet");
+	await until(() => h.waits().length === 1);
+
+	const second = h.load({ session });
+	await second.start("resume");
+
+	assert.match((await second.call({ action: "list" })).content[0].text, new RegExp(`^- orphan: pending \\[owned by another Pi \\(pid ${owner.proc.pid}\\)\\]`));
+	await assert.rejects(second.call({ action: "steer", name: "orphan", message: "more" }), /not this Pi's to steer/);
+	await assert.rejects(second.call({ action: "stop", name: "orphan" }), /not this Pi's to stop/);
+	await second.shutdown("quit");
+	assert.deepEqual(h.calls(), started, "the second Pi sent the host nothing, not even at its quit");
+	assert.equal(h.probes().length, 0);
+	assert.equal(second.sent.length, 0);
+
+	owner.kill();
+	await bounded(owner.exited);
+	await until(() => h.calls().some((call) => call[1] === "rm"));
+	assert.deepEqual(h.calls().slice(1), [["hc", "kill", "t-orphan"], ["hc", "rm", "t-orphan"]], "the child ends once, by the guardian its owner started");
+});
+
+test("a Pi that resumes while the guardian is still cleaning up after a dead owner lists the child as pending and leaves it to the guardian, which finishes; the next resume finds the child gone", async (t) => {
+	const h = harness(t, "app");
+	const gate = h.hosts.gate("kill");
+	h.hosts.respond("hc kill", { gate });
+	const { owner, session } = await startedElsewhere(t);
+	const hostName = hostNameOf(h.calls());
+	// The host holds the guardian's first command until the test lets it go, which a failed assertion must not leave undone.
+	try {
+		owner.kill();
+		await bounded(owner.exited);
+		// The guardian has begun, and the host holds its first command.
+		await until(() => h.calls().some((call) => call[1] === "kill"));
+
+		const second = h.load({ session });
+		await second.start("resume");
+		assert.match((await second.call({ action: "list" })).content[0].text, /^- orphan: pending \[owner exited; cleanup pending\]/);
+		await assert.rejects(second.call({ action: "stop", name: "orphan" }), /not this Pi's to stop/);
+		await second.shutdown("resume");
+		assert.deepEqual(h.calls().map((call) => call[1]), ["run", "kill"], "the second Pi ended nothing, and sent nothing");
+	} finally {
+		h.hosts.open(gate);
+	}
+	await untilUnguarded(h, hostName);
+	assert.deepEqual(h.calls().slice(1), [["hc", "kill", "t-orphan"], ["hc", "rm", "t-orphan"]], "the guardian finished the cleanup, once");
+
+	// Nothing serves the child now, and the host says it is gone: it is judged from its session, and stopped.
+	h.hosts.respond("hc get", { code: 3, stderr: "terminal t-orphan is gone" });
+	const third = h.load({ session });
+	await third.start("resume");
+	await until(() => third.sent.length === 1);
+	assert.match(third.sent[0].message.content, /failed: orphan \(id [\w-]+, round 0\): gone \(terminal t-orphan is gone\)/);
+	assert.match((await third.call({ action: "list", all: true })).content[0].text, /^- orphan: stopped/);
+});
+
+test("a child the host says has ended, while its guardian is still cleaning up, is stopped on resume with its result judged from its session, and the guardian goes on: the guard is not this Pi's to let go", async (t) => {
+	const h = harness(t, "app");
+	const gate = h.hosts.gate("kill");
+	h.hosts.respond("hc kill", { gate });
+	const { owner, session, child } = await startedElsewhere(t);
+	const hostName = hostNameOf(h.calls());
+	try {
+		owner.kill();
+		await bounded(owner.exited);
+		await until(() => h.calls().some((call) => call[1] === "kill"));
+		// The terminal has ended, though its record is still to be removed, and the child wrote its answer before its owner died.
+		h.hosts.respond("hc get", { stdout: JSON.stringify({ address: "t-orphan", state: "exited" }) });
+		writeSession(child.sessionDir, [user("x"), assistant("answered before the owner died", "stop")]);
+
+		const second = h.load({ session });
+		await second.startRun();
+		await second.start("resume");
+		await second.endRun();
+
+		assert.equal(reports(second).length, 1);
+		assert.match(reports(second)[0].message.content, /complete: orphan[\s\S]*answered before the owner died/);
+		assert.match((await second.call({ action: "list", all: true })).content[0].text, /^- orphan: stopped/);
+		assert.deepEqual(h.calls().map((call) => call[1]), ["run", "kill"], "this Pi removed nothing: that is the guardian's");
+	} finally {
+		h.hosts.open(gate);
+	}
+	await untilUnguarded(h, hostName);
+	assert.deepEqual(h.calls().slice(1), [["hc", "kill", "t-orphan"], ["hc", "rm", "t-orphan"]], "the guardian still removed the record, as the one that serves the guard");
+});
+
+for (const left of ["other", "pending", "gave up", "orphaned", "unknown"] as const) {
+	test(`a report that never reached the transcript is sent again on resume exactly once, when the child is left to someone else (${left}), ${left === "other" ? "unless the Pi that owns it lives: that one's to send" : "whatever is left of its cleanup"}`, async (t) => {
+		const h = harness(t, "app");
+		await h.start();
+		h.hold = true;
+		h.hosts.respond("hc wait|review", { stdout: HC_DONE });
+		const child = childOf(await h.call(startParams));
+		const file = writeSession(child.sessionDir, [user("x"), assistant("the reply", "stop")]);
+		// The report is kept in the session, and sent, and never lands. The child's own file is gone by the time of the resume, so that
+		// only what the session kept can make the report again.
+		await until(() => h.sent.length === 1);
+		rmSync(file);
+		await h.shutdown("resume");
+		await leave(t, child.hostName, left);
+
+		const next = h.load();
+		await next.startRun();
+		await next.start("resume");
+		await next.endRun();
+
+		assert.equal(reports(next).length, left === "other" ? 0 : 1);
+		if (left === "other") return;
+		assert.equal(reports(next)[0].message.content, h.sent[0].message.content, "the same report");
+		await next.shutdown("resume");
+		const third = h.load();
+		await third.startRun();
+		await third.start("resume");
+		await third.endRun();
+		assert.equal(reports(third).length, 0, "it landed, so it is not sent again");
+	});
+}
+
+for (const left of ["pending", "gave up", "orphaned", "unknown"] as const) {
+	for (const [what, answered] of [["judged from its session, which holds its answer", true], ["failed, because its session holds no answer", false]] as const) {
+		test(`a child left to someone else (${left}) that the host says is gone is stopped, ${what}, and none of the cleanup is this Pi's to do`, async (t) => {
+			const h = harness(t, "app");
+			await h.start();
+			const child = childOf(await h.call(startParams));
+			if (answered) writeSession(child.sessionDir, [user("x"), assistant("answered", "stop")]);
+			await h.shutdown("resume");
+			await leave(t, child.hostName, left);
+			h.hosts.respond("hc get", { code: 3, stderr: "terminal t-review is gone" });
+
+			const next = h.load();
+			await next.startRun();
+			await next.start("resume");
+			await next.endRun();
+
+			assert.equal(reports(next).length, 1);
+			assert.match(reports(next)[0].message.content, answered ? /complete: review[\s\S]*answered/ : /failed: review \(id [\w-]+, round 0\): gone \(terminal t-review is gone\)/);
+			assert.match((await next.call({ action: "list", all: true })).content[0].text, /^- review: stopped/);
+			assert.deepEqual(touching(h), [], "no kill and no removal");
+			assert.equal(next.sent.length, 1, "and no report of a stranded child: the host says it is gone");
+		});
+	}
+}
+
+test("a Pi that resumes after the guardian gave up lists the child as unconfirmed, with the commands that remove it, and tells the parent once; the guard goes once the parent has the report, and the next resume takes the child again if the host still has it", async (t) => {
+	const h = harness(t, "app", { timing: { giveUpMs: 300 } });
+	h.hosts.respond("hc rm", { code: 1, stderr: "the terminal is still running" });
+	await h.start();
+	const child = childOf(await h.call(startParams));
+	await untilGuarded(h, child.hostName);
+	const owner = fakeParent(t);
+	handOver(child.hostName, { owner: ownerOf(owner.pid) });
+	await h.shutdown("resume");
+	// The owner dies, its guardian cannot remove the child, and gives up.
+	owner.kill();
+	await bounded(owner.exited);
+	await untilUnguarded(h, child.hostName);
+
+	const next = h.load();
+	await next.start("resume");
+
+	assert.equal(next.sent.length, 1);
+	assert.match(next.sent[0].message.content, /stranded: review \(host name [\w-]+\) is still on App terminal t-review\. Its guardian gave up on .*\. The host last said: hc rm failed: the terminal is still running\. Remove it by hand: hc kill t-review, then hc rm t-review\./);
+	assert.match((await next.call({ action: "list" })).content[0].text, noted["gave up"]);
+	assert.deepEqual(h.guardians(), [], "this Pi did not take it over");
+
+	// The report is in the session file now, so the guard goes. The child is nobody's, and the host still has it.
+	converse(h.session);
+	await next.endRun();
+	const third = h.load();
+	await third.start("resume");
+	await untilGuarded(h, child.hostName);
+	assert.equal(third.sent.length, 0, "the parent has been told");
+	assert.match((await third.call({ action: "list" })).content[0].text, /^- review: pending, App terminal t-review/);
+});
+
+test("a Pi that resumes after the owner and its guardian are both gone, with the cleanup not done, lists the child as unconfirmed and tells the parent that nothing serves it", async (t) => {
+	const h = harness(t, "app");
+	const gate = h.hosts.gate("kill");
+	h.hosts.respond("hc kill", { gate });
+	await h.start();
+	const child = childOf(await h.call(startParams));
+	await untilGuarded(h, child.hostName);
+	const owner = fakeParent(t);
+	handOver(child.hostName, { owner: ownerOf(owner.pid) });
+	await h.shutdown("resume");
+	// The host holds the first command of the guardian's cleanup, and the guardian dies in it. A failed assertion must not leave the host's command held.
+	try {
+		owner.kill();
+		await bounded(owner.exited);
+		await until(() => h.calls().some((call) => call[1] === "kill"));
+		for (const pid of h.guardians(child.hostName)) process.kill(pid, "SIGKILL");
+		await untilUnguarded(h, child.hostName);
+	} finally {
+		h.hosts.open(gate);
+	}
+
+	const next = h.load();
+	await next.start("resume");
+
+	assert.equal(next.sent.length, 1);
+	assert.match(next.sent[0].message.content, /stranded: review \(host name [\w-]+\) is still on App terminal t-review\. Its owner and its guardian are gone[^.]*\. Remove it by hand: hc kill t-review, then hc rm t-review\./);
+	assert.doesNotMatch(next.sent[0].message.content, /gave up/);
+	assert.match((await next.call({ action: "list" })).content[0].text, noted.orphaned);
+});
+
+test("a guardian of this Pi that has become a zombie is replaced when the session reloads: it serves nothing", async (t) => {
 	const h = harness(t, "app");
 	await h.start();
 	const child = childOf(await h.call(startParams));
 	await untilGuarded(h, child.hostName);
-	await h.shutdown("resume");
-	// Another Pi process, which lives, takes the child over: it owns it now, and its guardian follows it.
-	await anotherPi(t, child, 60_000);
-	const [theirs] = h.guardians(child.hostName);
+	const dead = await zombie(t);
+	// The guard names, as its guardian, a process that has ended and only waits to be collected. The real one stands down.
+	handOver(child.hostName, { guardian: { id: "old", pid: dead, start: processStart(dead) } });
+	await h.shutdown("reload");
+	await untilUnguarded(h, child.hostName);
 
 	const next = h.load();
-	await next.start("resume");
+	await next.start("reload");
 
-	assert.ok(!h.guardians(child.hostName).includes(theirs), "the guardian of the other process is gone by the time the session has started");
-	assert.equal(h.guardians(child.hostName).length, 1, "and one guardian follows the child");
+	await untilGuarded(h, child.hostName);
 });
 
-test("a session resumed while a guardian of another Pi cannot be told from another process leaves it in charge, and tells the person that it did", async (t) => {
+test("an outlive child has no guard, so a Pi that resumes the session takes it: it asks the host, watches it again and can steer it", async (t) => {
 	const h = harness(t, "app");
 	await h.start();
-	const child = childOf(await h.call(startParams));
+	const child = childOf(await h.call({ ...startParams, outlive: true }));
+	await until(() => h.waits().length === 1);
 	await h.shutdown("resume");
-	await anotherPi(t, child, 60_000);
-	const [theirs] = h.guardians(child.hostName);
-	// `ps` cannot read that one process, so nothing says whether it is the guardian that serves the child.
-	useFakePs(t, `if [ "$4" = "${theirs}" ]; then exit 1; fi\nexec /bin/ps "$@"`);
 
 	const next = h.load();
 	await next.start("resume");
 
-	assert.deepEqual(h.guardians(child.hostName), [theirs], "no guardian of this Pi was started beside it, and it was not ended");
-	assert.equal(next.notified.length, 1);
-	assert.equal(next.notified[0].type, "warning");
-	assert.match(next.notified[0].message, /"review"[\s\S]*guardian/);
-	assert.match((await next.call({ action: "list" })).content[0].text, /^- review: pending/, "the child is adopted all the same");
+	assert.deepEqual(h.probes(), [["hc", "get", "t-review", "--json"]]);
+	await until(() => h.waits().length === 2);
+	await next.call({ action: "steer", name: "review", message: "more" });
+	assert.deepEqual(h.calls().at(-1), ["hc", "send", "t-review", envelope("steer", "more", 1)]);
+	assert.deepEqual(h.guardians(child.hostName), [], "and nothing guards it");
 });
 
 for (const host of ["app", "tui"] as const) {

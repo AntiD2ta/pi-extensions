@@ -1,27 +1,16 @@
 import assert from "node:assert/strict";
 import { type ChildProcess, execFileSync, spawn } from "node:child_process";
-import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { type Guard, GUARD_TIMING, type GuardTiming, guard, guardChild, guardFile, processStart, readGuard, releaseStranded, strandedGuards, writeGuard } from "../guardian.ts";
-import { anotherPi, bounded, guardianPids, installFakeHosts, setEnv, tempDir, until, useFakePs } from "./support.ts";
+import { type Guard, type GuardTiming, guard, guardChild, guardFile, processStart, readGuard, releaseGuard, strandedGuards, writeGuard } from "../guardian.ts";
+import { anotherPi, bounded, fakeParent, goneParent, guardianPids, installFakeHosts, setEnv, tempDir, until, useFakePs, zombie } from "./support.ts";
 
 const appChild = { host: "app", name: "review", hostName: "review-1a2b3c", address: "t-review" } as const;
 const tuiChild = { host: "tui", name: "fix", hostName: "fix-4d5e6f", tabId: "w1:t-fix", paneId: "w1:p-fix" } as const;
-
-/** A process that stands in for the parent Pi, alive until the test kills it. */
-function fakeParent(t: TestContext): { pid: number; exited: Promise<void>; kill(): void } {
-	const proc: ChildProcess = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], { stdio: "ignore" });
-	const exited = new Promise<void>((resolve) => proc.once("exit", () => resolve()));
-	t.after(() => {
-		proc.kill("SIGKILL");
-	});
-	if (proc.pid === undefined) throw new Error("fake parent did not start");
-	return { pid: proc.pid, exited, kill: () => proc.kill("SIGKILL") };
-}
 
 /** The guardian the guard files below name. */
 const ID = "guardian-1";
@@ -42,10 +31,10 @@ const stop = (pid: number) => {
 	}
 };
 
-/** Whether a process is running: alive, and not a zombie that only waits to be collected by the process that started it. */
+/** Whether a process is running: alive, and not a zombie that only waits to be collected by the process that started it. Its own `ps`, not the one a test may have put first on PATH. */
 const running = (pid: number) => {
 	try {
-		return !execFileSync("ps", ["-o", "stat=", "-p", String(pid)], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim().startsWith("Z");
+		return !execFileSync("/bin/ps", ["-o", "stat=", "-p", String(pid)], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim().startsWith("Z");
 	} catch {
 		return false;
 	}
@@ -53,14 +42,6 @@ const running = (pid: number) => {
 
 /** The guardian `ID`, polling every `guardMs`. */
 const run = (file: string, guardMs: number, timing: Partial<GuardTiming> = {}) => guard(file, ID, { guardMs, ...timing });
-
-/** A process that stood in for the parent Pi and is gone. */
-async function goneParent(t: TestContext) {
-	const parent = fakeParent(t);
-	parent.kill();
-	await parent.exited;
-	return parent;
-}
 
 const exitOf = (proc: ChildProcess) => new Promise<number | null>((resolve) => proc.once("exit", (code) => resolve(code)));
 
@@ -282,7 +263,7 @@ test("a pid that another process now holds is no parent: the start time tells th
 
 test("a process that has ended has no start time", async () => {
 	const proc = spawn(process.execPath, ["-e", ""], { stdio: "ignore" });
-	await new Promise((resolve) => proc.once("exit", resolve));
+	await bounded(new Promise((resolve) => proc.once("exit", resolve)));
 	assert.equal(processStart(proc.pid ?? 0), undefined);
 });
 
@@ -340,7 +321,7 @@ test("a guardian whose file now names another one has been replaced: it ends, an
 	await bounded(finished);
 	// The old owner dying must not matter to a guardian that is no longer the file's.
 	first.kill();
-	await first.exited;
+	await bounded(first.exited);
 	assert.deepEqual(hosts.calls(), []);
 
 	// The replaced guardian left the file as it found it: the replacement still ends the child once its own owner is gone.
@@ -413,187 +394,22 @@ test("the script gives up after its limit, and ends", async (t) => {
 	assert.ok(hosts.calls().some((call) => call[1] === "rm"), "it tried to remove the child first");
 });
 
-test("the guards that gave up are told from the others: the ones nothing serves now, and the ones this Pi adopted", (t) => {
+test("the stranded guards are the ones that gave up and the ones whose owner and guardian are both gone: a child that anything still serves is not stranded", (t) => {
 	setEnv(t, { PI_CODING_AGENT_DIR: tempDir(t, "herdr-subagents-agent-") });
 	assert.deepEqual(strandedGuards(), [], "none yet, and no guard dir either");
-	const gaveUp = { at: 1, warnings: ["hc rm failed: busy"] };
-	const other = fakeParent(t);
-	const served = { id: ID, pid: other.pid, start: processStart(other.pid) };
-	const named = (hostName: string, guard: Partial<Guard>) => writeGuard(guardFile(hostName), { ...appChild, hostName, owner: { pid: 2 ** 22 }, guardian: { id: ID }, ...guard });
-	named("left-aaaaaa", { gaveUp });
-	named("served-bbbbbb", { gaveUp, guardian: served });
-	named("adopted-cccccc", { gaveUp, guardian: served, owner: { pid: process.pid, start: processStart(process.pid) } });
-	named("working-dddddd", {});
-	assert.deepEqual(strandedGuards().map((guard) => guard.hostName).sort(), ["adopted-cccccc", "left-aaaaaa"], "a guardian of another Pi that works on one is left to it, and one that did not give up is no stranded child");
-});
-
-test("a Pi that takes a child over ends the guardian that served it first, so two never run for one child, and the replacement ends the child once its owner is gone", async (t) => {
-	const hosts = installFakeHosts(t);
-	setEnv(t, { PI_CODING_AGENT_DIR: tempDir(t, "herdr-subagents-agent-") });
-	const file = guardFile(appChild.hostName);
-	// The first Pi is alive, and its guardian does not look at it again for a minute.
-	await anotherPi(t, appChild, 60_000);
-	await until(() => guardianPids(file).length === 1);
-	const [old] = guardianPids(file);
-
-	const second = await anotherPi(t, appChild, 50);
-
-	assert.deepEqual(guardianPids(file).filter((pid) => pid === old), [], "the old guardian is gone by the time the new one is named");
-	assert.equal(guardianPids(file).length, 1, "and the replacement is the only one");
-	// The replacement follows the second Pi: it ends the child once that Pi is gone, and only it does.
-	second.kill();
-	await until(() => hosts.calls().length >= 2);
-	assert.deepEqual(hosts.calls(), [["hc", "kill", "t-review"], ["hc", "rm", "t-review"]]);
-	await until(() => guardianPids(file).length === 0);
-});
-
-test("a takeover signals only the process the file names: a pid that another process holds now is left alone", async (t) => {
-	installFakeHosts(t);
-	setEnv(t, { PI_CODING_AGENT_DIR: tempDir(t, "herdr-subagents-agent-") });
-	const file = guardFile(appChild.hostName);
-	const owner = fakeParent(t);
-	// The guardian the file names ended, and its pid went to this process, which started at another time.
-	const bystander = fakeParent(t);
-	writeGuard(file, { ...appChild, owner: { pid: owner.pid, start: processStart(owner.pid) }, guardian: { id: "old", pid: bystander.pid, start: "Thu Jan  1 00:00:00 1970" } });
-
-	assert.equal(guardChild(appChild, { guardMs: 60_000, giveUpMs: 60_000 }), undefined, "the file's guardian is gone, so a guardian of its own took the child");
-	t.after(() => guardianPids(file).forEach(stop));
-
-	assert.ok(running(bystander.pid), "the process that holds the pid now is not the guardian, and is not ended");
-	assert.equal(guardianPids(file).length, 1, "a guardian of its own was started");
-});
-
-/**
- * A process that stands where a guardian was, which the guard file for `appChild` names. It ignores SIGTERM and counts the ones
- * it gets, so that taking the child over from it needs a SIGKILL, a while after the first signal. Resolves once it is set up.
- */
-async function stubbornGuardian(t: TestContext) {
-	const signals = join(tempDir(t), "signals");
-	const proc = spawn(process.execPath, ["-e", `process.on("SIGTERM", () => require("node:fs").appendFileSync(${JSON.stringify(signals)}, "x")); console.log("ready"); setTimeout(() => {}, 60000)`], { stdio: ["ignore", "pipe", "ignore"] });
-	t.after(() => {
-		proc.kill("SIGKILL");
-	});
-	let output = "";
-	proc.stdout.setEncoding("utf8").on("data", (chunk: string) => (output += chunk));
-	await until(() => output.includes("ready"));
-	if (proc.pid === undefined) throw new Error("the guardian stand-in did not start");
-	const owner = fakeParent(t);
-	writeGuard(guardFile(appChild.hostName), { ...appChild, owner: { pid: owner.pid, start: processStart(owner.pid) }, guardian: { id: "old", pid: proc.pid, start: processStart(proc.pid) } });
-	return { pid: proc.pid, signals, received: () => (existsSync(signals) ? readFileSync(signals, "utf8").length : 0) };
-}
-
-test("a takeover looks at the guardian again before each signal: once its pid is another process's, that one gets none", async (t) => {
-	installFakeHosts(t);
-	setEnv(t, { PI_CODING_AGENT_DIR: tempDir(t, "herdr-subagents-agent-") });
-	const file = guardFile(appChild.hostName);
-	const old = await stubbornGuardian(t);
-	// Once the guardian has been asked to end, its pid is some other process's, as `ps` tells it.
-	useFakePs(t, `if [ "$2" = "lstart=" ] && [ "$4" = "${old.pid}" ] && [ -e ${old.signals} ]; then echo "Thu Jan  1 00:00:00 1970"; else exec /bin/ps "$@"; fi`);
-
-	t.after(() => guardianPids(file).forEach(stop));
-	assert.equal(guardChild(appChild, { guardMs: 60_000, giveUpMs: 60_000 }), undefined);
-
-	assert.equal(old.received(), 1, "the guardian was asked to end once");
-	assert.ok(running(old.pid), "and the process that holds its pid by then was not killed after it");
-});
-
-test("a guardian that cannot be told from another process is left in charge: no second one starts, the problem is returned, and it still ends the child once its owner is gone", async (t) => {
-	const hosts = installFakeHosts(t);
-	setEnv(t, { PI_CODING_AGENT_DIR: tempDir(t, "herdr-subagents-agent-") });
-	const file = guardFile(appChild.hostName);
-	const other = await anotherPi(t, appChild, 50);
-	await until(() => guardianPids(file).length === 1);
-	const [incumbent] = guardianPids(file);
-	// `ps` cannot read that one process, so nothing says whether it is the guardian that the file names.
-	useFakePs(t, `if [ "$4" = "${incumbent}" ]; then exit 1; fi\nexec /bin/ps "$@"`);
-
-	const problem = guardChild(appChild, { guardMs: 50, giveUpMs: 60_000 });
-
-	assert.match(problem ?? "", /guardian/);
-	assert.deepEqual(guardianPids(file), [incumbent], "no second guardian runs, and the one that served the child was not ended");
-	// It is still in charge: once its own Pi is gone it ends the child, once.
-	other.kill();
-	await until(() => hosts.calls().length >= 2);
-	assert.deepEqual(hosts.calls(), [["hc", "kill", "t-review"], ["hc", "rm", "t-review"]]);
-	await until(() => guardianPids(file).length === 0);
-});
-
-test("a guardian the file names with no start time cannot be told from the process that holds its pid: it is left in charge, and nothing is signalled", async (t) => {
-	installFakeHosts(t);
-	setEnv(t, { PI_CODING_AGENT_DIR: tempDir(t, "herdr-subagents-agent-") });
-	const file = guardFile(appChild.hostName);
-	const holder = fakeParent(t);
-	writeGuard(file, { ...appChild, owner: { pid: 2 ** 22 }, guardian: { id: "old", pid: holder.pid } });
-
-	const problem = guardChild(appChild, { guardMs: 60_000, giveUpMs: 60_000 });
-
-	assert.match(problem ?? "", /guardian/);
-	assert.ok(running(holder.pid), "the process that holds the pid was not signalled");
-	assert.deepEqual(guardianPids(file), [], "and no guardian of this Pi was started");
-});
-
-test("two Pis that take a child over at the same moment take turns: the first ends the guardian that served it, and the second ends the first's, so one remains", async (t) => {
-	const hosts = installFakeHosts(t);
-	setEnv(t, { PI_CODING_AGENT_DIR: tempDir(t, "herdr-subagents-agent-") });
-	const file = guardFile(appChild.hostName);
-	const old = await stubbornGuardian(t);
-	// Both Pis have loaded, and wait to take the child over.
-	const gates = [hosts.gate("first"), hosts.gate("second")];
-	const first = await anotherPi(t, appChild, 50, { gate: gates[0] });
-	const second = await anotherPi(t, appChild, 50, { gate: gates[1] });
-	hosts.open(gates[0]);
-	// The first is now in the middle of ending the guardian, which takes it a second. The second comes in then.
-	await until(() => old.received() === 1);
-	hosts.open(gates[1]);
-	await first.said("ready");
-	await second.said("ready");
-
-	assert.equal(old.received(), 1, "the second did not ask the guardian that served the child to end: it waited, and then took the first's");
-	assert.equal(guardianPids(file).length, 1, "one guardian remains");
-	// It follows the second Pi, the one that took the child over last.
-	second.kill();
-	await until(() => hosts.calls().length >= 2);
-	assert.deepEqual(hosts.calls(), [["hc", "kill", "t-review"], ["hc", "rm", "t-review"]]);
-	await until(() => guardianPids(file).length === 0);
-	assert.equal(hosts.calls().length, 2, "and the first Pi's guardian, which was ended, did nothing");
-});
-
-test("a Pi killed in the middle of taking a child over does not hold up the next one", async (t) => {
-	const hosts = installFakeHosts(t);
-	setEnv(t, { PI_CODING_AGENT_DIR: tempDir(t, "herdr-subagents-agent-") });
-	const file = guardFile(appChild.hostName);
-	const old = await stubbornGuardian(t);
-	const gate = hosts.gate("takeover");
-	const first = await anotherPi(t, appChild, 50, { gate });
-	hosts.open(gate);
-	// The first is in the middle of ending the guardian, which takes it a second.
-	await until(() => old.received() === 1);
-	first.kill();
-
-	t.after(() => guardianPids(file).forEach(stop));
-	assert.equal(guardChild(appChild, { guardMs: 60_000, giveUpMs: 60_000 }), undefined, "whatever the first held is no one's now");
-	assert.equal(guardianPids(file).length, 1);
-});
-
-test("a Pi that cannot get the guard file in time, because another is in the middle of taking the child over, takes none of it and says so", async (t) => {
-	const hosts = installFakeHosts(t);
-	setEnv(t, { PI_CODING_AGENT_DIR: tempDir(t, "herdr-subagents-agent-") });
-	const file = guardFile(appChild.hostName);
-	const old = await stubbornGuardian(t);
-	const gate = hosts.gate("takeover");
-	const first = await anotherPi(t, appChild, 50, { gate });
-	hosts.open(gate);
-	// The first is in the middle of ending the guardian, which takes it a second.
-	await until(() => old.received() === 1);
-
-	const problem = guardChild(appChild, { guardMs: 50, giveUpMs: 60_000, lockMs: 100 });
-
-	assert.match(problem ?? "", /another process is changing its guard file/);
-	await first.said("ready");
-	assert.equal(guardianPids(file).length, 1, "the first's guardian is the only one: this Pi started none");
-	first.kill();
-	await until(() => hosts.calls().length >= 2);
-	assert.deepEqual(hosts.calls(), [["hc", "kill", "t-review"], ["hc", "rm", "t-review"]]);
+	const live = fakeParent(t);
+	const named = (hostName: string, guard: Partial<Guard>) => writeGuard(guardFile(hostName), { ...appChild, hostName, owner: { pid: 2 ** 22 }, guardian: { id: ID, pid: 2 ** 22 }, ...guard });
+	named("gave-up-aaaaaa", { gaveUp: { at: 1, warnings: ["hc rm failed: busy"] } });
+	named("orphan-bbbbbb", {});
+	named("cleaning-cccccc", { guardian: { id: ID, pid: live.pid, start: processStart(live.pid) } });
+	named("owned-dddddd", { owner: { pid: live.pid, start: processStart(live.pid) } });
+	named("unknown-eeeeee", { guardian: { id: ID, pid: live.pid } });
+	named("unrecorded-ffffff", { guardian: { id: ID } });
+	assert.deepEqual(
+		strandedGuards().map((guard) => guard.hostName).sort(),
+		["gave-up-aaaaaa", "orphan-bbbbbb"],
+		"one that gave up, and one nothing serves; not one whose guardian cleans, whose owner lives, or whose guardian cannot be told from another process",
+	);
 });
 
 test("a TUI child that a Pi in another workspace guards is looked for, if its tab id never reached the guard, in the workspace its tab was made in", async (t) => {
@@ -656,6 +472,9 @@ const unreadable = {
 	"a row with no label": rows({ tab_id: "w1:t-other" }),
 	"a row with no tab id": rows({ label: "other" }),
 	"a row whose tab id is no text": rows({ tab_id: 7, label: "other" }),
+	"a row with an empty tab id": rows({ tab_id: "", label: "other" }),
+	"a row with an empty tab id and the label it looks for": rows({ tab_id: "", label: "fix-4d5e6f" }),
+	"a row with an empty label": rows({ tab_id: "w1:t-other", label: "" }),
 	"a row it cannot read beside the tab it looks for": rows({ tab_id: "w1:t-fix", label: "fix-4d5e6f" }, null),
 };
 
@@ -673,40 +492,102 @@ for (const [what, answer] of Object.entries(unreadable)) {
 	});
 }
 
-/** A guard whose guardian gave up, as the parent is told of it. */
-const left = (hostName: string, gaveUpAt: number): Guard => ({ ...appChild, hostName, owner: { pid: 2 ** 22 }, guardian: { id: ID }, gaveUp: { at: gaveUpAt, warnings: ["hc rm failed: busy"] } });
-
-test("a stranded guard that is still the one the parent was told of is let go", (t) => {
-	setEnv(t, { PI_CODING_AGENT_DIR: tempDir(t, "herdr-subagents-agent-") });
-	writeGuard(guardFile("left-aaaaaa"), left("left-aaaaaa", 1));
-	const [told] = strandedGuards();
-
-	releaseStranded(told, GUARD_TIMING);
-
-	assert.deepEqual(strandedGuards(), []);
-});
-
-test("a stranded guard that gave up again since the parent was told is another report's: it is not let go", (t) => {
-	setEnv(t, { PI_CODING_AGENT_DIR: tempDir(t, "herdr-subagents-agent-") });
-	writeGuard(guardFile("left-aaaaaa"), left("left-aaaaaa", 1));
-	const [told] = strandedGuards();
-	writeGuard(guardFile("left-aaaaaa"), left("left-aaaaaa", 2));
-
-	releaseStranded(told, GUARD_TIMING);
-
-	assert.deepEqual(strandedGuards().map((guard) => guard.gaveUp?.at), [2]);
-});
-
-test("a stranded guard that another Pi took over since the parent was told is that Pi's: letting go leaves it, and its guardian still ends the child", async (t) => {
+test("a child whose guard another Pi that lives owns is left to it: nothing is taken over, and its guardian still ends the child once that Pi is gone", async (t) => {
 	const hosts = installFakeHosts(t);
 	setEnv(t, { PI_CODING_AGENT_DIR: tempDir(t, "herdr-subagents-agent-") });
-	writeGuard(guardFile(appChild.hostName), left(appChild.hostName, 1));
-	const [told] = strandedGuards();
+	const file = guardFile(appChild.hostName);
 	const other = await anotherPi(t, appChild, 50);
+	await until(() => guardianPids(file).length === 1);
+	const [theirs] = guardianPids(file);
 
-	releaseStranded(told, GUARD_TIMING);
+	assert.match(guardChild(appChild, { guardMs: 50, giveUpMs: 60_000 }) ?? "", /another Pi/);
+
+	assert.deepEqual(guardianPids(file), [theirs], "no guardian of this Pi runs beside it, and the one that serves the child was not ended");
+	// It is still in charge: once its own Pi is gone it ends the child, once.
+	other.kill();
+	await until(() => hosts.calls().length >= 2);
+	assert.deepEqual(hosts.calls(), [["hc", "kill", "t-review"], ["hc", "rm", "t-review"]]);
+	await until(() => guardianPids(file).length === 0);
+});
+
+test("letting a child's guard go leaves the guard of a child that another Pi owns: its guardian still ends the child once that Pi is gone", async (t) => {
+	const hosts = installFakeHosts(t);
+	setEnv(t, { PI_CODING_AGENT_DIR: tempDir(t, "herdr-subagents-agent-") });
+	const file = guardFile(appChild.hostName);
+	const other = await anotherPi(t, appChild, 50);
+	await until(() => guardianPids(file).length === 1);
+
+	releaseGuard(appChild.hostName);
 
 	other.kill();
 	await until(() => hosts.calls().length >= 2);
 	assert.deepEqual(hosts.calls(), [["hc", "kill", "t-review"], ["hc", "rm", "t-review"]]);
 });
+
+test("a guardian that cannot be started is a problem, not a guarded child: nothing is left that says one serves it", (t) => {
+	setEnv(t, { PI_CODING_AGENT_DIR: tempDir(t, "herdr-subagents-agent-") });
+	const real = process.execPath;
+	// A node that is not there: spawn gives no pid.
+	process.execPath = join(tempDir(t), "node");
+	t.after(() => {
+		process.execPath = real;
+	});
+
+	assert.match(guardChild(appChild, { guardMs: 60_000, giveUpMs: 60_000 }) ?? "", /guardian could not be started/);
+
+	assert.equal(existsSync(guardFile(appChild.hostName)), false);
+});
+
+test("a guardian of this Pi that is a zombie, which only waits to be collected, serves nothing: another one is started", async (t) => {
+	installFakeHosts(t);
+	setEnv(t, { PI_CODING_AGENT_DIR: tempDir(t, "herdr-subagents-agent-") });
+	const file = guardFile(appChild.hostName);
+	const dead = await zombie(t);
+	writeGuard(file, { ...appChild, owner: { pid: process.pid, start: processStart(process.pid) }, guardian: { id: "old", pid: dead, start: processStart(dead) } });
+	t.after(() => guardianPids(file).forEach(stop));
+
+	assert.equal(guardChild(appChild, { guardMs: 60_000, giveUpMs: 60_000 }), undefined);
+
+	assert.equal(guardianPids(file).length, 1, "a guardian of its own was started");
+});
+
+test("an owner that is a zombie is gone: its guardian cleans the child up", async (t) => {
+	const hosts = installFakeHosts(t);
+	const owner = await zombie(t);
+	const file = guardFor(t, appChild, { pid: owner, start: processStart(owner) });
+
+	await bounded(run(file, 20));
+
+	assert.deepEqual(hosts.calls(), [["hc", "kill", "t-review"], ["hc", "rm", "t-review"]]);
+});
+
+/** A guardian of this Pi that cannot be told from another process: what its file says of it. */
+const unknownGuardians: Array<[string, (t: TestContext) => NonNullable<Guard["guardian"]>]> = [
+	["a process holds its pid, and no start time was kept to tell them apart", (t) => ({ id: "old", pid: fakeParent(t).pid })],
+	["its pid was never recorded", () => ({ id: "old" })],
+	[
+		"`ps` cannot read the process that holds its pid",
+		(t) => {
+			const holder = fakeParent(t);
+			const start = processStart(holder.pid);
+			useFakePs(t, `if [ "$4" = "${holder.pid}" ]; then exit 1; fi\nexec /bin/ps "$@"`);
+			return { id: "old", pid: holder.pid, start };
+		},
+	],
+];
+
+for (const [why, arrange] of unknownGuardians) {
+	test(`a guardian of this Pi that cannot be told from another process is left in charge, and no other is started beside it: ${why}`, (t) => {
+		installFakeHosts(t);
+		setEnv(t, { PI_CODING_AGENT_DIR: tempDir(t, "herdr-subagents-agent-") });
+		const file = guardFile(appChild.hostName);
+		const guardian = arrange(t);
+		writeGuard(file, { ...appChild, owner: { pid: process.pid, start: processStart(process.pid) }, guardian });
+		t.after(() => guardianPids(file).forEach(stop));
+
+		assert.equal(guardChild(appChild, { guardMs: 60_000, giveUpMs: 60_000 }), undefined);
+
+		assert.deepEqual(guardianPids(file), [], "nothing replaced it, so no guardian of this Pi was started");
+		if (guardian.pid !== undefined) assert.ok(running(guardian.pid), "and the process that holds its pid was not signalled");
+	});
+}

@@ -309,7 +309,13 @@ test("the tools of a child, and its paths, are cut to a size in a reply that sta
 	assert.ok(text.includes("…"), "and it says it was cut");
 	assert.deepEqual(childOf(started).tools, tools, "the record of the child itself is whole");
 
-	const [listed] = (await h.call({ action: "list" })).details.children ?? [];
+	const listing = await h.call({ action: "list" });
+	const [listed] = listing.details.children ?? [];
+	// One list of names, whole ones that fit and the mark of the cut, whichever way it is shown.
+	const names = listed.tools.join(",");
+	assert.ok(text.includes(`Tools: ${names}.`), "the reply to start names the tools the details of list do");
+	assert.ok(listing.content[0].text.includes(`tools: ${names},`), "and so does the row of list");
+	assert.ok(Buffer.byteLength(names) <= 300, `${Buffer.byteLength(names)} bytes`);
 	const ellipsis = Buffer.byteLength("…");
 	assert.ok(Array.isArray(listed.tools), "the tools are a list of names, as in the record");
 	assert.deepEqual(listed.tools.slice(0, 3), ["tool_number_0", "tool_number_1", "tool_number_2"], "whole names, from the start");

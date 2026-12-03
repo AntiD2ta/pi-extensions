@@ -658,7 +658,8 @@ for (const [label, answer] of workingAnswers) {
 		h.hosts.respond("hc wait|review", { stdout: answer });
 		const child = childOf(await h.call(startParams));
 		writeSession(child.sessionDir, [user("x"), toolUse()]);
-		// A growing pause would put the fifth wait 25 seconds in. One cycle each puts it about 1.6 seconds in.
+		// A growing pause would put the fifth wait 25 seconds in. One cycle each puts it about 1.6 seconds in. This bound is shorter than
+		// the suite's on purpose: a pause that grew would miss it, and the suite's would let it pass.
 		await until(() => h.waits().length >= 5, 20_000);
 	});
 }

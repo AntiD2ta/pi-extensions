@@ -100,6 +100,8 @@ const AGENT_START_ATTEMPTS = 5;
 const CLEANUP_TIMEOUT_MS = 15_000;
 const PROBE_TIMEOUT_MS = 10_000;
 const EXIT_GRACE_MS = 250;
+/** How long a command that outlasted its timeout is given to end on SIGTERM before it is killed outright. */
+const KILL_GRACE_MS = 2_000;
 
 /** T3 first (it has its own delegation), then the TUI, which may run inside an App terminal. */
 export function detectHost(env: NodeJS.ProcessEnv = process.env): Host | "t3" | undefined {
@@ -113,15 +115,31 @@ export function exec(command: string, args: string[], options: ExecOptions = {})
 	return new Promise((resolve) => {
 		let stdout = "";
 		let stderr = "";
-		const proc = spawn(command, args, { stdio: ["ignore", "pipe", "pipe"], signal: options.signal, timeout: options.timeoutMs });
+		const proc = spawn(command, args, { stdio: ["ignore", "pipe", "pipe"], signal: options.signal });
 		proc.stdout.setEncoding("utf8").on("data", (chunk: string) => (stdout += chunk));
 		proc.stderr.setEncoding("utf8").on("data", (chunk: string) => (stderr += chunk));
+		const timers: NodeJS.Timeout[] = [];
 		const finish = (code: number | null, error?: string) => {
+			for (const timer of timers) clearTimeout(timer);
 			proc.stdout.destroy();
 			proc.stderr.destroy();
 			resolve({ code, stdout, stderr, error });
 		};
 		const killedBy = (signal: NodeJS.Signals | null) => (signal ? `killed by ${signal}` : undefined);
+		if (options.timeoutMs !== undefined) {
+			// A command that outlasts its timeout is told to end, and killed when it ignores that: `exec` answers whatever it does.
+			timers.push(
+				setTimeout(() => {
+					proc.kill("SIGTERM");
+					timers.push(
+						setTimeout(() => {
+							proc.kill("SIGKILL");
+							finish(null, killedBy("SIGKILL"));
+						}, KILL_GRACE_MS),
+					);
+				}, options.timeoutMs),
+			);
+		}
 		proc.on("error", (error) => finish(null, error.message));
 		proc.on("close", (code, signal) => finish(code, killedBy(signal)));
 		// A descendant that keeps the pipes open would hold `close` back. Give output a moment to drain, then go.
@@ -291,7 +309,7 @@ const closeTab = (tabId: string) => ["tab", "close", tabId];
 /**
  * The tabs a `herdr tab list` answer shows with this label: the host name is the label a child's tab is made with, so no
  * other child's has it. Undefined when the answer holds no list of tabs, or a row that cannot be read as a tab with an id and a
- * label, because that row may be this child's: the answer says nothing sure about it.
+ * label, an empty one included, because that row may be this child's: the answer says nothing sure about it.
  */
 function tabsLabelled(stdout: string, label: string): string[] | undefined {
 	const tabs = field(parseJson(stdout), "result", "tabs");
@@ -300,7 +318,7 @@ function tabsLabelled(stdout: string, label: string): string[] | undefined {
 	for (const tab of tabs) {
 		const id = field(tab, "tab_id");
 		const name = field(tab, "label");
-		if (typeof id !== "string" || typeof name !== "string") return undefined;
+		if (typeof id !== "string" || id === "" || typeof name !== "string" || name === "") return undefined;
 		if (name === label) found.push(id);
 	}
 	return found;
@@ -316,8 +334,17 @@ const tuiOps: HostOps = {
 		const created = parseJson(tab.stdout);
 		const tabId = field(created, "result", "tab", "tab_id");
 		const paneId = field(created, "result", "root_pane", "pane_id");
+		// The tab is in the workspace the host says, which is the one asked for, or else the host's own choice.
+		const made = field(created, "result", "tab", "workspace_id");
 		// What the host made is saved before anything uses it, so that a Pi that dies from here on leaves nothing it cannot find.
-		const ref: ChildRef = { host: "tui", name, hostName, workspaceId, tabId: typeof tabId === "string" ? tabId : undefined, paneId: typeof paneId === "string" ? paneId : undefined };
+		const ref: ChildRef = {
+			host: "tui",
+			name,
+			hostName,
+			workspaceId: typeof made === "string" && made !== "" ? made : workspaceId,
+			tabId: typeof tabId === "string" ? tabId : undefined,
+			paneId: typeof paneId === "string" ? paneId : undefined,
+		};
 		onCreated(ref);
 		if (typeof tabId !== "string" || typeof paneId !== "string") {
 			const unusable = new Error(`herdr tab create returned no tab and pane ids: ${tab.stdout.trim()}`);

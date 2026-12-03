@@ -24,7 +24,7 @@ async function startSettling(h: ReturnType<typeof harness>, names: string[]) {
 		h.hosts.respond(`hc wait|${name}`, { gate: gates[name], stdout: HC_DONE });
 	}
 	for (const name of names) {
-		const child = childOf(await h.call({ ...startParams, name }));
+		const child = childOf(await bounded(h.call({ ...startParams, name })));
 		writeSession(child.sessionDir, [user("x"), assistant(`reply of ${name}`, "stop")]);
 	}
 	return gates;
@@ -34,7 +34,7 @@ async function startSettling(h: ReturnType<typeof harness>, names: string[]) {
 async function startGated(h: ReturnType<typeof harness>, name = "review") {
 	const gate = h.hosts.gate(name);
 	h.hosts.respond(`hc wait|${name}`, { gate, stdout: HC_DONE });
-	const child = childOf(await h.call({ ...startParams, name }));
+	const child = childOf(await bounded(h.call({ ...startParams, name })));
 	return { child, gate };
 }
 

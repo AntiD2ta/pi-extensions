@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
 import { existsSync, mkdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { basename, dirname, join } from "node:path";
 import test from "node:test";
 
 import { envelope } from "../acceptance.ts";
 import { childOf, type Harness, harness, hostNameOf, newSession, startParams, untilGuarded, untilUnguarded } from "./harness.ts";
-import { bounded, setEnv, touch, until, user, writeSession } from "./support.ts";
+import { anotherPi, bounded, setEnv, touch, until, user, writeSession } from "./support.ts";
 
 const piArgs = (sessionDir: string, extra: string[] = [], tools: string[] = ["--tools", "read,grep,find,ls"], approve = "--no-approve") => [
 	"--model", "provider/model",
@@ -274,7 +276,7 @@ test("TUI: a tab that cannot be renamed is no failed start: the child runs, the 
 	const result = await h.call(startParams);
 
 	assert.equal(childOf(result).status, "pending");
-	assert.match(result.content[0].text, /Started "review"[^\n]*\nNote: the tab keeps the label review-[0-9a-f]{6}: herdr tab rename failed: server busy$/);
+	assert.match(result.content[0].text, /Started "review"[^\n]*\nNote: the tab keeps the label review-[0-9a-f]{16}: herdr tab rename failed: server busy$/);
 	assert.deepEqual(h.calls().map((call) => call.slice(1, 3).join(" ")), ["tab create", "tab rename", "agent start", "agent prompt"]);
 	await untilGuarded(h, childOf(result).hostName);
 });
@@ -293,7 +295,7 @@ test("TUI: a rename the host never answers is given up on, as a failed one is: t
 	}
 
 	assert.equal(childOf(result).status, "pending");
-	assert.match(result.content[0].text, /Started "review"[^\n]*\nNote: the tab keeps the label review-[0-9a-f]{6}: herdr tab rename failed: killed by SIGTERM$/);
+	assert.match(result.content[0].text, /Started "review"[^\n]*\nNote: the tab keeps the label review-[0-9a-f]{16}: herdr tab rename failed: killed by SIGTERM$/);
 	assert.deepEqual(h.calls().map((call) => call.slice(1, 3).join(" ")), ["tab create", "tab rename", "agent start", "agent prompt"]);
 	await untilGuarded(h, childOf(result).hostName);
 });
@@ -306,6 +308,25 @@ test("TUI: HERDR_BIN_PATH picks the herdr binary and no workspace flag is sent w
 	const calls = h.calls();
 	assert.deepEqual(calls.map((call) => call[0]), ["my-herdr", "my-herdr", "my-herdr", "my-herdr"]);
 	assert.deepEqual(calls[0], ["my-herdr", "tab", "create", "--cwd", h.cwd, "--label", child.hostName, "--no-focus"]);
+});
+
+test("TUI: the workspace the host made the tab in is the child's when none was asked for", async (t) => {
+	const h = harness(t, "tui");
+	setEnv(t, { HERDR_WORKSPACE_ID: undefined });
+	h.hosts.respond("herdr tab create", { stdout: JSON.stringify({ result: { tab: { tab_id: "w7:t-review", workspace_id: "w7" }, root_pane: { pane_id: "w7:p-review" } } }) });
+
+	const child = childOf(await h.call(startParams));
+
+	assert.ok(!h.calls()[0].includes("--workspace"), "none was asked for");
+	assert.equal(child.workspaceId, "w7");
+	assert.equal(h.session.children().at(-1)?.[1].workspaceId, "w7", "and the session keeps it");
+});
+
+test("TUI: a workspace that was asked for is the one the child's tab was made in", async (t) => {
+	const h = harness(t, "tui");
+	h.hosts.respond("herdr tab create", { stdout: JSON.stringify({ result: { tab: { tab_id: "w1:t-review", workspace_id: "w1" }, root_pane: { pane_id: "w1:p-review" } } }) });
+
+	assert.equal(childOf(await h.call(startParams)).workspaceId, "w1");
 });
 
 test("TUI: a name must start with a letter", async (t) => {
@@ -346,6 +367,49 @@ for (const host of ["app", "tui"] as const) {
 		});
 	}
 }
+
+for (const host of ["app", "tui"] as const) {
+	test(`${host}: a guardian that cannot be started fails the start before the host makes anything, and leaves nothing behind`, async (t) => {
+		const h = harness(t, host);
+		const real = process.execPath;
+		// A node that is not there: spawn gives no pid.
+		process.execPath = join(h.tmp, "node");
+		t.after(() => {
+			process.execPath = real;
+		});
+
+		await assert.rejects(h.call(startParams), /cannot guard "review" \(review-[0-9a-f]{16}\): its guardian could not be started/);
+
+		assert.deepEqual(h.calls(), [], "the host was asked nothing, so nothing was made");
+		assert.deepEqual(h.sessionDirs(), []);
+		assert.deepEqual(h.guardians(), []);
+		assert.match((await h.call({ action: "list" })).content[0].text, /No subagents/);
+	});
+}
+
+test("a start that finds the guard of its host name held by another Pi is refused before the host makes anything, and never lets that Pi's guard go: its guardian still ends the child", async (t) => {
+	const h = harness(t, "app");
+	// The host name's chance is fixed, so that the guard another Pi holds can be the one this start would make.
+	const hostName = "review-0123456789abcdef";
+	const real = crypto.randomBytes;
+	t.mock.method(crypto, "randomBytes", (size: number) => (size === 8 ? Buffer.from("0123456789abcdef", "hex") : real(size)));
+	syncBuiltinESMExports();
+	t.after(() => {
+		t.mock.restoreAll();
+		syncBuiltinESMExports();
+	});
+	const other = await anotherPi(t, { host: "app", name: "review", hostName, address: "t-review" }, 50);
+	await until(() => h.guardians(hostName).length === 1);
+	const [theirs] = h.guardians(hostName);
+
+	await assert.rejects(h.call(startParams), /cannot guard "review" \(review-0123456789abcdef\): its guard names another Pi as its owner/);
+
+	assert.deepEqual(h.calls(), [], "the host was asked nothing");
+	assert.deepEqual(h.guardians(hostName), [theirs], "and the guardian of the other Pi is still the one that serves the child");
+	other.kill();
+	await until(() => h.calls().length === 2);
+	assert.deepEqual(h.calls(), [["hc", "kill", "t-review"], ["hc", "rm", "t-review"]], "so that Pi's child is still ended once it is gone");
+});
 
 test("a missing profile-file child extension refuses the start and names the path", async (t) => {
 	const h = harness(t, "app");
@@ -388,7 +452,7 @@ test("App: an answer without an address kills and removes the possibly started t
 	h.hosts.respond("hc run", { stdout: "started" });
 	await assert.rejects(h.call(startParams), /returned no address/);
 	const hostName = h.calls()[0][h.calls()[0].indexOf("--name") + 1];
-	assert.match(hostName, /^review-[0-9a-f]{6}$/);
+	assert.match(hostName, /^review-[0-9a-f]{16}$/);
 	assert.deepEqual(h.calls().slice(1), [["hc", "kill", hostName], ["hc", "rm", hostName]]);
 	assert.deepEqual(h.sessionDirs(), []);
 });

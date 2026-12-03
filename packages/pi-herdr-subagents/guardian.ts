@@ -4,7 +4,7 @@
 // `node --experimental-strip-types guardian.ts <guard file> <poll ms> <guardian id> <give up ms>`.
 import { execFileSync, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -13,12 +13,10 @@ import { type ChildRef, hostOps } from "./host.ts";
 import { agentDir } from "./profiles.ts";
 import { clip, isRecord, isStringArray } from "./util.ts";
 
-/** How often a guardian looks at the Pi that owns its child, how long it goes on trying to remove the child before it gives up, and how long a Pi waits for another that is changing the same guard file. */
+/** How often a guardian looks at the Pi that owns its child, and how long it goes on trying to remove the child before it gives up. */
 export interface GuardTiming {
 	guardMs: number;
 	giveUpMs: number;
-	/** The wait for a guard file that another process is changing: 10 seconds when it is not given. */
-	lockMs?: number;
 }
 
 export const GUARD_TIMING: GuardTiming = { guardMs: 2000, giveUpMs: 24 * 60 * 60 * 1000 };
@@ -101,147 +99,77 @@ function isAlive(pid: number): boolean {
 	}
 }
 
-/** A field of a process, as `ps` prints it, or undefined when that cannot be read. */
-function processField(pid: number, field: "lstart" | "stat"): string | undefined {
+/** What `ps` says of a process, in one look: its state, and when it started as it prints that. Undefined when `ps` cannot say. */
+function look(pid: number): { state: string; start: string } | undefined {
 	try {
-		return execFileSync("ps", ["-o", `${field}=`, "-p", String(pid)], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 5000 }).trim() || undefined;
+		const seen = /^(\S+)\s+(.+)$/.exec(execFileSync("ps", ["-o", "stat=,lstart=", "-p", String(pid)], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 5000 }).trim());
+		return seen ? { state: seen[1], start: seen[2] } : undefined;
 	} catch {
 		return undefined;
 	}
 }
 
 /** When a process started, as `ps` prints it, or undefined when that cannot be read. */
-export const processStart = (pid: number) => processField(pid, "lstart");
-
-/** Alive, and not only waiting for its parent to collect it. */
-const isRunning = (pid: number) => isAlive(pid) && !processField(pid, "stat")?.startsWith("Z");
+export const processStart = (pid: number) => look(pid)?.start;
 
 /** This Pi process. */
 let self: Owner | undefined;
 const me = (): Owner => (self ??= { pid: process.pid, start: processStart(process.pid) });
 const isMine = ({ pid, start }: Owner) => pid === me().pid && start === me().start;
 
-/** Whether the owner is alive and is still the process the guard was written for. A start time that cannot be read says nothing. */
-function ownerAlive({ pid, start }: Owner): boolean {
-	if (!isAlive(pid)) return false;
-	const now = start === undefined ? undefined : processStart(pid);
-	return now === undefined || now === start;
-}
-
-/** Whether the guardian a file names is still that process. A start time that cannot be read says nothing. */
-const guardianAlive = ({ pid, start }: Guardian) => pid !== undefined && ownerAlive({ pid, start });
-
-/** Block this thread for `ms`: the takeover is one step, and waits where it stands without giving up the thread. */
-const blockFor = (ms: number) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
-
-/** The longest a guardian is given to end after each signal. */
-const STOP_WAIT_MS = 1000;
-
 /**
- * What a look at the guardian a file names finds. `unknown` is a process that holds its pid and cannot be told from it: the file
- * holds no start time to compare, or `ps` could not read this one.
+ * Whether the process a pid and a start time name still runs: the one test of every process the guard files name, the owner and the
+ * guardian alike. It is gone when no process has the pid, when the one that has it only waits to be collected, and when the one that
+ * has it started at another time. It is unknown, and never taken for gone, when it cannot be told from another process: no start time
+ * was kept, no pid was kept, or `ps` cannot read it.
  */
-function standing({ pid, start }: Guardian): "running" | "gone" | "unknown" {
-	if (pid === undefined || !isRunning(pid)) return "gone";
+function lifeOf({ pid, start }: { pid?: number; start?: string }): "running" | "gone" | "unknown" {
+	if (pid === undefined) return "unknown";
+	if (!isAlive(pid)) return "gone";
+	const seen = look(pid);
+	if (seen === undefined) return isAlive(pid) ? "unknown" : "gone";
+	if (seen.state.startsWith("Z")) return "gone";
 	if (start === undefined) return "unknown";
-	const now = processStart(pid);
-	if (now === undefined) return isRunning(pid) ? "unknown" : "gone";
-	// A pid that another process holds now is no guardian.
-	return now === start ? "running" : "gone";
+	return seen.start === start ? "running" : "gone";
 }
 
-/**
- * Ask the guardian a file names to end, and wait until it has. True once it is gone. False when it is not: it still runs, or what
- * runs under its pid cannot be told from it, and then nothing is signalled. The guardian is looked at again before each signal,
- * because after the first one its pid may be some other process's.
- */
-function tryStopGuardian(guardian: Guardian): boolean {
-	for (const signal of ["SIGTERM", "SIGKILL"] as const) {
-		if (guardian.pid === undefined || standing(guardian) !== "running") break;
-		try {
-			process.kill(guardian.pid, signal);
-		} catch {
-			break;
-		}
-		const deadline = Date.now() + STOP_WAIT_MS;
-		while (standing(guardian) === "running" && Date.now() < deadline) blockFor(10);
-	}
-	return standing(guardian) === "gone";
-}
-
-/** The longest a process waits for another that is changing the same guard file, which takes that one seconds at most. */
-const LOCK_WAIT_MS = 10_000;
-
-/** The process that holds a lock, which the lock itself names, or undefined when it names none. */
-function lockHolder(lock: string): Owner | undefined {
-	try {
-		const holder: unknown = JSON.parse(readlinkSync(lock));
-		return isRecord(holder) && typeof holder.pid === "number" ? { pid: holder.pid, start: typeof holder.start === "string" ? holder.start : undefined } : undefined;
-	} catch {
-		return undefined;
-	}
-}
-
-/**
- * Run `work` while no other process changes this guard file: the processes that take a child over, or let a stranded child go,
- * take turns, so that none reads what another is in the middle of changing. A lock whose holder is gone is broken. False when
- * another process kept the file for too long, and `work` did not run.
- */
-function exclusively(file: string, work: () => void, lockMs = LOCK_WAIT_MS): boolean {
-	makeGuardDir(file);
-	const lock = `${file}.lock`;
-	const deadline = Date.now() + lockMs;
-	for (;;) {
-		try {
-			// The holder is the text of the link itself, so that no lock is ever seen without one.
-			symlinkSync(JSON.stringify(me()), lock);
-			break;
-		} catch (error) {
-			if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-		}
-		const holder = lockHolder(lock);
-		// A holder that is gone, or that only waits to be collected, is working on nothing.
-		if (holder && !(isRunning(holder.pid) && ownerAlive(holder))) rmSync(lock, { force: true });
-		else if (Date.now() >= deadline) return false;
-		else blockFor(20);
-	}
-	try {
-		work();
-	} finally {
-		rmSync(lock, { force: true });
-	}
-	return true;
-}
+/** Whether the owner is alive and is still the process the guard was written for. One that cannot be told counts as alive. */
+const ownerAlive = (owner: Owner) => lifeOf(owner) !== "gone";
 
 /**
  * Make sure a guardian serves the child, and knows where the host holds it. This runs before the host makes anything,
- * with the name alone, and again as the host's ids become known. A live guardian of this Pi is kept. A guard another
- * process left, or a guardian that died, is taken over: the guardian the file names is ended first, and only then is the
- * new one named in the file, so that two never run for one child. Returns undefined once a guardian of this Pi serves the
- * child, and otherwise why none does: a guardian that is not confirmed gone is left in charge, with its owner as it was, and
- * so is a file that another process keeps. The note of a guardian that gave up stays until the parent has been told of it.
+ * with the name alone, and again as the host's ids become known. A guardian of this Pi that runs, or that cannot be told from
+ * another process, is kept, and one that is gone is replaced, so that two never run for one child. A child that another Pi owns is
+ * that Pi's: nothing here takes it, and the guard stays as it is. Returns undefined once a guardian of this Pi serves the child,
+ * and otherwise why none does.
  */
 export function guardChild({ host, name, hostName, workspaceId, address, tabId, paneId }: ChildRef, timing: GuardTiming, abandoned = false): string | undefined {
 	const file = guardFile(hostName);
-	let problem: string | undefined;
-	const adopt = () => {
-		const held = readGuard(file);
-		const guard: Guard = { host, name, hostName, workspaceId, address, tabId, paneId, owner: me(), abandoned: abandoned || held?.abandoned, gaveUp: held?.gaveUp };
-		if (held?.guardian && isMine(held.owner) && guardianAlive(held.guardian)) return writeGuard(file, { ...guard, guardian: held.guardian });
-		if (held?.guardian && !tryStopGuardian(held.guardian)) {
-			problem = `the guardian that serves it${held.guardian.pid === undefined ? "" : ` (process ${held.guardian.pid})`} is still running, or cannot be told from another process, so it stays in charge and no guardian of this Pi was started`;
-			return;
-		}
-		const id = randomBytes(6).toString("hex");
-		writeGuard(file, { ...guard, guardian: { id } });
-		const pid = spawnGuardian(file, id, timing);
-		writeGuard(file, { ...guard, guardian: { id, pid, start: pid === undefined ? undefined : processStart(pid) } });
-	};
-	return exclusively(file, adopt, timing.lockMs) ? problem : "another process is changing its guard file";
+	const held = readGuard(file);
+	if (held && !isMine(held.owner)) return `its guard names another Pi as its owner (pid ${held.owner.pid}), which keeps the child`;
+	const guard: Guard = { host, name, hostName, workspaceId, address, tabId, paneId, owner: me(), abandoned: abandoned || held?.abandoned, gaveUp: held?.gaveUp };
+	if (held?.guardian && lifeOf(held.guardian) !== "gone") {
+		writeGuard(file, { ...guard, guardian: held.guardian });
+		return undefined;
+	}
+	const id = randomBytes(6).toString("hex");
+	writeGuard(file, { ...guard, guardian: { id } });
+	const pid = spawnGuardian(file, id, timing);
+	if (pid === undefined) {
+		// No guardian serves the file: it is put back as it was, so that nothing says one does.
+		if (held) writeGuard(file, held);
+		else rmSync(file, { force: true });
+		return "its guardian could not be started";
+	}
+	writeGuard(file, { ...guard, guardian: { id, pid, start: processStart(pid) } });
 }
 
-/** The child is removed, so its guardian has nothing left to do. */
-export const releaseGuard = (hostName: string) => rmSync(guardFile(hostName), { force: true });
+/** The child is removed, so its guardian has nothing left to do. Only the guard of this Pi goes: another Pi's is its own. */
+export function releaseGuard(hostName: string): void {
+	const file = guardFile(hostName);
+	const held = readGuard(file);
+	if (held && isMine(held.owner)) rmSync(file, { force: true });
+}
 
 function allGuards(): Guard[] {
 	let names: string[] = [];
@@ -260,30 +188,27 @@ function allGuards(): Guard[] {
 export const ownGuards = (): Guard[] => allGuards().filter((guard) => isMine(guard.owner));
 
 /**
- * The children whose guardian gave up on removing them: those that no guardian serves now, whoever owned them, and those that
- * this Pi adopted since, whose note stays until the parent has been told. One that a guardian of another Pi serves is that Pi's.
+ * Who answers for a child, as its guard says, which decides whether this Pi may take it. `free`: no guard names anyone. `mine`: this
+ * Pi owns it. `other`: another Pi that lives owns it, and it is that Pi's. The rest are children whose owner is gone: `pending`,
+ * their guardian is removing them; `stranded`, no guardian will, because it gave up or is gone; `unknown`, a guardian that cannot
+ * be told from another process, so that nothing is known of what it does.
  */
-export const strandedGuards = (): Guard[] =>
-	allGuards().filter((guard) => guard.gaveUp !== undefined && (isMine(guard.owner) || !(guard.guardian && guardianAlive(guard.guardian))));
+export type Charge = { who: "free" | "mine" | "pending" | "stranded" | "unknown" } | { who: "other"; pid: number };
 
-/**
- * The parent has been told of `told`: if the guard is still as it was then, one that nothing serves goes, and one that a guardian
- * of this Pi serves loses only its note. A guard that another guardian has taken over since, or that gave up again, is not the one
- * the parent was told of, and stays.
- */
-export function releaseStranded(told: Guard, { lockMs }: GuardTiming): void {
-	const file = guardFile(told.hostName);
-	exclusively(
-		file,
-		() => {
-			const held = readGuard(file);
-			if (!held || held.gaveUp?.at !== told.gaveUp?.at) return;
-			if (isMine(held.owner)) writeGuard(file, { ...held, gaveUp: undefined });
-			else if (!(held.guardian && guardianAlive(held.guardian))) rmSync(file, { force: true });
-		},
-		lockMs,
-	);
+export function chargeOf(guard: Guard | undefined): Charge {
+	if (!guard) return { who: "free" };
+	if (guard.gaveUp) return { who: "stranded" };
+	if (isMine(guard.owner)) return { who: "mine" };
+	if (ownerAlive(guard.owner)) return { who: "other", pid: guard.owner.pid };
+	const guardian = lifeOf(guard.guardian ?? {});
+	return { who: guardian === "running" ? "pending" : guardian === "gone" ? "stranded" : "unknown" };
 }
+
+/** The children no guardian will remove, because it gave up or is gone with its owner: whoever owned them, they are told to the parent. */
+export const strandedGuards = (): Guard[] => allGuards().filter((guard) => chargeOf(guard).who === "stranded");
+
+/** The parent has been told of a stranded child, so its guard has nothing more to keep. Nothing serves it, whoever it names as its owner. */
+export const releaseStranded = (hostName: string) => rmSync(guardFile(hostName), { force: true });
 
 /** Wait `ms`, looking at the file every `slice`, so a guardian that is replaced or released does not sleep it out. */
 async function pause(file: string, id: string, ms: number, slice: number): Promise<void> {
@@ -292,14 +217,14 @@ async function pause(file: string, id: string, ms: number, slice: number): Promi
 
 /**
  * Remove the child, trying again after a growing pause until the host says it is gone, or `giveUpMs` have passed. The
- * file is only touched while it still names this guardian: one that took the child over keeps its own.
+ * file is only touched while it still names this guardian: one that replaced it keeps its own.
  */
 async function cleanUp(file: string, id: string, { guardMs, giveUpMs }: GuardTiming): Promise<void> {
 	const since = Date.now();
 	for (let attempt = 0; ; attempt++) {
 		const held = readGuard(file);
 		if (held?.guardian?.id !== id) return;
-		// Another guardian that takes the child over in the middle of it ends this one before its next command.
+		// A guardian that replaces this one in the middle of it ends this one before its next command.
 		const warnings = await hostOps(held.host).cleanup(held, false, () => readGuard(file)?.guardian?.id === id);
 		const now = readGuard(file);
 		if (now?.guardian?.id !== id) return;

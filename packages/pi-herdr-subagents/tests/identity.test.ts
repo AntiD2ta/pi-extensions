@@ -21,8 +21,8 @@ for (const host of ["app", "tui"] as const) {
 		const other = h.load({ session: newSession("session-2") });
 		const two = childOf(await other.call(startParams));
 
-		assert.match(one.hostName, /^review-[0-9a-f]{6}$/);
-		assert.match(two.hostName, /^review-[0-9a-f]{6}$/);
+		assert.match(one.hostName, /^review-[0-9a-f]{16}$/);
+		assert.match(two.hostName, /^review-[0-9a-f]{16}$/);
 		assert.notEqual(one.hostName, two.hostName, "two parents starting `review` do not share a host name");
 		assert.equal(one.name, "review");
 		const first = h.calls().find((call) => call[1] === (host === "app" ? "run" : "tab"));
@@ -32,12 +32,12 @@ for (const host of ["app", "tui"] as const) {
 	});
 }
 
-test("a 32-character name still leaves a host name hc accepts: at most 32 of a-z, 0-9, - and _", async (t) => {
+test("a 32-character name still leaves a host name hc accepts: at most 32 of a-z, 0-9, - and _, with a suffix long enough that no other child shares it", async (t) => {
 	const h = harness(t, "app");
 	const child = childOf(await h.call({ ...startParams, name: "a".repeat(20) + "_" + "b".repeat(11) }));
 	assert.ok(child.hostName.length <= 32, child.hostName);
 	assert.match(child.hostName, /^[a-z0-9_-]{1,32}$/);
-	assert.ok(child.hostName.startsWith("aaaaaaaaaaaaaaaaaaaa_bbbb"), "the name is still recognisable");
+	assert.match(child.hostName, /^aaaaaaaaaaaaaaa-[0-9a-f]{16}$/, "the start of the name is still recognisable, and the suffix is 64 bits of chance");
 });
 
 test("App: every command after the start targets the terminal's address, never the name", async (t) => {
@@ -171,7 +171,8 @@ test("shutdown aborts a probe that is still running, so nothing is left asking t
 
 	await bounded(next.shutdown("reload"));
 
-	// The probe's own timeout would end it after 10 seconds, so it must be shut down well before that.
+	// The probe's own timeout would end it after 10 seconds, so it must be shut down well before that. This bound is shorter than the
+	// suite's on purpose: it is what tells a probe that the shutdown aborted from one that only timed out.
 	await until(() => !alive(pid), 5_000);
 	await bounded(starting);
 });
@@ -187,7 +188,8 @@ test("shutdown aborts a monitor's probe too", async (t) => {
 
 	await bounded(h.shutdown("reload"));
 
-	// The probe's own timeout would end it after 10 seconds, so it must be shut down well before that.
+	// The probe's own timeout would end it after 10 seconds, so it must be shut down well before that. This bound is shorter than the
+	// suite's on purpose: it is what tells a probe that the shutdown aborted from one that only timed out.
 	await until(() => !alive(pid), 5_000);
 	void hold;
 });

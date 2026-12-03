@@ -1,4 +1,5 @@
-// Runs the extension the way a Pi parent would, in its own process, so a test can kill it.
+// Runs the extension the way a Pi parent would, in its own process, so a test can kill it. Before it says "ready" it prints the
+// entries its session holds, as one line of JSON, so that a test can resume that session in another Pi.
 // Usage: node --experimental-strip-types parent-harness.ts <child name> [clean | reload | switch | read | creating | stuck]
 //   clean:    quit after starting the child
 //   reload:   reload the extension on the same session after starting the child
@@ -63,5 +64,6 @@ if (mode === "switch") {
 	await first.shutdown("new");
 	await load([], "session-b").start("new");
 }
+console.log(JSON.stringify(entries));
 console.log("ready");
 setInterval(() => {}, 1000);

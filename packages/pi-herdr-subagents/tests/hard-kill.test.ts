@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
 
 import { type Harness, harness, hostNameOf, untilGuarded, untilUnguarded } from "./harness.ts";
-import { runScript, until } from "./support.ts";
+import { bounded, runScript, until } from "./support.ts";
 
 type Mode = "clean" | "reload" | "switch" | "read" | "creating" | "stuck";
 
@@ -45,7 +45,7 @@ for (const host of ["app", "tui"] as const) {
 		await untilGuarded(h, hostName);
 
 		parent.kill("SIGKILL");
-		await exited;
+		await bounded(exited);
 		await until(() => perHost[host].done(h.calls()));
 
 		assert.deepEqual(h.calls().slice(perHost[host].started), endedBy(host, hostName));
@@ -56,7 +56,7 @@ for (const host of ["app", "tui"] as const) {
 test("after a clean shutdown the guardian stands down: the parent's exit triggers no second cleanup", async (t) => {
 	const h = harness(t, "app");
 	const { exited } = await startParent(t, "clean");
-	await exited;
+	await bounded(exited);
 	// The guardian ends on its own once the child is let go, and only then can it be said to have done nothing.
 	await untilUnguarded(h, hostNameOf(h.calls()));
 	assert.deepEqual(h.calls().slice(1), [["hc", "kill", "t-orphan"], ["hc", "rm", "t-orphan"]]);
@@ -73,7 +73,7 @@ for (const host of ["app", "tui"] as const) {
 			await untilGuarded(h, hostName);
 
 			parent.kill("SIGKILL");
-			await exited;
+			await bounded(exited);
 			await until(() => perHost[host].done(h.calls()));
 
 			assert.deepEqual(h.calls().slice(perHost[host].started), endedBy(host, hostName));
@@ -94,7 +94,7 @@ for (const host of ["app", "tui"] as const) {
 			const before = asked();
 
 			parent.kill("SIGKILL");
-			await exited;
+			await bounded(exited);
 			await until(() => asked() > before);
 			assert.equal(h.guardians(hostName).length, 1, "the host has not let the guardian remove it yet");
 			await until(() => asked() > before + 1);
@@ -117,7 +117,7 @@ test("App: a parent killed while its terminal is still being made leaves none be
 	assertGuardedWhenAsked(h, 0);
 
 	parent.kill("SIGKILL");
-	await exited;
+	await bounded(exited);
 	await until(() => h.calls().some((call) => call[1] === "rm"));
 
 	assert.deepEqual(h.calls().slice(1), [["hc", "kill", hostName], ["hc", "rm", hostName]]);
@@ -137,7 +137,7 @@ test("TUI: a parent killed while the tab is still being made leaves no tab behin
 	h.hosts.respond("herdr tab list", { stdout: JSON.stringify({ result: { type: "tab_list", tabs: [{ tab_id: "w1:t-orphan", label: hostName }, { tab_id: "w1:t-other", label: "orphan" }] } }) });
 
 	parent.kill("SIGKILL");
-	await exited;
+	await bounded(exited);
 	await until(() => h.calls().some((call) => call[2] === "close"));
 
 	assert.deepEqual(h.calls().slice(1), [["herdr", "agent", "send-keys", hostName, "ctrl+d"], ["herdr", "tab", "list", "--workspace", "w1"], ["herdr", "tab", "close", "w1:t-orphan"]]);
@@ -156,7 +156,7 @@ test("TUI: a parent killed while it closes a tab it cannot use leaves no tab beh
 	assertGuardedWhenAsked(h, 1);
 
 	parent.kill("SIGKILL");
-	await exited;
+	await bounded(exited);
 	await until(() => h.calls().filter((call) => call[2] === "close").length === 2);
 
 	assert.deepEqual(h.calls().filter((call) => call[2] === "close"), [["herdr", "tab", "close", "w1:t-orphan"], ["herdr", "tab", "close", "w1:t-orphan"]], "the guardian closed the tab by its id");
@@ -173,7 +173,7 @@ test("TUI: a parent killed while the agent is still starting leaves no tab behin
 	assertGuardedWhenAsked(h, 2);
 
 	parent.kill("SIGKILL");
-	await exited;
+	await bounded(exited);
 	await until(() => h.calls().some((call) => call[2] === "close"));
 
 	assert.deepEqual(h.calls().slice(3), [["herdr", "agent", "send-keys", hostName, "ctrl+d"], ["herdr", "tab", "close", "w1:t-orphan"]]);
@@ -190,7 +190,7 @@ test("TUI: a parent killed while the tab is being renamed leaves no tab behind: 
 	assertGuardedWhenAsked(h, 1);
 
 	parent.kill("SIGKILL");
-	await exited;
+	await bounded(exited);
 	await until(() => h.calls().some((call) => call[2] === "close"));
 
 	assert.deepEqual(h.calls().slice(2), [["herdr", "agent", "send-keys", hostName, "ctrl+d"], ["herdr", "tab", "close", "w1:t-orphan"]]);

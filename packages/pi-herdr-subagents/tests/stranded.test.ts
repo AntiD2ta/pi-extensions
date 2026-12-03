@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { readFileSync, writeFileSync } from "node:fs";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { type Guard, guardFile, writeGuard } from "../guardian.ts";
-import { childOf, converse, harness, newSession, startParams, untilGuarded } from "./harness.ts";
-import { anotherPi, bounded, guardianPids } from "./support.ts";
+import { type Guard, guardFile, processStart, writeGuard } from "../guardian.ts";
+import { childOf, converse, harness, newSession, startParams, untilUnguarded } from "./harness.ts";
+import { bounded, fakeParent, goneParent } from "./support.ts";
 
 /** What a guardian leaves when it gave up: the guard file stays, with a note of what the host last said. */
 const stranded = (hostName: string, extra: Partial<Guard> = {}): Guard => ({
@@ -178,41 +179,70 @@ test("a report that landed after the start, while the parent was in a run, lets 
 	assert.equal(other.sent.length, 0);
 });
 
-test("a child that this session adopts is guarded again, and its report still comes: its note stays until the parent has been told", async (t) => {
+test("a child of this session whose guardian gave up is reported and not taken: nothing guards it again, and its guard goes once the parent has been told", async (t) => {
 	const h = harness(t, "app");
 	await h.start();
 	const child = childOf(await h.call(startParams));
 	await h.shutdown("reload");
-	// While Pi was away, the guardian of the child gave up.
+	// While Pi was away, its owner died and the guardian of the child gave up.
 	writeGuard(guardFile(child.hostName), stranded(child.hostName, { name: "review", address: "t-review" }));
+	await untilUnguarded(h, child.hostName);
 
 	const next = h.load();
 	await next.start("reload");
 
-	assert.equal(next.sent.length, 1, "the host still has it, and the parent is told that its guardian gave up");
+	assert.equal(next.sent.length, 1, "the parent is told that its guardian gave up");
 	assert.match(next.sent[0].message.content, new RegExp(`stranded: review \\(host name ${child.hostName}\\)`));
-	await untilGuarded(h, child.hostName);
+	assert.deepEqual(h.guardians(child.hostName), [], "and this Pi took nothing over");
 
-	// Once the parent has been told, the child is its session's again: the note goes, and the guardian stays.
+	// Once the parent has been told, the guard goes: another session has nothing to tell.
 	converse(h.session);
 	await next.endRun();
 	const other = h.load({ session: newSession("session-2") });
 	await other.start("new");
 	assert.equal(other.sent.length, 0);
-	assert.equal(h.guardians(child.hostName).length, 1, "and the child is still guarded");
 });
 
-test("a child that another Pi adopted since is that Pi's: it is neither reported nor let go by this one", async (t) => {
+test("a child whose owner and guardian are both gone is reported too, though its guardian never gave up", async (t) => {
 	const h = harness(t, "app");
-	const hostName = "ghost-aaaaaa";
-	writeGuard(guardFile(hostName), stranded(hostName, { name: "review", address: "t-review" }));
-	// Another Pi, as a process of its own, takes the child over and guards it again.
-	await anotherPi(t, { host: "app", name: "review", hostName, address: "t-review" }, 60_000);
+	const dead = await goneParent(t);
+	writeGuard(guardFile("ghost-aaaaaa"), stranded("ghost-aaaaaa", { owner: { pid: dead.pid }, guardian: { id: "gone", pid: dead.pid }, gaveUp: undefined }));
+
+	await h.start("startup");
+
+	assert.equal(h.sent.length, 1);
+	assert.match(h.sent[0].message.content, /stranded: ghost \(host name ghost-aaaaaa\) is still on App terminal t-ghost\. Its owner and its guardian are gone, and the host has not confirmed the removal\. Remove it by hand: hc kill t-ghost, then hc rm t-ghost\./);
+	assert.doesNotMatch(h.sent[0].message.content, /gave up/);
+});
+
+test("a child that a guardian is still removing, or whose owner lives, is not stranded: nothing is reported", async (t) => {
+	const h = harness(t, "app");
+	const live = fakeParent(t);
+	const dead = await goneParent(t);
+	writeGuard(guardFile("cleaning-aaaaaa"), stranded("cleaning-aaaaaa", { name: "cleaning", owner: { pid: dead.pid }, guardian: { id: "other", pid: live.pid, start: processStart(live.pid) }, gaveUp: undefined }));
+	writeGuard(guardFile("owned-bbbbbb"), stranded("owned-bbbbbb", { name: "owned", owner: { pid: live.pid, start: processStart(live.pid) }, guardian: { id: "other", pid: dead.pid }, gaveUp: undefined }));
 
 	await h.start("startup");
 
 	assert.deepEqual(h.sent, []);
-	assert.equal(guardianPids(guardFile(hostName)).length, 1, "its guardian is still there");
+});
+
+test("a report whose line in the session file is not whole lets no guard go: another session tells it again", async (t) => {
+	const h = harness(t, "app");
+	writeGuard(guardFile("ghost-aaaaaa"), stranded("ghost-aaaaaa"));
+	h.hold = true;
+	await h.start("startup");
+	converse(h.session);
+	h.land();
+	// Pi's write stopped short of the end of the report's line, which is the last one in the file.
+	const file = h.session.file ?? "";
+	writeFileSync(file, readFileSync(file, "utf8").slice(0, -1));
+
+	await h.endRun();
+
+	const other = h.load({ session: newSession("session-2") });
+	await other.start("new");
+	assert.equal(reported(other.sent).length, 1, "the file never held the whole report, so it is told again");
 });
 
 test("a guardian that gives up after its limit leaves what the next session start reports", async (t) => {
@@ -234,7 +264,7 @@ test("a guardian that gives up after its limit leaves what the next session star
 	assert.match(h.sent[0].message.content, /hc rm failed: the terminal is still running/);
 });
 
-test("a guard that has not given up is no stranded child", async (t) => {
+test("a guard whose guardian cannot be told from another process is no stranded child", async (t) => {
 	const h = harness(t, "app");
 	writeGuard(guardFile("ghost-aaaaaa"), stranded("ghost-aaaaaa", { gaveUp: undefined }));
 

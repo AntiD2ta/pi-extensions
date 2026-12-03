@@ -168,12 +168,14 @@ export function makeReport(child: Subject, verdict: Verdict): Report {
 	return report;
 }
 
-/** Children whose guardian gave up removing them: where each is, what the host last said, and how to remove it by hand. */
+/** Children no guardian will remove, because it gave up or is gone with its owner: where each is, what the host last said, and how to remove it by hand. */
 export function renderStranded(guards: readonly Guard[]): string {
 	const items = guards.map((guard) => {
 		const { host, name, hostName, address, tabId, gaveUp } = guard;
 		const place = host === "app" ? `App terminal ${address ?? hostName}` : tabId ? `Herdr tab ${tabId}` : `a Herdr tab labelled ${hostName}`;
-		const said = gaveUp ? ` Its guardian gave up on ${new Date(gaveUp.at).toISOString()} without the host confirming the removal. The host last said: ${flat(gaveUp.warnings.join("; "), MAX_NOTE)}.` : "";
+		const said = gaveUp
+			? ` Its guardian gave up on ${new Date(gaveUp.at).toISOString()} without the host confirming the removal. The host last said: ${flat(gaveUp.warnings.join("; "), MAX_NOTE)}.`
+			: " Its owner and its guardian are gone, and the host has not confirmed the removal.";
 		return `stranded: ${name} (host name ${hostName}) is still on ${place}.${said} Remove it by hand: ${hostOps(host).manualCleanup(guard)}.`;
 	});
 	return within(`${REPORT_INTRO}\n\n${items.join("\n\n")}`, WHOLE);

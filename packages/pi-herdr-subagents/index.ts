@@ -7,7 +7,7 @@ import { type Static, Type } from "typebox";
 
 import { checkSession, envelope, failedWith, type Verdict } from "./acceptance.ts";
 import { CHILD_ENTRY, type Child, type ChildEntry, type Notice, type Report, restoreChildren, restoreReports } from "./children.ts";
-import { GUARD_TIMING, type Guard, type GuardTiming, guardChild, ownGuards, releaseGuard, releaseStranded, strandedGuards } from "./guardian.ts";
+import { type Charge, chargeOf, GUARD_TIMING, type GuardTiming, guardChild, guardFile, ownGuards, readGuard, releaseGuard, releaseStranded, strandedGuards } from "./guardian.ts";
 import { detectHost, hostOps, RollbackFailed } from "./host.ts";
 import { watchChild } from "./monitor.ts";
 import { agentDir, buildPiArgs, loadProfileFile, resolvePaths, resolveProfiles, trustedFolder } from "./profiles.ts";
@@ -68,8 +68,9 @@ type Recorded = Omit<Verdict, "text" | "detail">;
  * A child as the details of `list` hold it: the record, with how many messages it was sent in place of their text, which is
  * as long as the parent made it, and without what the host said, which its row shows cut. Its tools and its paths are cut to
  * the size their row allows, so that a page of them has a size too. Tools that do not fit are left out, and the list ends in `…`.
+ * `elsewhere` says why this Pi leaves the child alone, for a child that is not its own.
  */
-export type Listed = Omit<Child, "steers" | "hostNote"> & { steered: number };
+export type Listed = Omit<Child, "steers" | "hostNote"> & { steered: number; elsewhere?: string };
 
 export interface Details {
 	action: Params["action"];
@@ -98,10 +99,7 @@ function need(value: string | undefined, field: string, action: string): string 
 	return value;
 }
 
-/** A list of tool names as a reply shows it. */
-const toolText = (tools: readonly string[]) => clip(tools.join(",") || "none", MAX_TOOLS);
-
-/** The tool names that fit in MAX_TOOLS bytes as a row shows them, joined with commas. When some are left out the list ends in `…`. */
+/** The tool names that fit in MAX_TOOLS bytes, joined with commas as a reply and a row show them. When some are left out the list ends in `…`. */
 function toolList(tools: readonly string[]): string[] {
 	if (Buffer.byteLength(tools.join(",")) <= MAX_TOOLS) return [...tools];
 	const room = MAX_TOOLS - Buffer.byteLength(",…");
@@ -114,6 +112,9 @@ function toolList(tools: readonly string[]): string[] {
 	}
 	return [...kept, "…"];
 }
+
+/** A list of tool names as a reply or a row shows it: the same names, and the same cut, as the details of `list`. */
+const toolText = (tools: readonly string[]) => toolList(tools).join(",") || "none";
 
 function withoutReply(verdict: Verdict): Recorded {
 	const { text: _reply, detail: _detail, ...rest } = verdict;
@@ -131,10 +132,10 @@ function carried(details: unknown): Array<{ sessionDir: string; round: number }>
 	return children.flatMap((child) => (isRecord(child) && typeof child.sessionDir === "string" && typeof child.round === "number" ? [{ sessionDir: child.sessionDir, round: child.round }] : []));
 }
 
-/** What a stranded child's report is told apart by: its host name, and when its guardian gave up. */
-const strandedKey = ({ hostName, gaveUp }: Guard) => `${hostName}@${gaveUp?.at}`;
-
-/** The entries Pi has written to the session file. A line that is not a whole entry, such as one still being written, is skipped. */
+/**
+ * The entries Pi has written to the session file. A whole entry is a line that ends in a newline and parses: a line still being
+ * written, or one whose write stopped short, is skipped, because Pi's next append would follow it on the same line.
+ */
 function writtenEntries(file: string): unknown[] {
 	let text: string;
 	try {
@@ -142,7 +143,7 @@ function writtenEntries(file: string): unknown[] {
 	} catch {
 		return [];
 	}
-	return text.split("\n").flatMap((line) => {
+	return text.slice(0, text.lastIndexOf("\n") + 1).split("\n").flatMap((line) => {
 		try {
 			return [JSON.parse(line) as unknown];
 		} catch {
@@ -151,7 +152,7 @@ function writtenEntries(file: string): unknown[] {
 	});
 }
 
-/** The stranded children whose report the transcript holds. */
+/** The stranded children whose report the transcript holds, by host name: no other child ever has it. */
 function toldIn(entries: readonly unknown[]): Set<string> {
 	const told = new Set<string>();
 	for (const entry of entries) {
@@ -189,6 +190,8 @@ export default function (pi: ExtensionAPI, { queued, ...delays }: Partial<Timing
 	const inFlight = new Set<string>();
 	/** What each child is doing for a lifecycle action, so that actions on one child run one at a time. */
 	const locks = new Map<string, Promise<unknown>>();
+	/** The children whose guard leaves them to someone else, by session dir, with who answers for them and what to tell of it. This runtime lists them and leaves them alone. */
+	const elsewhere = new Map<string, { who: Charge["who"]; why: string }>();
 	/** Aborted when the session shuts down, so probes still running end with it. */
 	const lifetime = new AbortController();
 	let sessionId = "";
@@ -200,6 +203,31 @@ export default function (pi: ExtensionAPI, { queued, ...delays }: Partial<Timing
 	let busy = false;
 
 	const live = () => [...children.values()].filter((child) => child.status !== "stopped");
+
+	/** The running children this runtime acts on: those no guard leaves to someone else. */
+	const ours = () => live().filter((child) => !elsewhere.has(child.sessionDir));
+
+	/** A child left to someone else is not this runtime's to steer or stop. */
+	const refuse = (child: Child, action: string) => {
+		const left = elsewhere.get(child.sessionDir);
+		if (left) throw new Error(`"${child.name}" is not this Pi's to ${action}: ${left.why}`);
+	};
+
+	/** Why this runtime leaves the child to someone else, as its guard says. Undefined when it may take it: no guard names anyone, or the guard names this Pi. */
+	const leftBecause = (charge: Charge, child: Child): string | undefined => {
+		switch (charge.who) {
+			case "other":
+				return `owned by another Pi (pid ${charge.pid})`;
+			case "pending":
+				return "owner exited; cleanup pending";
+			case "stranded":
+				return `cleanup unconfirmed; manual removal required: ${ops.manualCleanup(child)}`;
+			case "unknown":
+				return "owner exited; whether its guardian is cleaning up cannot be told";
+			default:
+				return undefined;
+		}
+	};
 
 	/** Run an action on a child after the ones asked for before it have finished. */
 	const exclusive = <T>(child: Child, action: () => Promise<T>): Promise<T> => {
@@ -382,6 +410,22 @@ export default function (pi: ExtensionAPI, { queued, ...delays }: Partial<Timing
 		ended(child);
 	};
 
+	/**
+	 * A child that another Pi's guardian removes is over once the host says it is gone. Its result goes to the parent as any child's
+	 * does, judged from its session file first, and it is stopped. Its guard is not this runtime's to let go, and the guardian that
+	 * serves it removes the rest. A guard that no guardian serves has nothing left to tell the parent, and goes.
+	 */
+	const finished = (child: Child, reason: string) =>
+		exclusive(child, async () => {
+			if (lifetime.signal.aborted || child.status === "stopped") return;
+			const verdict = judge(child);
+			settle(child, verdict.status === "pending" ? failedWith(verdict, reason) : verdict);
+			if (elsewhere.get(child.sessionDir)?.who === "stranded") releaseStranded(child.hostName);
+			elsewhere.delete(child.sessionDir);
+			child.status = "stopped";
+			persist("stop", child);
+		});
+
 	/** Retire the child after what is queued before, judging it from its session file then. A runtime that has shut down retires nothing. */
 	const retire = (child: Child, reason: string) =>
 		exclusive(child, async () => {
@@ -399,10 +443,10 @@ export default function (pi: ExtensionAPI, { queued, ...delays }: Partial<Timing
 		const stranded = strandedGuards();
 		if (stranded.length === 0) return;
 		const told = toldIn(ctx.sessionManager.getEntries());
-		const untold = stranded.filter((guard) => !told.has(strandedKey(guard)));
+		const untold = stranded.filter((guard) => !told.has(guard.hostName));
 		for (let first = 0; first < untold.length; first += MAX_BATCH) {
 			const batch = untold.slice(first, first + MAX_BATCH);
-			pi.sendMessage<Delivered>({ customType: RESULT_MESSAGE, content: renderStranded(batch), display: true, details: { results: [], stranded: batch.map(strandedKey) } });
+			pi.sendMessage<Delivered>({ customType: RESULT_MESSAGE, content: renderStranded(batch), display: true, details: { results: [], stranded: batch.map((guard) => guard.hostName) } });
 		}
 	};
 
@@ -417,9 +461,9 @@ export default function (pi: ExtensionAPI, { queued, ...delays }: Partial<Timing
 		const file = ctx.sessionManager.getSessionFile();
 		if (stranded.length === 0 || file === undefined) return;
 		const remembered = toldIn(ctx.sessionManager.getEntries());
-		if (!stranded.some((guard) => remembered.has(strandedKey(guard)))) return;
+		if (!stranded.some((guard) => remembered.has(guard.hostName))) return;
 		const written = toldIn(writtenEntries(file));
-		for (const guard of stranded) if (written.has(strandedKey(guard))) releaseStranded(guard, timing);
+		for (const { hostName } of stranded) if (written.has(hostName)) releaseStranded(hostName);
 	};
 
 	/** Stop every monitor and probe, and drop what was waiting to be sent. The children are left alone. */
@@ -466,8 +510,9 @@ export default function (pi: ExtensionAPI, { queued, ...delays }: Partial<Timing
 		const sessionsDir = join(agent, "subagents", sessionId);
 		mkdirSync(sessionsDir, { recursive: true });
 		const sessionDir = mkdtempSync(join(sessionsDir, `${name}-`));
-		// The host is told a name no other child can have, in the length hc allows.
-		const hostName = `${name.slice(0, 25)}-${randomBytes(3).toString("hex")}`;
+		// The host is told a name no other child can have, in the length hc allows: the start of the model's name, and 64 bits of chance.
+		// The guard file is named for it, so the name of an incident that is told to the parent is not one that any other child gets later.
+		const hostName = `${name.slice(0, 15)}-${randomBytes(8).toString("hex")}`;
 		const child: Child = {
 			host,
 			name,
@@ -514,6 +559,7 @@ export default function (pi: ExtensionAPI, { queued, ...delays }: Partial<Timing
 				}
 				// What the rollback could not remove is not wanted either way, so a guardian removes it, an outlive child's too.
 				if (error instanceof RollbackFailed) guardChild(error.ref, timing, true);
+				// Only a guard of this Pi goes: a start that was refused because another Pi holds the guard leaves it be.
 				else releaseGuard(hostName);
 				throw error;
 			}
@@ -548,8 +594,8 @@ export default function (pi: ExtensionAPI, { queued, ...delays }: Partial<Timing
 			const id = child.sessionDir;
 			// The read is the parent's copy of the result, so the report of it is not sent. The read counts as delivered only when the
 			// transcript has it, so the report is kept, and goes again after a crash that loses the read. A stopped child has a report
-			// to take over only while one is waiting or on its way.
-			if (final && !child.delivered && (!stopped || outbox.has(id) || inFlight.has(id))) {
+			// to take over only while one is waiting or on its way. A child that another Pi owns is read, and nothing is written for it.
+			if (final && !child.delivered && (!stopped || outbox.has(id) || inFlight.has(id)) && elsewhere.get(id)?.who !== "other") {
 				outbox.delete(id);
 				child.notice = undefined;
 				const kept = inFlight.has(id);
@@ -576,6 +622,7 @@ export default function (pi: ExtensionAPI, { queued, ...delays }: Partial<Timing
 	const steer = (params: Params) => {
 		const child = find(params.name, "steer");
 		const message = need(params.message, "message", "steer");
+		refuse(child, "steer");
 		return exclusive(child, async () => {
 			if (child.status === "stopped") throw new Error(`"${child.name}" is stopped`);
 			const sentAt = Date.now();
@@ -622,6 +669,7 @@ export default function (pi: ExtensionAPI, { queued, ...delays }: Partial<Timing
 
 	const stop = (params: Params) => {
 		const child = find(params.name, "stop");
+		refuse(child, "stop");
 		return exclusive(child, async () => {
 			if (!children.has(child.sessionDir)) throw new Error(`"${child.name}" did not start`);
 			if (child.status === "stopped") {
@@ -656,12 +704,16 @@ export default function (pi: ExtensionAPI, { queued, ...delays }: Partial<Timing
 		if (page.length === 0) return reply(`No record at offset ${offset}: the list has ${records.length}.`, { action: "list", children: [] });
 		const rows = page.map((child) => {
 			const note = child.status === "pending" && child.hostNote ? `, host said: ${flat(child.hostNote, 300)}` : "";
-			return clip(`- ${child.name}: ${child.status}, ${where(child)}, tools: ${toolText(child.tools)}, outlive: ${child.outlive}, session dir: ${child.sessionDir}${note}`, MAX_ROW);
+			const left = elsewhere.get(child.sessionDir);
+			return clip(`- ${child.name}: ${child.status}${left ? ` [${left.why}]` : ""}, ${where(child)}, tools: ${toolText(child.tools)}, outlive: ${child.outlive}, session dir: ${child.sessionDir}${note}`, MAX_ROW);
 		});
 		const last = offset + page.length;
 		const more = last < records.length ? ` List again with ${params.all ? "all: true and " : ""}offset: ${last} to go on.` : "";
 		const footer = page.length < records.length ? `\nShowing ${offset + 1}-${last} of ${records.length}, ${records.length - page.length} not shown.${more}` : "";
-		const details = page.map(({ steers, hostNote: _note, tools, ...record }): Listed => ({ ...record, cwd: clip(record.cwd, MAX_ROW), sessionDir: clip(record.sessionDir, MAX_ROW), tools: toolList(tools), steered: steers.length }));
+		const details = page.map(({ steers, hostNote: _note, tools, ...record }): Listed => {
+			const left = elsewhere.get(record.sessionDir);
+			return { ...record, cwd: clip(record.cwd, MAX_ROW), sessionDir: clip(record.sessionDir, MAX_ROW), tools: toolList(tools), steered: steers.length, ...(left ? { elsewhere: clip(left.why, 300) } : {}) };
+		});
 		return reply(`${rows.join("\n")}${footer}`, { action: "list", children: details });
 	};
 
@@ -718,12 +770,15 @@ export default function (pi: ExtensionAPI, { queued, ...delays }: Partial<Timing
 
 	// The session file is the source of truth: rebuild the children from it, whatever started this runtime. Only the
 	// children this session started are taken: a fork copies the entries of the session it was forked from.
+	// Whose each child is comes first, from its guard: this Pi's, or nobody's, and it is taken, unless it outlives Pi. One that
+	// another Pi owns is listed and left alone, down to the report kept for it. One whose owner is gone is left to its guardian,
+	// or to the person when none serves it, and is asked about and judged, but never watched, steered, stopped or guarded here.
 	// The parent has a child's result only if its transcript holds it, as a report or as what `result` returned.
 	// A report kept for the child's current round that the transcript lacks is sent again, whatever became of the
 	// child: one that was stopped and removed keeps its report until the parent has it.
 	// A child the host no longer has is judged once from its session file, delivered if the parent lacks it, and
 	// stopped. A result that came in while no monitor ran is delivered now, once, unless the parent's transcript
-	// already holds it. Every live child gets a monitor again, which in the end watches for its exit.
+	// already holds it. Every child this Pi takes gets a monitor again, which in the end watches for its exit.
 	pi.on("session_start", async (_event, ctx) => {
 		sessionId = ctx.sessionManager.getSessionId();
 		const entries = ctx.sessionManager.getEntries();
@@ -743,34 +798,43 @@ export default function (pi: ExtensionAPI, { queued, ...delays }: Partial<Timing
 			if (child.host !== host || child.session !== sessionId) continue;
 			child.delivered = transcribed.has(`${child.sessionDir}#${child.round}`);
 			children.set(child.sessionDir, child);
+			// Whose the child is comes first, before anything is replayed, asked, retired or watched: its guard says.
+			const charge = child.outlive || child.status === "stopped" ? undefined : chargeOf(readGuard(guardFile(child.hostName)));
+			const why = charge && leftBecause(charge, child);
+			if (charge && why) elsewhere.set(child.sessionDir, { who: charge.who, why });
+			// A child that another Pi owns is that Pi's to report: nothing is replayed for it.
+			if (charge?.who === "other") continue;
 			const report = reports.get(child.sessionDir);
 			if (report?.round === child.round && !child.delivered) {
 				inFlight.add(child.sessionDir);
 				queue({ child: structuredClone(child), report });
 			}
 		}
-		const candidates = live();
+		// The host is asked about every child but one that another Pi owns, to see whether it is still there.
+		const candidates = live().filter((child) => elsewhere.get(child.sessionDir)?.who !== "other");
 		const reasons = await Promise.all(candidates.map((child) => ops.gone(child, lifetime.signal)));
 		// A shutdown that came in during the probes ends the adoption: nothing may be scheduled after it.
 		if (lifetime.signal.aborted) return;
 		const retiring: Array<Promise<void>> = [];
 		for (const [index, child] of candidates.entries()) {
 			const reason = reasons[index];
+			const theirs = elsewhere.has(child.sessionDir);
 			if (reason !== undefined) {
-				retiring.push(retire(child, `gone (${reason})`));
+				retiring.push(theirs ? finished(child, `gone (${reason})`) : retire(child, `gone (${reason})`));
 				continue;
 			}
 			const verdict = judge(child);
 			// A provider error may still be retried, so it is no result until the monitor has looked at the host.
 			if (verdict.transient !== true) settle(child, verdict);
-			arm(child);
+			// A child left to someone else is not watched: its result is judged, and that is all.
+			if (!theirs) arm(child);
 		}
 		await Promise.all(retiring);
 		// A shutdown that came in while the retirements ran leaves the children to the next runtime: this one guards nothing.
 		if (lifetime.signal.aborted) return;
-		// Pi may be a new process, and a guardian of an earlier one is gone or on its way out: these children are guarded again.
-		// One whose guardian cannot be confirmed gone stays with it, and the person is told.
-		for (const child of live()) {
+		// A reload keeps the same Pi, whose guardians go on, and one that is gone is replaced. A child that has no guard, because its
+		// guardian removed it or its owner's was let go, is guarded from here on. Whoever else's is left to them.
+		for (const child of ours()) {
 			const problem = child.outlive ? undefined : guardChild(child, timing);
 			if (problem) ctx.ui.notify(`subagent "${child.name}" (${child.hostName}): ${problem}`, "warning");
 		}
@@ -789,7 +853,7 @@ export default function (pi: ExtensionAPI, { queued, ...delays }: Partial<Timing
 		// The children other sessions of this process left running have a guard of this process too.
 		const mine = new Set(live().map((child) => child.hostName));
 		await Promise.all([
-			...live()
+			...ours()
 				.filter((child) => !child.outlive)
 				.map((child) => exclusive(child, () => stopChild(child))),
 			...ownGuards()

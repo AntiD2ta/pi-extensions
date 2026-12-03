@@ -1,4 +1,4 @@
-import { execFileSync, spawn } from "node:child_process";
+import { type ChildProcess, execFileSync, spawn } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
@@ -108,11 +108,13 @@ export interface FakeHosts {
 const fakeHostScript = `#!${process.execPath}
 const fs = require("node:fs");
 const path = require("node:path");
+const { execFileSync, spawn } = require("node:child_process");
 const bin = path.basename(process.argv[1]);
 const argv = process.argv.slice(2);
+${guardianPids}
 // What runs at the moment the host is asked, for a test that watches for it: the guardians whose command line holds the text.
 const watch = process.env.FAKE_HOST_WATCH;
-const watching = watch ? require("node:child_process").execFileSync("ps", ["-axww", "-o", "pid=,command="], { encoding: "utf8" }).split("\\n").filter((line) => line.includes("guardian.ts") && line.includes(watch)).map((line) => Number(line.trim().split(/\\s+/)[0])) : undefined;
+const watching = watch ? guardianPids(watch) : undefined;
 fs.appendFileSync(process.env.FAKE_HOST_LOG, JSON.stringify({ bin, argv, pid: process.pid, at: Date.now(), watching }) + "\\n");
 const lines = fs.readFileSync(process.env.FAKE_HOST_LOG, "utf8").split("\\n").filter(Boolean).map((line) => JSON.parse(line));
 const calls = lines.filter((line) => line.bin === bin && JSON.stringify(line.argv) === JSON.stringify(argv)).length;
@@ -121,9 +123,9 @@ try { responses = JSON.parse(fs.readFileSync(process.env.FAKE_HOST_RESPONSES, "u
 const flag = (name) => argv[argv.indexOf(name) + 1];
 const words = bin === "hc" ? 1 : 2;
 const command = bin === "hc" ? "hc " + argv[0] : "herdr " + argv[0] + " " + argv[1];
-// The host sees names with a random suffix (review-1a2b3c) and addresses made from them (t-review-1a2b3c). A canned
+// The host sees names with a random suffix (review-1a2b3c4d5e6f7a8b) and addresses made from them (t-review-1a2b3c4d5e6f7a8b). A canned
 // answer is keyed by the plain name, so it also matches those.
-const plain = (arg) => arg.replace(/-[0-9a-f]{6}$/, "").replace(/^t-/, "");
+const plain = (arg) => arg.replace(/-[0-9a-f]{6,16}$/, "").replace(/^t-/, "");
 // The last argument that has an answer wins, so a key ending in working beats one ending in the child name.
 let response = [...argv.slice(words).reverse().flatMap((arg) => [command + "|" + arg, command + "|" + plain(arg)]), command].map((key) => responses[key]).find((found) => found !== undefined);
 if (Array.isArray(response)) response = response[Math.min(calls - 1, response.length - 1)];
@@ -146,7 +148,7 @@ const parent = process.ppid;
 const orphaned = () => process.ppid !== parent || process.ppid === 1;
 const answer = () => {
 	if (response.daemon) {
-		const daemon = require("node:child_process").spawn(process.execPath, ["-e", "setTimeout(() => {}, 30000)"], { detached: true, stdio: "inherit" });
+		const daemon = spawn(process.execPath, ["-e", "setTimeout(() => {}, 30000)"], { detached: true, stdio: "inherit" });
 		daemon.unref();
 		fs.appendFileSync(process.env.FAKE_HOST_LOG, JSON.stringify({ daemon: daemon.pid }) + "\\n");
 	}
@@ -234,7 +236,11 @@ export function writeSession(dir: string, entries: Entry[]): string {
 	return path;
 }
 
-/** Process ids of the guardians whose command line names `served`: a guard file, or a directory that ends with a slash for every guard file under it. */
+/**
+ * Process ids of the guardians whose command line names `served`: a guard file, or a directory that ends with a slash for every guard
+ * file under it. The fake host runs this same function, as source, to see the guardians that run when it is asked, so it uses
+ * nothing but `execFileSync`.
+ */
 export function guardianPids(served: string): number[] {
 	// Match the guardian's own command line, not a shell that merely mentions the path.
 	const listing = execFileSync("ps", ["-axww", "-o", "pid=,command="], { encoding: "utf8" });
@@ -247,12 +253,23 @@ export function guardianPids(served: string): number[] {
 /** The one bound every wait in the suite has. It is long, because a slow machine only costs time. */
 export const WAIT_MS = 30_000;
 
-/** Poll until the condition holds, or fail after `ms`. */
+/** Poll until the condition holds, or fail after `ms`, also when the condition itself never answers. */
 export async function until(condition: () => boolean | Promise<boolean>, ms = WAIT_MS): Promise<void> {
 	const deadline = Date.now() + ms;
-	while (!(await condition())) {
-		if (Date.now() > deadline) throw new Error("condition not met in time");
-		await sleep(20);
+	let timer: NodeJS.Timeout | undefined;
+	const expired = new Promise<"expired">((resolve) => {
+		timer = setTimeout(resolve, ms, "expired");
+	});
+	try {
+		for (;;) {
+			// The deadline is raced against the condition, so one that never answers cannot outlast it.
+			const met = await Promise.race([condition(), expired]);
+			if (met === true) return;
+			if (met === "expired" || Date.now() > deadline) throw new Error("condition not met in time");
+			await sleep(20);
+		}
+	} finally {
+		clearTimeout(timer);
 	}
 }
 
@@ -278,21 +295,25 @@ export function useFakePs(t: TestContext, body: string): void {
 	setEnv(t, { PATH: `${dir}${delimiter}${process.env.PATH}` });
 }
 
-/**
- * Run a script of this suite as a process of its own, which is killed when the test ends. Resolves once the script has printed
- * `ready`, or the line named in `ready`. `env` is added to what the script runs with, and what it starts runs with the same.
- */
-export async function runScript(t: TestContext, script: string, args: string[], options: { env?: Record<string, string>; ready?: string } = {}) {
-	const proc = spawn(process.execPath, ["--experimental-strip-types", fileURLToPath(new URL(script, import.meta.url)), ...args], { stdio: ["ignore", "pipe", "inherit"], env: { ...process.env, ...options.env } });
+/** A process the test started: it is killed when the test ends, and what it prints is kept. `said` waits until it has printed some text. */
+function watched(t: TestContext, proc: ChildProcess) {
 	const exited = new Promise<void>((resolve) => proc.once("exit", () => resolve()));
 	t.after(() => {
 		proc.kill("SIGKILL");
 	});
 	let output = "";
-	proc.stdout.setEncoding("utf8").on("data", (chunk: string) => (output += chunk));
-	const said = (text: string) => until(() => output.includes(text));
-	await said(options.ready ?? "ready");
-	return { proc, exited, said, kill: () => proc.kill("SIGKILL") };
+	proc.stdout?.setEncoding("utf8").on("data", (chunk: string) => (output += chunk));
+	return { proc, exited, said: (text: string) => until(() => output.includes(text)), output: () => output, kill: () => proc.kill("SIGKILL") };
+}
+
+/**
+ * Run a script of this suite as a process of its own, which is killed when the test ends. Resolves once the script has printed
+ * `ready`, or the line named in `ready`. `env` is added to what the script runs with, and what it starts runs with the same.
+ */
+export async function runScript(t: TestContext, script: string, args: string[], options: { env?: Record<string, string>; ready?: string } = {}) {
+	const run = watched(t, spawn(process.execPath, ["--experimental-strip-types", fileURLToPath(new URL(script, import.meta.url)), ...args], { stdio: ["ignore", "pipe", "inherit"], env: { ...process.env, ...options.env } }));
+	await run.said(options.ready ?? "ready");
+	return run;
 }
 
 /**
@@ -301,3 +322,36 @@ export async function runScript(t: TestContext, script: string, args: string[], 
  */
 export const anotherPi = (t: TestContext, child: ChildRef, guardMs: number, options: { gate?: string; env?: Record<string, string> } = {}) =>
 	runScript(t, "./guard-script.ts", [JSON.stringify(child), String(guardMs), ...(options.gate ? [options.gate] : [])], { env: options.env, ready: options.gate ? "waiting" : "ready" });
+
+/** A process that stands in for a Pi, alive until the test kills it. */
+export function fakeParent(t: TestContext): { pid: number; exited: Promise<void>; kill(): void } {
+	const { proc, exited, kill } = watched(t, spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], { stdio: "ignore" }));
+	if (proc.pid === undefined) throw new Error("fake parent did not start");
+	return { pid: proc.pid, exited, kill };
+}
+
+/** A process that stood in for a Pi and is gone. */
+export async function goneParent(t: TestContext) {
+	const parent = fakeParent(t);
+	parent.kill();
+	await bounded(parent.exited);
+	return parent;
+}
+
+/**
+ * The pid of a process that has ended and that nothing collects, so that it stays a zombie until the test ends: `kill(pid, 0)`
+ * still finds it, and `ps` says `Z`. Its parent is a process that never waits for its children.
+ */
+export async function zombie(t: TestContext): Promise<number> {
+	const parent = watched(t, spawn("sh", ["-c", "sleep 0.1 & echo $!; exec sleep 120"], { stdio: ["ignore", "pipe", "ignore"] }));
+	await parent.said("\n");
+	const pid = Number(parent.output().trim());
+	await until(() => {
+		try {
+			return execFileSync("ps", ["-o", "stat=", "-p", String(pid)], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim().startsWith("Z");
+		} catch {
+			return false;
+		}
+	});
+	return pid;
+}
