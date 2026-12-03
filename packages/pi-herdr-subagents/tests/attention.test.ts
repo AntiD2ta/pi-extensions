@@ -307,8 +307,9 @@ test("TUI: when waiting for work times out after an error notice, the host is as
 test("TUI: when the host shows the agent not working after the wait for work times out, the child fails", async (t) => {
 	const h = harness(t, "tui", { timing: { cycleMs: 40, batchMs: 100 } });
 	const timeout = h.hosts.gate("timeout");
-	h.hosts.respond("herdr agent wait|review", { stdout: tuiError });
-	h.hosts.respond("herdr agent wait|working", { gate: timeout, code: 1, stderr: '{"error":{"code":"timeout"}}' });
+	// After the failure the monitor goes on watching for the child's end; later waits hold, so only the deciding probe is counted.
+	h.hosts.respond("herdr agent wait|review", [{ stdout: tuiError }, { sleepMs: 600_000 }]);
+	h.hosts.respond("herdr agent wait|working", [{ gate: timeout, code: 1, stderr: '{"error":{"code":"timeout"}}' }, { sleepMs: 600_000 }]);
 	h.hosts.respond("herdr agent get", { stdout: tuiIdle });
 	const child = childOf(await h.call(startParams));
 	writeSession(child.sessionDir, [user("x"), toolUse()]);
