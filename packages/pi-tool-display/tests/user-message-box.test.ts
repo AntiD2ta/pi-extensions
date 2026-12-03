@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { getKeybindings, KeybindingsManager, setKeybindings } from "@earendil-works/pi-tui";
+import { getKeybindings, KeybindingsManager, setKeybindings, stripTerminalSequences } from "@earendil-works/pi-tui";
 import {
   extractUserMessageMarkdownState,
 } from "../src/user-message-box-markdown.ts";
 import {
   patchUserMessageRenderPrototype,
+  unregisterUserMessageRenderPrototypePatch,
   type PatchableUserMessagePrototype,
 } from "../src/user-message-box-patch.ts";
 import {
@@ -253,6 +254,37 @@ test("extract returns undefined defaultTextStyle when value is not a record", ()
     }],
   });
   assert.equal(extracted?.defaultTextStyle, undefined);
+});
+
+test("the box draws the text the native markdown child's transform produces", () => {
+  const prototype: PatchableUserMessagePrototype = {
+    render() {
+      throw new Error("the markdown child should supply the body without the original render");
+    },
+  };
+  patchNativeUserMessagePrototype(prototype, () => undefined, () => true);
+  const instance = {
+    children: [{ text: "native", theme: {}, options: { transform: (markdown: string) => markdown.toUpperCase() } }],
+  };
+
+  const rendered = prototype.render.call(instance, 40).map(stripTerminalSequences);
+
+  assert.ok(rendered.some((line) => line.startsWith("│ NATIVE")), rendered.join("\n"));
+});
+
+test("the box draws a prompt whose markdown options are missing or not a record", () => {
+  const prototype: PatchableUserMessagePrototype = {
+    render() {
+      throw new Error("the markdown child should supply the body without the original render");
+    },
+  };
+  patchNativeUserMessagePrototype(prototype, () => undefined, () => true);
+
+  for (const options of [undefined, "string" as never]) {
+    const instance = { children: [{ text: "plain prompt", theme: {}, options }] };
+    const rendered = prototype.render.call(instance, 40).map(stripTerminalSequences);
+    assert.ok(rendered.some((line) => line.startsWith("│ plain prompt")), rendered.join("\n"));
+  }
 });
 
 // ===========================================================================
@@ -619,6 +651,53 @@ test("patchRenderPrototype saves original and patches when version differs and o
   assert.equal(prototype.__piUserMessagePatchVersion, 7);
 });
 
+test("unregistering the patch gives back Pi's own render and invalidate", () => {
+  const calls: string[] = [];
+  const originalRender = (width: number) => [`orig:${width}`];
+  const prototype: PatchableUserMessagePrototype = {
+    render: originalRender,
+    invalidate: () => { calls.push("original invalidate"); },
+  };
+  patchUserMessageRenderPrototype(
+    prototype,
+    7,
+    (baseRender) => baseRender,
+    (baseInvalidate) => function (this: unknown) {
+      calls.push("box invalidate");
+      baseInvalidate.call(this);
+    },
+  );
+
+  prototype.invalidate?.();
+  assert.deepEqual(calls, ["box invalidate", "original invalidate"]);
+
+  calls.length = 0;
+  unregisterUserMessageRenderPrototypePatch(prototype);
+  prototype.invalidate?.();
+  assert.deepEqual(calls, ["original invalidate"]);
+  assert.deepEqual(prototype.render(9), ["orig:9"]);
+});
+
+test("patching over a stale patch from an earlier load leaves none of its invalidate behind", () => {
+  const calls: string[] = [];
+  const originalRender = (width: number) => [`orig:${width}`];
+  // What an earlier load of the extension left on the prototype: its wrappers, the saved originals, another owner.
+  const prototype: PatchableUserMessagePrototype = {
+    render: (width: number) => [`stale:${width}`],
+    invalidate: () => { calls.push("stale invalidate"); },
+    __piUserMessageOriginalRender: originalRender,
+    __piUserMessageOriginalInvalidate: () => { calls.push("original invalidate"); },
+    __piUserMessageNativePatched: true,
+    __piUserMessagePatchVersion: 7,
+  };
+
+  patchUserMessageRenderPrototype(prototype, 7, (baseRender) => baseRender);
+
+  prototype.invalidate?.();
+  assert.deepEqual(calls, ["original invalidate"]);
+  assert.deepEqual(prototype.render(9), ["orig:9"]);
+});
+
 // ===========================================================================
 // patchNativeUserMessagePrototype: width threshold and enable guard
 // ===========================================================================
@@ -720,6 +799,17 @@ test("native user box keeps Pi's prompt marker for fullscreen navigation", () =>
   } finally {
     setKeybindings(previousKeybindings);
   }
+});
+
+test("nativeRender leaves the lines of the original render untouched", () => {
+  const original = Object.freeze(["\x1b]133;A\x07user message body", "\x1b]133;B\x07\x1b]133;C\x07"]);
+  const prototype: PatchableUserMessagePrototype = { render: () => original };
+  patchNativeUserMessagePrototype(prototype, () => undefined, () => true);
+
+  const rendered = prototype.render(40);
+
+  assert.ok(rendered.some((line) => line.includes("│ user message body")));
+  assert.deepEqual([...original], ["\x1b]133;A\x07user message body", "\x1b]133;B\x07\x1b]133;C\x07"]);
 });
 
 test("nativeRender produces top margin spacer and border when enabled and width >= 8", () => {
@@ -867,6 +957,17 @@ test("markdown line renderer creates new renderer on state change", () => {
   assert.deepEqual(renderMarkdown(instance, { text: "a", theme }, 10), ["a"]);
   assert.deepEqual(renderMarkdown(instance, { text: "b", theme }, 10), ["b"]);
   assert.equal(rendererCreationCount, 2);
+});
+
+test("markdown line renderer draws with the native markdown options it is given", () => {
+  const renderMarkdown = createUserMessageMarkdownLineRenderer();
+  const instance = {};
+  const theme = {};
+  const drawn = (options: Record<string, unknown>) =>
+    renderMarkdown(instance, { text: "a", theme, options }, 10).map((line) => stripTerminalSequences(line).trimEnd());
+
+  assert.deepEqual(drawn({ transform: (markdown: string) => markdown.toUpperCase() }), ["A"]);
+  assert.deepEqual(drawn({ transform: (markdown: string) => `${markdown}!` }), ["a!"]);
 });
 
 test("markdown line renderer uses separate cache per instance (WeakMap)", () => {

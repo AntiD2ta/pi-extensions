@@ -21,7 +21,7 @@ When the fallback starts during the handoff turn, the request to write the hando
 
 Pi's built-in compaction starts on the next macrotask. Until Pi stops sharing one abort controller between overlapping compactions (Plane item PI-73), a `session_compact_failed` handler from another extension that awaits I/O can outlast that tick. Pi's compaction then fails with `Cannot read properties of undefined (reading 'signal')`, the extension reports the failure, and the context stays as it was. Single-shot print and JSON runs shut the session down as soon as the prompt returns. A fallback that has not finished by then is lost, and the extension reports that the session was shut down.
 
-With an active `write` tool, context overflow also starts a handoff attempt, after the current run settles. If the provider rejects the handoff before a successful write, the extension reports the failure without replacing context. An overflow after a successful write still proceeds to file verification and compaction. On Pi 1.1.0, aborting the original run before handoff generation starts cancels the handoff. Older Pi versions do not report aborted settlement, so the handoff still starts. Duplicate automatic triggers do not retry a failed attempt until usage falls below the threshold or becomes unknown; `/compact` can retry manually.
+With an active `write` tool, context overflow also starts a handoff attempt, after the current run settles. If the provider rejects the handoff before a successful write, the extension reports the failure without replacing context. An overflow after a successful write still proceeds to file verification and compaction. On Pi 1.1.0 and later, aborting the original run before handoff generation starts cancels the handoff. Older Pi versions do not report aborted settlement, so the handoff still starts. Duplicate automatic triggers do not retry a failed attempt until usage falls below the threshold or becomes unknown; `/compact` can retry manually.
 
 The extension checks for automatic handoff at 90 percent of the active model context window. Pi can independently request compaction at its native threshold. On Pi builds that support `compaction.thresholdFraction`, set it to `0.9` to align both thresholds. Manual requests and overflow do not wait for 90 percent.
 
@@ -56,7 +56,7 @@ Add `packages/pi-powerline-footer/index.ts` to load both. Use an empty `extensio
 
 ## Supported Pi versions
 
-The peer range is `>=0.87.0 <1.1.0`. The workspace tests run on Pi 1.0.0, which the root devDependencies pin. The package suite and typecheck also pass on every published release from 0.87.0 through 1.0.4.
+The peer range is `>=0.87.0 <1.8.0`. The workspace tests run on Pi 1.7.0, which the root devDependencies pin. The package suite and typecheck also pass on every published release from 0.87.0 through 1.7.0, except that Pi 1.0.1 through 1.1.0 pass only when Pi's internal `@earendil-works/*` packages are pinned to the same release. Those Pi releases declare them with caret ranges, so a plain install pulls newer internal releases and Pi fails to load.
 
 Releases 0.84.3 through 0.86.1 fail the suite. The failure that remains through 0.86.1 is in Pi's own overflow recovery, which keeps the overflowed attempt in the session context until 0.87.0.
 

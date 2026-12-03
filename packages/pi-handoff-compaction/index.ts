@@ -239,7 +239,8 @@ export default function handoffCompaction(pi: ExtensionAPI) {
 	});
 
 	pi.on("before_agent_start", (event) => {
-		if (operation?.phase !== "awaiting-continuation" || event.prompt !== operation.continuationPrompt) return;
+		// Pi 1.2.0 and later also start runs from custom messages, which carry no prompt.
+		if (operation?.phase !== "awaiting-continuation" || !("prompt" in event) || event.prompt !== operation.continuationPrompt) return;
 		operation.phase = "awaiting-continuation-settlement";
 	});
 

@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { Box, visibleWidth, type Component } from "@earendil-works/pi-tui";
+import { visibleWidth, type Component } from "@earendil-works/pi-tui";
 import { buildDiffSummaryText, resolveDiffPresentationMode } from "../src/diff-presentation.ts";
 import { renderEditDiffResult, renderWriteDiffResult } from "../src/diff-renderer.ts";
 import type { ToolDisplayConfig } from "../src/types.ts";
+import { renderInsideToolBox } from "./render-inside-tool-box.ts";
 
 const diffConfig = {
 	diffViewMode: "auto" as const,
@@ -56,20 +57,12 @@ function resolveInlineHighlightPalette(baseBg: RgbColor, addFg: RgbColor, remove
 	};
 }
 
-function renderInsideToolBox(component: Component, width: number): string[] {
-	const box = new Box(1, 1);
-	box.addChild(component);
-	return box.render(width);
-}
-
-function renderInsideThemedToolBox(component: Component, width: number, background: RgbColor): string[] {
+function renderInsideThemedToolBox(component: Component, width: number, background: RgbColor): readonly string[] {
 	const backgroundAnsi = rgbToBgAnsi(background);
-	const box = new Box(1, 1, (text: string) => `${backgroundAnsi}${text}\x1b[0m`);
-	box.addChild(component);
-	return box.render(width);
+	return renderInsideToolBox(component, width, (text) => `${backgroundAnsi}${text}\x1b[0m`);
 }
 
-function assertLinesFitWidth(lines: string[], width: number): void {
+function assertLinesFitWidth(lines: readonly string[], width: number): void {
 	for (const line of lines) {
 		assert.ok(
 			visibleWidth(line) <= width,

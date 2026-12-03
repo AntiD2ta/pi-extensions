@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { Box, visibleWidth, type Component } from "@earendil-works/pi-tui";
+import { visibleWidth } from "@earendil-works/pi-tui";
 import {
 	normalizeDiffRenderWidth,
 	resolveDiffPresentationMode,
@@ -11,6 +11,7 @@ import {
 	renderWriteDiffResult,
 } from "../src/diff-renderer.ts";
 import { DEFAULT_TOOL_DISPLAY_CONFIG, type ToolDisplayConfig } from "../src/types.ts";
+import { renderInsideToolBox } from "./render-inside-tool-box.ts";
 
 // ─── Test helpers ──────────────────────────────────────────────────────────
 
@@ -27,12 +28,6 @@ const defaultConfig: ToolDisplayConfig = {
 	diffWordWrap: false,
 	diffIndicatorMode: "bars",
 };
-
-function renderInsideToolBox(component: Component, width: number): string[] {
-	const box = new Box(1, 1);
-	box.addChild(component);
-	return box.render(width);
-}
 
 // ─── normalizeDiffRenderWidth extreme values ───────────────────────────────
 

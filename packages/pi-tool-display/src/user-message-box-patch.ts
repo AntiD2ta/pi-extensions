@@ -1,13 +1,23 @@
-export type UserMessageRenderFn = (width: number) => string[];
+export type UserMessageRenderFn = (width: number) => readonly string[];
+export type UserMessageInvalidateFn = () => void;
 
 const USER_MESSAGE_PATCH_OWNER = {};
 
 export interface PatchableUserMessagePrototype {
   render: UserMessageRenderFn;
+  invalidate?: UserMessageInvalidateFn;
   __piUserMessageOriginalRender?: UserMessageRenderFn;
+  __piUserMessageOriginalInvalidate?: UserMessageInvalidateFn;
   __piUserMessageNativePatched?: boolean;
   __piUserMessagePatchVersion?: number;
   __piUserMessagePatchOwner?: object;
+}
+
+function restoreOriginalInvalidate(prototype: PatchableUserMessagePrototype): void {
+  const originalInvalidate = prototype.__piUserMessageOriginalInvalidate;
+  if (typeof originalInvalidate === "function") {
+    prototype.invalidate = originalInvalidate;
+  }
 }
 
 export function unregisterUserMessageRenderPrototypePatch(
@@ -17,8 +27,10 @@ export function unregisterUserMessageRenderPrototypePatch(
   if (typeof originalRender === "function") {
     prototype.render = originalRender;
   }
+  restoreOriginalInvalidate(prototype);
 
   delete prototype.__piUserMessageOriginalRender;
+  delete prototype.__piUserMessageOriginalInvalidate;
   delete prototype.__piUserMessageNativePatched;
   delete prototype.__piUserMessagePatchVersion;
   delete prototype.__piUserMessagePatchOwner;
@@ -28,6 +40,7 @@ export function patchUserMessageRenderPrototype(
   prototype: PatchableUserMessagePrototype,
   patchVersion: number,
   buildRender: (originalRender: UserMessageRenderFn) => UserMessageRenderFn,
+  buildInvalidate?: (originalInvalidate: UserMessageInvalidateFn) => UserMessageInvalidateFn,
 ): void {
   if (typeof prototype.render !== "function") {
     return;
@@ -41,6 +54,7 @@ export function patchUserMessageRenderPrototype(
 
   if (hasPreviousPatch && !isCurrentPatch) {
     prototype.render = previousOriginalRender;
+    restoreOriginalInvalidate(prototype);
     delete prototype.__piUserMessageNativePatched;
     delete prototype.__piUserMessagePatchVersion;
     delete prototype.__piUserMessagePatchOwner;
@@ -66,6 +80,14 @@ export function patchUserMessageRenderPrototype(
   }
 
   prototype.render = buildRender(originalRender);
+
+  // Stock Pi inherits invalidate from Container, so this may add an own property to the prototype.
+  const originalInvalidate = prototype.__piUserMessageOriginalInvalidate ?? prototype.invalidate;
+  if (buildInvalidate && typeof originalInvalidate === "function") {
+    prototype.__piUserMessageOriginalInvalidate = originalInvalidate;
+    prototype.invalidate = buildInvalidate(originalInvalidate);
+  }
+
   prototype.__piUserMessageNativePatched = true;
   prototype.__piUserMessagePatchVersion = patchVersion;
   prototype.__piUserMessagePatchOwner = USER_MESSAGE_PATCH_OWNER;

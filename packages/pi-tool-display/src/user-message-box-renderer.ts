@@ -1,19 +1,21 @@
 import {
   Markdown,
-  getKeybindings,
   truncateToWidth,
   visibleWidth,
   type DefaultTextStyle,
+  type MarkdownOptions,
   type MarkdownTheme,
 } from "@earendil-works/pi-tui";
 import {
   patchUserMessageRenderPrototype,
   type PatchableUserMessagePrototype,
+  type UserMessageRenderFn,
 } from "./user-message-box-patch.js";
 import {
   extractUserMessageMarkdownState,
   type UserMessageMarkdownState,
 } from "./user-message-box-markdown.js";
+import { getUserMessageZoneMarkers } from "./user-message-box-markers.js";
 
 export type { PatchableUserMessagePrototype } from "./user-message-box-patch.js";
 import {
@@ -30,21 +32,16 @@ export interface UserMessageTheme extends UserMessageBackgroundTheme {
 }
 
 interface CachedUserMessageMarkdownRenderer {
-  text: string;
-  theme: unknown;
-  defaultTextStyle?: Record<string, unknown>;
-  renderer: { render(width: number): string[] };
+  markdownState: UserMessageMarkdownState;
+  renderer: { render: UserMessageRenderFn };
   renderedWidth: number;
-  renderedLines: string[];
+  renderedLines: readonly string[];
 }
 
 interface CachedUserMessageFinalOutput {
   width: number;
   theme: UserMessageTheme | undefined;
-  hasMarkdownState: boolean;
-  text?: string;
-  markdownTheme?: unknown;
-  defaultTextStyle?: Record<string, unknown>;
+  markdownState: UserMessageMarkdownState | undefined;
   output: string[];
 }
 
@@ -147,13 +144,14 @@ function wrapContentLine(
 
 function createMarkdownRenderer(
   markdownState: UserMessageMarkdownState,
-): { render(width: number): string[] } {
+): { render: UserMessageRenderFn } {
   return new Markdown(
     markdownState.text,
     0,
     0,
     markdownState.theme as MarkdownTheme,
     markdownState.defaultTextStyle as DefaultTextStyle | undefined,
+    markdownState.options as MarkdownOptions | undefined,
   );
 }
 
@@ -200,12 +198,13 @@ function hasSameDefaultTextStyle(
 }
 
 function hasSameMarkdownState(
-  cached: Pick<CachedUserMessageMarkdownRenderer, "text" | "theme" | "defaultTextStyle">,
+  cached: UserMessageMarkdownState,
   state: UserMessageMarkdownState,
 ): boolean {
   return cached.text === state.text
     && cached.theme === state.theme
-    && hasSameDefaultTextStyle(cached.defaultTextStyle, state.defaultTextStyle);
+    && hasSameDefaultTextStyle(cached.defaultTextStyle, state.defaultTextStyle)
+    && cached.options === state.options;
 }
 
 function hasSameFinalOutputState(
@@ -218,45 +217,11 @@ function hasSameFinalOutputState(
     return false;
   }
 
-  if (!markdownState) {
-    return !cached.hasMarkdownState;
+  if (!markdownState || !cached.markdownState) {
+    return markdownState === cached.markdownState;
   }
 
-  return cached.hasMarkdownState
-    && hasSameMarkdownState(
-      {
-        text: cached.text ?? "",
-        theme: cached.markdownTheme,
-        defaultTextStyle: cached.defaultTextStyle,
-      },
-      markdownState,
-    );
-}
-
-function toFinalOutputCacheEntry(
-  width: number,
-  theme: UserMessageTheme | undefined,
-  markdownState: UserMessageMarkdownState | undefined,
-  output: string[],
-): CachedUserMessageFinalOutput {
-  if (!markdownState) {
-    return {
-      width,
-      theme,
-      hasMarkdownState: false,
-      output,
-    };
-  }
-
-  return {
-    width,
-    theme,
-    hasMarkdownState: true,
-    text: markdownState.text,
-    markdownTheme: markdownState.theme,
-    defaultTextStyle: markdownState.defaultTextStyle,
-    output,
-  };
+  return hasSameMarkdownState(cached.markdownState, markdownState);
 }
 
 export function shouldBypassUserMessageMarkdownRebuild(
@@ -272,21 +237,26 @@ export function shouldBypassUserMessageMarkdownRebuild(
   ) > MAX_USER_MESSAGE_MARKDOWN_LINE_COUNT;
 }
 
-export function createUserMessageMarkdownLineRenderer(
-  buildRenderer: (
-    markdownState: UserMessageMarkdownState,
-  ) => { render(width: number): string[] } = createMarkdownRenderer,
-): (
+type UserMessageMarkdownLineRenderer = ((
   instance: object,
   markdownState: UserMessageMarkdownState,
   width: number,
-) => string[] {
+) => readonly string[]) & {
+  /** Drops what was cached for one message, so its next render starts from the current state. */
+  invalidate(instance: object): void;
+};
+
+export function createUserMessageMarkdownLineRenderer(
+  buildRenderer: (
+    markdownState: UserMessageMarkdownState,
+  ) => { render: UserMessageRenderFn } = createMarkdownRenderer,
+): UserMessageMarkdownLineRenderer {
   const cache = new WeakMap<object, CachedUserMessageMarkdownRenderer>();
 
-  return (instance, markdownState, width) => {
+  const render = (instance: object, markdownState: UserMessageMarkdownState, width: number) => {
     const cached = cache.get(instance);
     const canReuseRenderer = cached
-      ? hasSameMarkdownState(cached, markdownState)
+      ? hasSameMarkdownState(cached.markdownState, markdownState)
       : false;
 
     if (canReuseRenderer && cached?.renderedWidth === width) {
@@ -299,9 +269,7 @@ export function createUserMessageMarkdownLineRenderer(
     const renderedLines = renderer.render(width);
 
     cache.set(instance, {
-      text: markdownState.text,
-      theme: markdownState.theme,
-      defaultTextStyle: markdownState.defaultTextStyle,
+      markdownState,
       renderer,
       renderedWidth: width,
       renderedLines,
@@ -309,6 +277,12 @@ export function createUserMessageMarkdownLineRenderer(
 
     return renderedLines;
   };
+
+  return Object.assign(render, {
+    invalidate(instance: object): void {
+      cache.delete(instance);
+    },
+  });
 }
 
 const renderCachedUserMessageMarkdownLines =
@@ -317,10 +291,10 @@ const renderCachedUserMessageMarkdownLines =
 function renderUserMessageBodyLines(
   instance: unknown,
   innerWidth: number,
-  originalRender: (width: number) => string[],
+  originalRender: UserMessageRenderFn,
   markdownState: UserMessageMarkdownState | undefined,
   originalBodyLineCache?: WeakMap<object, CachedUserMessageBodyLines>,
-): string[] {
+): readonly string[] {
   if (typeof instance !== "object" || instance === null) {
     return originalRender.call(instance, innerWidth) as string[];
   }
@@ -358,7 +332,7 @@ export function patchNativeUserMessagePrototype(
 ): void {
   const finalOutputCache = new WeakMap<object, CachedUserMessageFinalOutput>();
   const originalBodyLineCache = new WeakMap<object, CachedUserMessageBodyLines>();
-  const hasPromptNavigation = Object.hasOwn(getKeybindings().getResolvedBindings(), "tui.altScreen.userPrompt");
+  const zoneMarkers = getUserMessageZoneMarkers();
 
   patchUserMessageRenderPrototype(
     prototype,
@@ -394,8 +368,6 @@ export function patchNativeUserMessagePrototype(
           markdownState,
           originalBodyLineCache,
         );
-        const promptStart = "\x1b]133;A\x07\x1b]133;P;pi-user\x07";
-        const hasPromptMarker = hasPromptNavigation;
         const contentLines = normalizeUserMessageContentLines(lines);
         const paddedContentLines = addUserMessageVerticalPadding(
           contentLines.length > 0 ? contentLines : [""],
@@ -403,21 +375,32 @@ export function patchNativeUserMessagePrototype(
 
         const output = [
           ...Array.from({ length: USER_MESSAGE_TOP_MARGIN_LINES }, () => ""),
-          `${hasPromptMarker ? promptStart : ""}${buildTopBorder(safeWidth, theme)}`,
+          `${zoneMarkers.start}${buildTopBorder(safeWidth, theme)}`,
           ...paddedContentLines.map((renderLine) =>
             wrapContentLine(renderLine, safeWidth, theme),
           ),
-          `${hasPromptMarker ? "\x1b]133;B\x07\x1b]133;C\x07" : ""}${buildBottomBorder(safeWidth, theme)}`,
+          `${zoneMarkers.end}${buildBottomBorder(safeWidth, theme)}`,
         ];
 
         if (canCacheFinalOutput) {
-          finalOutputCache.set(
-            this as object,
-            toFinalOutputCacheEntry(safeWidth, theme, markdownState, output),
-          );
+          finalOutputCache.set(this as object, {
+            width: safeWidth,
+            theme,
+            markdownState,
+            output,
+          });
         }
 
         return output;
+      },
+    // Pi invalidates a message when a setting or the theme changed what it draws, with no change to its text,
+    // width, or Markdown objects. Drop every line cached for it.
+    (originalInvalidate) =>
+      function invalidateNativeUserBorder(this: object): void {
+        finalOutputCache.delete(this);
+        originalBodyLineCache.delete(this);
+        renderCachedUserMessageMarkdownLines.invalidate(this);
+        originalInvalidate.call(this);
       },
   );
 }
