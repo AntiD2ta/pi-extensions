@@ -2,7 +2,7 @@
 
 Pi child agents that the human can see, steer, and stop, for hosts where Pi has no native delegation: the Herdr TUI and the Herdr App. The parent never blocks on a child. Each result arrives as a message when the child finishes. One profile file defines the tool sets for these children and for T3 provider instances, which `t3-sync.ts` writes.
 
-Supported Pi: `>=1.0.0 <1.1.0`, the only versions tested. Older Pi lacks the `isError` result flag and the `builtin:codemode` extension that this package uses.
+Supported Pi: `>=1.0.0 <1.8.0`, tested on 1.0.0 and 1.7.0. Older Pi lacks the `isError` result flag and the `builtin:codemode` extension that this package uses.
 
 ## Hosts
 

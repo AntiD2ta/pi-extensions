@@ -13,8 +13,8 @@
     "test": "node --experimental-strip-types --import ./tests/setup.ts --test tests/**/*.test.ts"
   },
   "peerDependencies": {
-    "@earendil-works/pi-ai": ">=1.0.0 <1.1.0",
-    "@earendil-works/pi-coding-agent": ">=1.0.0 <1.1.0",
+    "@earendil-works/pi-ai": ">=1.0.0 <1.8.0",
+    "@earendil-works/pi-coding-agent": ">=1.0.0 <1.8.0",
     "typebox": "*"
   },
   "pi": {

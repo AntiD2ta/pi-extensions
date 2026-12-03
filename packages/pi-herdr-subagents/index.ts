@@ -1,7 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, rmdirSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { StringEnum } from "@earendil-works/pi-ai";
 import { defineTool, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { type Static, Type } from "typebox";
 
@@ -16,6 +15,9 @@ import { clip, expandHome, isRecord, unique } from "./util.ts";
 
 const NAME_PATTERN = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
+// A plain `{ type: "string", enum }` schema, which every provider accepts. Pi 1.7's `StringEnum` returns a pi-schema type that TypeBox cannot infer.
+const stringEnum = <T extends readonly string[]>(values: T, description: string) =>
+	Type.Unsafe<T[number]>({ type: "string", enum: [...values], description });
 const RESULT_MESSAGE = "subagent-result";
 /** Longest row of `list`, in bytes, the mark of a cut included, and most rows in a page of it. */
 const MAX_ROW = 500;
@@ -47,11 +49,11 @@ const DESCRIPTION = [
 ].join("\n");
 
 const parameters = Type.Object({
-	action: StringEnum(["start", "result", "steer", "stop", "list"] as const, { description: "What to do" }),
+	action: stringEnum(["start", "result", "steer", "stop", "list"] as const, "What to do"),
 	name: Type.Optional(Type.String({ description: "Child name: a-z, 0-9, _ or -, up to 32 characters, unique among live children. Required except for list" })),
 	task: Type.Optional(Type.String({ description: "start: the task for the child" })),
 	model: Type.Optional(Type.String({ description: "start: model for the child, such as provider/id" })),
-	thinking: Type.Optional(StringEnum(THINKING_LEVELS, { description: "start: thinking level" })),
+	thinking: Type.Optional(stringEnum(THINKING_LEVELS, "start: thinking level")),
 	profiles: Type.Optional(Type.Array(Type.String(), { description: "start: tool profiles from the profile file, added together; [] means no tools" })),
 	cwd: Type.Optional(Type.String({ description: "start: working directory, default the current one" })),
 	skills: Type.Optional(Type.Array(Type.String(), { description: "start: skill paths to load" })),
