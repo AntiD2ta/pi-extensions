@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 
 import { exec } from "../host.ts";
-import { bounded, installFakeHosts, tempDir } from "./support.ts";
+import { alive, bounded, installFakeHosts, tempDir, until } from "./support.ts";
 
 test("exec returns the output and exit code of the command", async (t) => {
 	const hosts = installFakeHosts(t);
@@ -44,26 +44,88 @@ test("exec kills a command that outlasts its timeout", async (t) => {
 	assert.ok(Date.now() - started < 20_000);
 });
 
-test("exec kills outright a command that ignores the signal that asked it to end, and answers", async (t) => {
-	const pidFile = join(tempDir(t), "pid");
+/** The pid a process wrote, or undefined while it has written none. */
+function pidIn(file: string): number | undefined {
+	try {
+		const pid = Number.parseInt(readFileSync(file, "utf8"), 10);
+		return pid > 1 ? pid : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+/** A node command that ignores SIGTERM. `ready` waits until it does, and gives its pid. `termed` says whether a SIGTERM has come since. */
+function stubborn(t: TestContext) {
+	let dir = "";
+	// This hook comes before the temp dir's own, which deletes the pid file: a run that left the command behind still ends it.
 	t.after(() => {
-		// Whatever a run that did not kill it left behind.
+		const pid = pidIn(join(dir, "pid"));
 		try {
-			process.kill(Number(readFileSync(pidFile, "utf8")), "SIGKILL");
+			if (pid !== undefined) process.kill(pid, "SIGKILL");
 		} catch {
 			// It is gone.
 		}
 	});
+	dir = tempDir(t);
 	const script = [
 		`const { writeFileSync } = require("node:fs");`,
-		`writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));`,
-		`process.on("SIGTERM", () => {});`,
+		`process.on("SIGTERM", () => writeFileSync(${JSON.stringify(join(dir, "termed"))}, ""));`,
+		`writeFileSync(${JSON.stringify(join(dir, "pid"))}, String(process.pid));`,
 		"setTimeout(() => {}, 60000);",
 	].join("\n");
+	return {
+		args: ["-e", script],
+		ready: async () => {
+			await until(() => pidIn(join(dir, "pid")) !== undefined);
+			return pidIn(join(dir, "pid")) as number;
+		},
+		termed: () => existsSync(join(dir, "termed")),
+	};
+}
+
+test("exec kills outright a command that ignores the signal that asked it to end, and answers", async (t) => {
+	const command = stubborn(t);
 	const started = Date.now();
 
-	const result = await bounded(exec(process.execPath, ["-e", script], { timeoutMs: 300 }));
+	// The timeout is long enough for the command to have started: a SIGTERM that comes first would end it.
+	const running = exec(process.execPath, command.args, { timeoutMs: 1500 });
+	const pid = await command.ready();
+	const result = await bounded(running);
 
 	assert.match(result.error ?? "", /killed by SIGKILL/);
 	assert.ok(Date.now() - started < 20_000);
+	await until(() => !alive(pid));
+});
+
+test("exec kills outright a command that ignores an abort, which asks it to end, and answers at once", async (t) => {
+	const command = stubborn(t);
+	const controller = new AbortController();
+	const running = exec(process.execPath, command.args, { signal: controller.signal });
+	const pid = await command.ready();
+
+	controller.abort();
+	const result = await bounded(running);
+
+	assert.match(result.error ?? "", /abort/i);
+	await until(() => !alive(pid));
+});
+
+test("exec kills outright a command that ignores the signal its timeout sent, though the abort comes before the kill", async (t) => {
+	const command = stubborn(t);
+	const controller = new AbortController();
+	const running = exec(process.execPath, command.args, { timeoutMs: 1500, signal: controller.signal });
+	const pid = await command.ready();
+	await until(() => command.termed());
+
+	controller.abort();
+	await bounded(running);
+
+	await until(() => !alive(pid));
+});
+
+test("exec reports an argument that cannot be passed, a NUL byte, as a command that could not run instead of throwing", async (t) => {
+	installFakeHosts(t);
+	const result = await bounded(exec("hc", ["run", "a\0b"]));
+	assert.equal(result.code, null);
+	assert.match(result.error ?? "", /null bytes/);
 });

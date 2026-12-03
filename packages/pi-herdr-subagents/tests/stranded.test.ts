@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { type Guard, guardFile, processStart, writeGuard } from "../guardian.ts";
@@ -264,11 +264,16 @@ test("a guardian that gives up after its limit leaves what the next session star
 	assert.match(h.sent[0].message.content, /hc rm failed: the terminal is still running/);
 });
 
-test("a guard whose guardian cannot be told from another process is no stranded child", async (t) => {
-	const h = harness(t, "app");
-	writeGuard(guardFile("ghost-aaaaaa"), stranded("ghost-aaaaaa", { gaveUp: undefined }));
+for (const [why, guardian] of [
+	["its pid was never recorded", () => ({ id: "gone" })],
+	["a process holds its pid, and no start time was kept to tell them apart", (t: TestContext) => ({ id: "gone", pid: fakeParent(t).pid })],
+] as const) {
+	test(`a guard whose guardian cannot be told from another process is no stranded child: ${why}`, async (t) => {
+		const h = harness(t, "app");
+		writeGuard(guardFile("ghost-aaaaaa"), stranded("ghost-aaaaaa", { gaveUp: undefined, guardian: guardian(t) }));
 
-	await h.start("startup");
+		await h.start("startup");
 
-	assert.equal(h.sent.length, 0);
-});
+		assert.equal(h.sent.length, 0);
+	});
+}

@@ -6,7 +6,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { type Guard, type GuardTiming, guard, guardChild, guardFile, processStart, readGuard, releaseGuard, strandedGuards, writeGuard } from "../guardian.ts";
+import { type Guard, type GuardTiming, guard, guardChild, guardFile, processStart, readGuard, releaseGuard, writeGuard } from "../guardian.ts";
 import { anotherPi, bounded, fakeParent, goneParent, guardianPids, installFakeHosts, setEnv, tempDir, until, useFakePs, zombie } from "./support.ts";
 
 const appChild = { host: "app", name: "review", hostName: "review-1a2b3c", address: "t-review" } as const;
@@ -394,24 +394,6 @@ test("the script gives up after its limit, and ends", async (t) => {
 	assert.ok(hosts.calls().some((call) => call[1] === "rm"), "it tried to remove the child first");
 });
 
-test("the stranded guards are the ones that gave up and the ones whose owner and guardian are both gone: a child that anything still serves is not stranded", (t) => {
-	setEnv(t, { PI_CODING_AGENT_DIR: tempDir(t, "herdr-subagents-agent-") });
-	assert.deepEqual(strandedGuards(), [], "none yet, and no guard dir either");
-	const live = fakeParent(t);
-	const named = (hostName: string, guard: Partial<Guard>) => writeGuard(guardFile(hostName), { ...appChild, hostName, owner: { pid: 2 ** 22 }, guardian: { id: ID, pid: 2 ** 22 }, ...guard });
-	named("gave-up-aaaaaa", { gaveUp: { at: 1, warnings: ["hc rm failed: busy"] } });
-	named("orphan-bbbbbb", {});
-	named("cleaning-cccccc", { guardian: { id: ID, pid: live.pid, start: processStart(live.pid) } });
-	named("owned-dddddd", { owner: { pid: live.pid, start: processStart(live.pid) } });
-	named("unknown-eeeeee", { guardian: { id: ID, pid: live.pid } });
-	named("unrecorded-ffffff", { guardian: { id: ID } });
-	assert.deepEqual(
-		strandedGuards().map((guard) => guard.hostName).sort(),
-		["gave-up-aaaaaa", "orphan-bbbbbb"],
-		"one that gave up, and one nothing serves; not one whose guardian cleans, whose owner lives, or whose guardian cannot be told from another process",
-	);
-});
-
 test("a TUI child that a Pi in another workspace guards is looked for, if its tab id never reached the guard, in the workspace its tab was made in", async (t) => {
 	const hosts = installFakeHosts(t);
 	setEnv(t, { PI_CODING_AGENT_DIR: tempDir(t, "herdr-subagents-agent-") });
@@ -524,8 +506,10 @@ test("letting a child's guard go leaves the guard of a child that another Pi own
 	assert.deepEqual(hosts.calls(), [["hc", "kill", "t-review"], ["hc", "rm", "t-review"]]);
 });
 
-test("a guardian that cannot be started is a problem, not a guarded child: nothing is left that says one serves it", (t) => {
+test("a guardian that cannot be started is a problem, not a guarded child: nothing is left that says one serves it, so a retry that can start one gets it", async (t) => {
 	setEnv(t, { PI_CODING_AGENT_DIR: tempDir(t, "herdr-subagents-agent-") });
+	const file = guardFile(appChild.hostName);
+	t.after(() => guardianPids(file).forEach(stop));
 	const real = process.execPath;
 	// A node that is not there: spawn gives no pid.
 	process.execPath = join(tempDir(t), "node");
@@ -535,7 +519,9 @@ test("a guardian that cannot be started is a problem, not a guarded child: nothi
 
 	assert.match(guardChild(appChild, { guardMs: 60_000, giveUpMs: 60_000 }) ?? "", /guardian could not be started/);
 
-	assert.equal(existsSync(guardFile(appChild.hostName)), false);
+	process.execPath = real;
+	assert.equal(guardChild(appChild, { guardMs: 60_000, giveUpMs: 60_000 }), undefined);
+	await until(() => guardianPids(file).length === 1);
 });
 
 test("a guardian of this Pi that is a zombie, which only waits to be collected, serves nothing: another one is started", async (t) => {

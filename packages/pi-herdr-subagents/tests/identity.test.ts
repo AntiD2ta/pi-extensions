@@ -3,16 +3,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import test from "node:test";
 
 import { childOf, HC_DONE, harness, hcExited, newSession, startParams, untilSettled, untilUnguarded } from "./harness.ts";
-import { assistant, bounded, toolUse, until, user, writeSession } from "./support.ts";
-
-function alive(pid: number): boolean {
-	try {
-		process.kill(pid, 0);
-		return true;
-	} catch {
-		return false;
-	}
-}
+import { alive, assistant, bounded, toolUse, until, user, writeSession } from "./support.ts";
 
 for (const host of ["app", "tui"] as const) {
 	test(`${host}: the host is told a name no other child can have, and the name the model gave stays the label`, async (t) => {

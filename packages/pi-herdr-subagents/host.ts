@@ -1,7 +1,8 @@
-import { spawn } from "node:child_process";
+import { type ChildProcessByStdio, spawn } from "node:child_process";
+import type { Readable } from "node:stream";
 import { setTimeout as sleep } from "node:timers/promises";
 
-import { clip, isRecord } from "./util.ts";
+import { clip, errorMessage, isRecord } from "./util.ts";
 
 export type Host = "tui" | "app";
 
@@ -115,7 +116,14 @@ export function exec(command: string, args: string[], options: ExecOptions = {})
 	return new Promise((resolve) => {
 		let stdout = "";
 		let stderr = "";
-		const proc = spawn(command, args, { stdio: ["ignore", "pipe", "pipe"], signal: options.signal });
+		let proc: ChildProcessByStdio<null, Readable, Readable>;
+		try {
+			proc = spawn(command, args, { stdio: ["ignore", "pipe", "pipe"], signal: options.signal });
+		} catch (error) {
+			// An argument that cannot be passed, such as one with a NUL byte, throws here: it is a command that could not run.
+			resolve({ code: null, stdout, stderr, error: errorMessage(error) });
+			return;
+		}
 		proc.stdout.setEncoding("utf8").on("data", (chunk: string) => (stdout += chunk));
 		proc.stderr.setEncoding("utf8").on("data", (chunk: string) => (stderr += chunk));
 		const timers: NodeJS.Timeout[] = [];
@@ -140,7 +148,11 @@ export function exec(command: string, args: string[], options: ExecOptions = {})
 				}, options.timeoutMs),
 			);
 		}
-		proc.on("error", (error) => finish(null, error.message));
+		proc.on("error", (error) => {
+			finish(null, error.message);
+			// An abort has asked the command to end with SIGTERM, as a timeout does, and one that ignores it is killed outright all the same.
+			if (proc.pid !== undefined) setTimeout(() => proc.kill("SIGKILL"), KILL_GRACE_MS).unref();
+		});
 		proc.on("close", (code, signal) => finish(code, killedBy(signal)));
 		// A descendant that keeps the pipes open would hold `close` back. Give output a moment to drain, then go.
 		proc.on("exit", (code, signal) => setTimeout(() => finish(code, killedBy(signal)), EXIT_GRACE_MS).unref());
@@ -221,13 +233,16 @@ async function runCleanup(steps: Array<[string, () => Promise<ExecResult>]>, mis
 /** A command as a person types it. */
 const command = (bin: string, args: string[]) => [bin, ...args].join(" ");
 
-/** A start that failed after the host had made something that its rollback could not remove. A guardian keeps trying. */
+/** A start that failed after the host had made something that its rollback could not remove. Its message is the start's own. */
 export class RollbackFailed extends Error {
 	readonly ref: ChildRef;
+	/** What the rollback could not do. */
+	readonly warnings: string[];
 
 	constructor(error: Error, ref: ChildRef, warnings: string[]) {
-		super(`${error.message}. Rolling back left something behind, and a guardian keeps trying to remove it: ${warnings.join("; ")}`);
+		super(error.message);
 		this.ref = ref;
+		this.warnings = warnings;
 	}
 }
 
@@ -235,6 +250,15 @@ export class RollbackFailed extends Error {
 async function rollback(ops: HostOps, ref: ChildRef, error: Error, gone = false): Promise<never> {
 	const warnings = await ops.cleanup(ref, gone);
 	throw warnings.length > 0 ? new RollbackFailed(error, ref, warnings) : error;
+}
+
+/** Tell the extension what the host made. A start it cannot take on, because no guardian can serve the child, fails, and what the host made is removed. */
+async function announce(ops: HostOps, ref: ChildRef, onCreated: (ref: ChildRef) => void, gone = false): Promise<void> {
+	try {
+		onCreated(ref);
+	} catch (error) {
+		return rollback(ops, ref, error instanceof Error ? error : new Error(String(error)), gone);
+	}
 }
 
 /** An App child is found by its terminal address. Only a start that got no address falls back to its name. */
@@ -253,7 +277,7 @@ const appOps: HostOps = {
 		const address = field(parseJson(result.stdout), "address");
 		// Nothing came back to find it by, so end and remove whatever may have started under its name.
 		if (typeof address !== "string") return rollback(appOps, { host: "app", name, hostName }, new Error(`hc run returned no address: ${result.stdout.trim()}`));
-		onCreated({ host: "app", name, hostName, address });
+		await announce(appOps, { host: "app", name, hostName, address }, onCreated);
 		return [];
 	},
 
@@ -345,7 +369,7 @@ const tuiOps: HostOps = {
 			tabId: typeof tabId === "string" ? tabId : undefined,
 			paneId: typeof paneId === "string" ? paneId : undefined,
 		};
-		onCreated(ref);
+		await announce(tuiOps, ref, onCreated, true);
 		if (typeof tabId !== "string" || typeof paneId !== "string") {
 			const unusable = new Error(`herdr tab create returned no tab and pane ids: ${tab.stdout.trim()}`);
 			// A tab that was made and cannot be used is closed, whatever else the answer lacks.

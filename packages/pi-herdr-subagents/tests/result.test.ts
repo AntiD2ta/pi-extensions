@@ -18,8 +18,8 @@ test("result reads the final reply from the session file, without waiting on the
 	// The wait is let go at the end, so that a read that waited for it fails the test and still lets the teardown finish.
 	const hold = h.hosts.gate("wait");
 	h.hosts.respond("hc wait", { gate: hold });
-	const child = childOf(await h.call(startParams));
 	try {
+		const child = childOf(await bounded(h.call(startParams)));
 		await until(() => h.waits().length === 1);
 		const asked = h.hosts.calls();
 		writeSession(child.sessionDir, [user("Review src/x.ts"), toolUse(), assistant("No findings.", "stop")]);

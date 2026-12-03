@@ -7,7 +7,7 @@ import { type Static, Type } from "typebox";
 
 import { checkSession, envelope, failedWith, type Verdict } from "./acceptance.ts";
 import { CHILD_ENTRY, type Child, type ChildEntry, type Notice, type Report, restoreChildren, restoreReports } from "./children.ts";
-import { type Charge, chargeOf, GUARD_TIMING, type GuardTiming, guardChild, guardFile, ownGuards, readGuard, releaseGuard, releaseStranded, strandedGuards } from "./guardian.ts";
+import { type Charge, chargeOf, GUARD_TIMING, type Guard, type GuardTiming, guardChild, guardFile, ownGuards, readGuard, releaseGuard, releaseStranded, strandedGuards } from "./guardian.ts";
 import { detectHost, hostOps, RollbackFailed } from "./host.ts";
 import { watchChild } from "./monitor.ts";
 import { agentDir, buildPiArgs, loadProfileFile, resolvePaths, resolveProfiles, trustedFolder } from "./profiles.ts";
@@ -84,7 +84,7 @@ export interface Details {
 
 /**
  * The details of a subagent-result message: one entry per child in it. A notice is a child that needs attention but has no
- * result yet. A message about stranded children has no results, and names them instead, so that a transcript tells which it holds.
+ * result yet. A message about stranded children has no results, and names their incidents instead, so that a transcript tells which it holds.
  */
 export interface Delivered {
 	results: Array<{ child: Child; verdict: Recorded; notice?: Notice }>;
@@ -152,7 +152,14 @@ function writtenEntries(file: string): unknown[] {
 	});
 }
 
-/** The stranded children whose report the transcript holds, by host name: no other child ever has it. */
+/**
+ * What the parent is told a stranded child by, and what its transcript acknowledges: the host name, which no other child ever has, and
+ * the guardian its guard names, which no other guard of that host name ever has. A child that is guarded again and strands again is a
+ * new incident, so an acknowledgement of the earlier one does not hide it, and does not let its guard go.
+ */
+const incidentOf = ({ hostName, guardian }: Pick<Guard, "hostName" | "guardian">) => `${hostName}:${guardian?.id ?? ""}`;
+
+/** The stranded incidents whose report the transcript holds. */
 function toldIn(entries: readonly unknown[]): Set<string> {
 	const told = new Set<string>();
 	for (const entry of entries) {
@@ -227,6 +234,17 @@ export default function (pi: ExtensionAPI, { queued, ...delays }: Partial<Timing
 			default:
 				return undefined;
 		}
+	};
+
+	/**
+	 * Whose the child is, as its guard says now. A child it leaves to someone else is listed with why, and this runtime acts no more
+	 * on it. Undefined for a child that outlives Pi or is stopped, which have no guard to ask.
+	 */
+	const claim = (child: Child): Charge | undefined => {
+		const charge = child.outlive || child.status === "stopped" ? undefined : chargeOf(readGuard(guardFile(child.hostName)));
+		const why = charge && leftBecause(charge, child);
+		if (charge && why) elsewhere.set(child.sessionDir, { who: charge.who, why });
+		return charge;
 	};
 
 	/** Run an action on a child after the ones asked for before it have finished. */
@@ -411,19 +429,22 @@ export default function (pi: ExtensionAPI, { queued, ...delays }: Partial<Timing
 	};
 
 	/**
-	 * A child that another Pi's guardian removes is over once the host says it is gone. Its result goes to the parent as any child's
-	 * does, judged from its session file first, and it is stopped. Its guard is not this runtime's to let go, and the guardian that
-	 * serves it removes the rest. A guard that no guardian serves has nothing left to tell the parent, and goes.
+	 * The host says a child left to someone else is gone. Its result goes to the parent as any child's does, judged from its session
+	 * file first. That is not yet that what the host holds for it is removed: an exited terminal keeps its record, and an agent that is
+	 * gone may leave its tab. A guardian that serves it, or may, removes it, so it is not stopped here. One that nothing serves is this
+	 * runtime's to clean up, and it is stopped, and its guard let go, only once the host has confirmed the removal. Until then it stays
+	 * listed and guarded, and a stranded report tells the person.
 	 */
 	const finished = (child: Child, reason: string) =>
 		exclusive(child, async () => {
 			if (lifetime.signal.aborted || child.status === "stopped") return;
 			const verdict = judge(child);
 			settle(child, verdict.status === "pending" ? failedWith(verdict, reason) : verdict);
-			if (elsewhere.get(child.sessionDir)?.who === "stranded") releaseStranded(child.hostName);
+			if (elsewhere.get(child.sessionDir)?.who !== "stranded") return;
+			if ((await ops.cleanup(child, true)).length > 0) return;
+			releaseStranded(child.hostName);
 			elsewhere.delete(child.sessionDir);
-			child.status = "stopped";
-			persist("stop", child);
+			ended(child);
 		});
 
 	/** Retire the child after what is queued before, judging it from its session file then. A runtime that has shut down retires nothing. */
@@ -443,10 +464,10 @@ export default function (pi: ExtensionAPI, { queued, ...delays }: Partial<Timing
 		const stranded = strandedGuards();
 		if (stranded.length === 0) return;
 		const told = toldIn(ctx.sessionManager.getEntries());
-		const untold = stranded.filter((guard) => !told.has(guard.hostName));
+		const untold = stranded.filter((guard) => !told.has(incidentOf(guard)));
 		for (let first = 0; first < untold.length; first += MAX_BATCH) {
 			const batch = untold.slice(first, first + MAX_BATCH);
-			pi.sendMessage<Delivered>({ customType: RESULT_MESSAGE, content: renderStranded(batch), display: true, details: { results: [], stranded: batch.map((guard) => guard.hostName) } });
+			pi.sendMessage<Delivered>({ customType: RESULT_MESSAGE, content: renderStranded(batch), display: true, details: { results: [], stranded: batch.map(incidentOf) } });
 		}
 	};
 
@@ -461,9 +482,9 @@ export default function (pi: ExtensionAPI, { queued, ...delays }: Partial<Timing
 		const file = ctx.sessionManager.getSessionFile();
 		if (stranded.length === 0 || file === undefined) return;
 		const remembered = toldIn(ctx.sessionManager.getEntries());
-		if (!stranded.some((guard) => remembered.has(guard.hostName))) return;
+		if (!stranded.some((guard) => remembered.has(incidentOf(guard)))) return;
 		const written = toldIn(writtenEntries(file));
-		for (const { hostName } of stranded) if (written.has(hostName)) releaseStranded(hostName);
+		for (const guard of stranded) if (written.has(incidentOf(guard))) releaseStranded(guard.hostName);
 	};
 
 	/** Stop every monitor and probe, and drop what was waiting to be sent. The children are left alone. */
@@ -557,10 +578,19 @@ export default function (pi: ExtensionAPI, { queued, ...delays }: Partial<Timing
 				} catch {
 					// Not empty or already gone. Either way the start error is the one to report.
 				}
-				// What the rollback could not remove is not wanted either way, so a guardian removes it, an outlive child's too.
-				if (error instanceof RollbackFailed) guardChild(error.ref, timing, true);
+				if (error instanceof RollbackFailed) {
+					// What the rollback could not remove is not wanted either way, so a guardian removes it, an outlive child's too.
+					const problem = guardChild(error.ref, timing, true);
+					const left = `${error.message}. Rolling back left something behind, and`;
+					const warnings = error.warnings.join("; ");
+					throw new Error(
+						problem
+							? `${left} no guardian could be started to remove it (${problem}): ${warnings}. Remove it by hand: ${ops.manualCleanup(error.ref)}`
+							: `${left} a guardian keeps trying to remove it: ${warnings}`,
+					);
+				}
 				// Only a guard of this Pi goes: a start that was refused because another Pi holds the guard leaves it be.
-				else releaseGuard(hostName);
+				releaseGuard(hostName);
 				throw error;
 			}
 			persist("start", child);
@@ -705,7 +735,8 @@ export default function (pi: ExtensionAPI, { queued, ...delays }: Partial<Timing
 		const rows = page.map((child) => {
 			const note = child.status === "pending" && child.hostNote ? `, host said: ${flat(child.hostNote, 300)}` : "";
 			const left = elsewhere.get(child.sessionDir);
-			return clip(`- ${child.name}: ${child.status}${left ? ` [${left.why}]` : ""}, ${where(child)}, tools: ${toolText(child.tools)}, outlive: ${child.outlive}, session dir: ${child.sessionDir}${note}`, MAX_ROW);
+			// The note comes after the tools, so that what the row's size cuts is not the names the details show.
+			return clip(`- ${child.name}: ${child.status}, ${where(child)}, tools: ${toolText(child.tools)}${left ? ` [${left.why}]` : ""}, outlive: ${child.outlive}, session dir: ${child.sessionDir}${note}`, MAX_ROW);
 		});
 		const last = offset + page.length;
 		const more = last < records.length ? ` List again with ${params.all ? "all: true and " : ""}offset: ${last} to go on.` : "";
@@ -773,6 +804,7 @@ export default function (pi: ExtensionAPI, { queued, ...delays }: Partial<Timing
 	// Whose each child is comes first, from its guard: this Pi's, or nobody's, and it is taken, unless it outlives Pi. One that
 	// another Pi owns is listed and left alone, down to the report kept for it. One whose owner is gone is left to its guardian,
 	// or to the person when none serves it, and is asked about and judged, but never watched, steered, stopped or guarded here.
+	// Such a child is stopped when the host says it is gone only if nothing serves it, and this Pi has removed its record.
 	// The parent has a child's result only if its transcript holds it, as a report or as what `result` returned.
 	// A report kept for the child's current round that the transcript lacks is sent again, whatever became of the
 	// child: one that was stopped and removed keeps its report until the parent has it.
@@ -799,11 +831,8 @@ export default function (pi: ExtensionAPI, { queued, ...delays }: Partial<Timing
 			child.delivered = transcribed.has(`${child.sessionDir}#${child.round}`);
 			children.set(child.sessionDir, child);
 			// Whose the child is comes first, before anything is replayed, asked, retired or watched: its guard says.
-			const charge = child.outlive || child.status === "stopped" ? undefined : chargeOf(readGuard(guardFile(child.hostName)));
-			const why = charge && leftBecause(charge, child);
-			if (charge && why) elsewhere.set(child.sessionDir, { who: charge.who, why });
 			// A child that another Pi owns is that Pi's to report: nothing is replayed for it.
-			if (charge?.who === "other") continue;
+			if (claim(child)?.who === "other") continue;
 			const report = reports.get(child.sessionDir);
 			if (report?.round === child.round && !child.delivered) {
 				inFlight.add(child.sessionDir);
@@ -836,7 +865,13 @@ export default function (pi: ExtensionAPI, { queued, ...delays }: Partial<Timing
 		// guardian removed it or its owner's was let go, is guarded from here on. Whoever else's is left to them.
 		for (const child of ours()) {
 			const problem = child.outlive ? undefined : guardChild(child, timing);
-			if (problem) ctx.ui.notify(`subagent "${child.name}" (${child.hostName}): ${problem}`, "warning");
+			if (!problem) continue;
+			// Another Pi may have claimed the child since its guard was read: it is that Pi's now, and this one watches and holds nothing for it.
+			claim(child);
+			if (elsewhere.has(child.sessionDir)) {
+				disarm(child);
+				withdraw(child);
+			} else ctx.ui.notify(`subagent "${child.name}" (${child.hostName}): ${problem}`, "warning");
 		}
 		reportStranded(ctx);
 		letGoOfTold(ctx);

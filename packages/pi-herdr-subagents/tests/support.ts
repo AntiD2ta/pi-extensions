@@ -90,6 +90,8 @@ export interface FakeHosts {
 	/** A path for a response's `gate`. The answer is held until `open` creates the file. */
 	gate(label: string): string;
 	open(gate: string): void;
+	/** Let go every command that a gate holds. */
+	release(): void;
 	/** Write another fake herdr under a different file name, for HERDR_BIN_PATH. */
 	extraBinary(name: string): string;
 	/**
@@ -177,6 +179,7 @@ export function installFakeHosts(t: TestContext): FakeHosts {
 	writeFileSync(log, "");
 	writeFileSync(responsesFile, "{}");
 	const responses: Record<string, FakeResponse | FakeResponse[]> = {};
+	const gates: string[] = [];
 	const install = (name: string) => {
 		const path = join(bin, name);
 		writeFileSync(path, fakeHostScript, { mode: 0o755 });
@@ -202,8 +205,13 @@ export function installFakeHosts(t: TestContext): FakeHosts {
 			responses[command] = response;
 			writeFileSync(responsesFile, JSON.stringify(responses));
 		},
-		gate: (label) => join(root, `gate-${label}`),
+		gate: (label) => {
+			const path = join(root, `gate-${label}`);
+			gates.push(path);
+			return path;
+		},
 		open: (gate) => writeFileSync(gate, ""),
+		release: () => gates.forEach((gate) => writeFileSync(gate, "")),
 		extraBinary: install,
 		watch: (text) => setEnv(t, { FAKE_HOST_WATCH: text }),
 		watched: () => entries().map((entry) => entry.watching ?? []),
@@ -253,6 +261,16 @@ export function guardianPids(served: string): number[] {
 /** The one bound every wait in the suite has. It is long, because a slow machine only costs time. */
 export const WAIT_MS = 30_000;
 
+/** Whether a process with this pid exists. */
+export function alive(pid: number): boolean {
+	try {
+		process.kill(pid, 0);
+		return true;
+	} catch {
+		return false;
+	}
+}
+
 /** Poll until the condition holds, or fail after `ms`, also when the condition itself never answers. */
 export async function until(condition: () => boolean | Promise<boolean>, ms = WAIT_MS): Promise<void> {
 	const deadline = Date.now() + ms;
@@ -277,13 +295,13 @@ export async function until(condition: () => boolean | Promise<boolean>, ms = WA
  * A promise's outcome, waited for no longer than `until` waits for anything. A promise that only settles if the code under
  * test behaves then fails the test, whose teardown still runs, and does not hang the run.
  */
-export async function bounded<T>(promise: Promise<T>): Promise<T> {
+export async function bounded<T>(promise: Promise<T>, ms = WAIT_MS): Promise<T> {
 	const settled: { outcome?: { value: T } | { error: unknown } } = {};
 	promise.then(
 		(value) => (settled.outcome = { value }),
 		(error: unknown) => (settled.outcome = { error }),
 	);
-	await until(() => settled.outcome !== undefined);
+	await until(() => settled.outcome !== undefined, ms);
 	if (settled.outcome && "error" in settled.outcome) throw settled.outcome.error;
 	return (settled.outcome as { value: T }).value;
 }
@@ -308,20 +326,17 @@ function watched(t: TestContext, proc: ChildProcess) {
 
 /**
  * Run a script of this suite as a process of its own, which is killed when the test ends. Resolves once the script has printed
- * `ready`, or the line named in `ready`. `env` is added to what the script runs with, and what it starts runs with the same.
+ * `ready`. `env` is added to what the script runs with, and what it starts runs with the same.
  */
-export async function runScript(t: TestContext, script: string, args: string[], options: { env?: Record<string, string>; ready?: string } = {}) {
+export async function runScript(t: TestContext, script: string, args: string[], options: { env?: Record<string, string> } = {}) {
 	const run = watched(t, spawn(process.execPath, ["--experimental-strip-types", fileURLToPath(new URL(script, import.meta.url)), ...args], { stdio: ["ignore", "pipe", "inherit"], env: { ...process.env, ...options.env } }));
-	await run.said(options.ready ?? "ready");
+	await run.said("ready");
 	return run;
 }
 
-/**
- * Another Pi, as a process of its own: it names a guardian for `child` and lives until it is killed or the test ends. It is
- * ready once its guardian is named. With a `gate` it loads first, says it is waiting, and names its guardian once the file exists.
- */
-export const anotherPi = (t: TestContext, child: ChildRef, guardMs: number, options: { gate?: string; env?: Record<string, string> } = {}) =>
-	runScript(t, "./guard-script.ts", [JSON.stringify(child), String(guardMs), ...(options.gate ? [options.gate] : [])], { env: options.env, ready: options.gate ? "waiting" : "ready" });
+/** Another Pi, as a process of its own: it names a guardian for `child` and lives until it is killed or the test ends. It is ready once its guardian is named. */
+export const anotherPi = (t: TestContext, child: ChildRef, guardMs: number, options: { env?: Record<string, string> } = {}) =>
+	runScript(t, "./guard-script.ts", [JSON.stringify(child), String(guardMs)], { env: options.env });
 
 /** A process that stands in for a Pi, alive until the test kills it. */
 export function fakeParent(t: TestContext): { pid: number; exited: Promise<void>; kill(): void } {

@@ -8,7 +8,7 @@ import { CHILD_ENTRY, type Child } from "../children.ts";
 import { GUARD_TIMING } from "../guardian.ts";
 import extension, { type Delivered, type Details, type Timing } from "../index.ts";
 import { REPORT_INTRO } from "../report.ts";
-import { bounded, type FakeHosts, guardianPids, installFakeHosts, jsonl, restored, setEnv, tempDir, touch, until, useProfiles } from "./support.ts";
+import { bounded, type FakeHosts, guardianPids, installFakeHosts, jsonl, restored, setEnv, tempDir, touch, until, useProfiles, WAIT_MS } from "./support.ts";
 
 /** What a report starts with: it says once that what follows is a child's output. */
 export const intro = REPORT_INTRO;
@@ -169,6 +169,27 @@ export interface Harness extends Runtime {
 	watchGuardians(): void;
 }
 
+/**
+ * Quit every runtime that has not quit yet, one after the other. A quit that is held up for longer than a wait may take fails the
+ * test, and does not hang the run, nor keep the runtimes after it from quitting: what holds it up is let go with `release`, so that
+ * it ends here, with the fake hosts still first on PATH, and not after the environment is back. The first failure is thrown last.
+ */
+export async function quitAll(runtimes: readonly Runtime[], quitting: ReadonlySet<Runtime>, release: () => void, ms = WAIT_MS) {
+	let failure: unknown;
+	for (const runtime of runtimes) {
+		if (quitting.has(runtime)) continue;
+		const quit = runtime.shutdown("quit");
+		try {
+			await bounded(quit, ms);
+		} catch (error) {
+			failure ??= error;
+			release();
+			await bounded(quit.catch(() => undefined), ms).catch(() => undefined);
+		}
+	}
+	if (failure !== undefined) throw failure;
+}
+
 const harnessed = new WeakSet<TestContext>();
 
 /** Load the extension for one host against fake `hc`/`herdr` binaries and a temp profile file. */
@@ -180,12 +201,7 @@ export function harness(t: TestContext, host: HostName, options: { timing?: Part
 	// hosts, so cleanup commands can never reach a real hc or herdr.
 	const runtimes: Runtime[] = [];
 	const quitting = new Set<Runtime>();
-	t.after(async () => {
-		for (const runtime of runtimes) {
-			// A quit that is held up by something that never ends fails the test, and does not hang the run.
-			if (!quitting.has(runtime)) await bounded(runtime.shutdown("quit"));
-		}
-	});
+	t.after(() => quitAll(runtimes, quitting, () => hosts.release()));
 	const root = tempDir(t);
 	const cwd = join(root, "work");
 	const tmp = join(root, "tmp");

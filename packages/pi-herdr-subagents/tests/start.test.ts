@@ -3,7 +3,7 @@ import crypto from "node:crypto";
 import { existsSync, mkdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { basename, dirname, join } from "node:path";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 
 import { envelope } from "../acceptance.ts";
 import { childOf, type Harness, harness, hostNameOf, newSession, startParams, untilGuarded, untilUnguarded } from "./harness.ts";
@@ -368,15 +368,21 @@ for (const host of ["app", "tui"] as const) {
 	}
 }
 
+const busy = { code: 1, stderr: "server busy\n" };
+
+/** From now until the test ends there is no node to start a guardian with: spawn gives no pid. */
+function withoutNode(t: TestContext, h: Harness) {
+	const real = process.execPath;
+	process.execPath = join(h.tmp, "node");
+	t.after(() => {
+		process.execPath = real;
+	});
+}
+
 for (const host of ["app", "tui"] as const) {
 	test(`${host}: a guardian that cannot be started fails the start before the host makes anything, and leaves nothing behind`, async (t) => {
 		const h = harness(t, host);
-		const real = process.execPath;
-		// A node that is not there: spawn gives no pid.
-		process.execPath = join(h.tmp, "node");
-		t.after(() => {
-			process.execPath = real;
-		});
+		withoutNode(t, h);
 
 		await assert.rejects(h.call(startParams), /cannot guard "review" \(review-[0-9a-f]{16}\): its guardian could not be started/);
 
@@ -386,6 +392,77 @@ for (const host of ["app", "tui"] as const) {
 		assert.match((await h.call({ action: "list" })).content[0].text, /No subagents/);
 	});
 }
+
+/** What the host answers to the request that makes the child, and the commands that remove it once it is made. */
+const made = {
+	app: { request: "hc run", answer: { address: "t-review" }, removal: "hc rm", removed: [["hc", "kill", "t-review"], ["hc", "rm", "t-review"]] },
+	tui: { request: "herdr tab create", answer: { result: { tab: { tab_id: "w1:t-review" }, root_pane: { pane_id: "w1:p-review" } } }, removal: "herdr tab close", removed: [["herdr", "tab", "close", "w1:t-review"]] },
+} as const;
+
+/**
+ * Start a child, and while the host is making it, let its guardian die and leave Pi no node to start another with: the guardian the
+ * extension asks for once it knows where the host holds the child cannot be started. Resolves with the outcome of the start.
+ */
+async function startWhereGuardianDies(t: TestContext, h: Harness, host: "app" | "tui") {
+	const held = h.hosts.gate("made");
+	h.hosts.respond(made[host].request, { gate: held, stdout: JSON.stringify(made[host].answer) });
+	const starting = h.call(startParams);
+	// A failed assertion must not leave the host holding the start, because the test's cleanup waits for it.
+	try {
+		await until(() => h.calls().length === 1);
+		const hostName = hostNameOf(h.calls());
+		await untilGuarded(h, hostName);
+		for (const pid of h.guardians(hostName)) process.kill(pid, "SIGKILL");
+		await untilUnguarded(h, hostName);
+		withoutNode(t, h);
+	} finally {
+		h.hosts.open(held);
+	}
+	return starting;
+}
+
+for (const host of ["app", "tui"] as const) {
+	test(`${host}: a guardian that cannot be started once the host has made the child fails the start, and what the host made is removed`, async (t) => {
+		const h = harness(t, host);
+
+		await assert.rejects(bounded(startWhereGuardianDies(t, h, host)), /cannot guard "review" \(review-[0-9a-f]{16}\): its guardian could not be started/);
+
+		assert.deepEqual(h.calls().slice(1), made[host].removed, "the host is asked to remove what it made");
+		assert.deepEqual(h.sessionDirs(), []);
+		assert.match((await h.call({ action: "list" })).content[0].text, /No subagents/);
+	});
+
+	test(`${host}: when the host cannot remove it either, the error says what is left and how to remove it by hand, because no guardian could be started`, async (t) => {
+		const h = harness(t, host);
+		h.hosts.respond(made[host].removal, busy);
+
+		const error = await bounded(startWhereGuardianDies(t, h, host)).then(
+			() => assert.fail("the start succeeded"),
+			(failure: Error) => failure.message,
+		);
+
+		assert.match(error, /cannot guard "review" \(review-[0-9a-f]{16}\): its guardian could not be started\. Rolling back left something behind, and no guardian could be started to remove it \(its guardian could not be started\): .*server busy/);
+		const commands = host === "app" ? "hc kill t-review, then hc rm t-review" : `herdr agent send-keys ${hostNameOf(h.calls())} ctrl+d, then herdr tab close w1:t-review`;
+		assert.ok(error.endsWith(`Remove it by hand: ${commands}`), error);
+		assert.doesNotMatch(error, /keeps trying/, "no guardian is promised");
+	});
+}
+
+test("TUI: an outlive child whose failed start could not be rolled back, when no guardian can be started for what is left, says what is left and how to remove it by hand", async (t) => {
+	const h = harness(t, "tui");
+	withoutNode(t, h);
+	h.hosts.respond("herdr agent start", { code: 1, stderr: '{"error":{"code":"agent_not_ready"}}' });
+	h.hosts.respond("herdr tab close", busy);
+
+	const error = await h.call({ ...startParams, outlive: true }).then(
+		() => assert.fail("the start succeeded"),
+		(failure: Error) => failure.message,
+	);
+
+	assert.match(error, /herdr agent start failed: .*agent_not_ready.*\. Rolling back left something behind, and no guardian could be started to remove it \(its guardian could not be started\): herdr tab close failed: server busy\. Remove it by hand: /);
+	assert.ok(error.endsWith(`herdr agent send-keys ${hostNameOf(h.calls())} ctrl+d, then herdr tab close w1:t-review`), error);
+	assert.doesNotMatch(error, /keeps trying/, "no guardian is promised");
+});
 
 test("a start that finds the guard of its host name held by another Pi is refused before the host makes anything, and never lets that Pi's guard go: its guardian still ends the child", async (t) => {
 	const h = harness(t, "app");
@@ -445,6 +522,22 @@ test("a failing host command reports stderr first, then stdout, then the exit co
 	await assert.rejects(h.call(startParams), (error: Error) => error.message === "hc run failed: from stdout");
 	h.hosts.respond("hc run", { code: 2 });
 	await assert.rejects(h.call(startParams), (error: Error) => error.message === "hc run failed: exit 2");
+});
+
+test("App: a task with a NUL byte, which no command line can hold, fails the start as a failed `hc run`, and leaves nothing behind", async (t) => {
+	const h = harness(t, "app");
+	await assert.rejects(h.call({ ...startParams, task: "check a\0b" }), /hc run failed: .*null bytes/);
+	assert.deepEqual(h.calls(), [], "no command could be run");
+	assert.deepEqual(h.sessionDirs(), []);
+	await untilUnguarded(h);
+});
+
+test("TUI: a task with a NUL byte fails the start as a failed `herdr agent prompt`, and the tab is closed", async (t) => {
+	const h = harness(t, "tui");
+	await assert.rejects(h.call({ ...startParams, task: "check a\0b" }), /herdr agent prompt failed: .*null bytes/);
+	assert.deepEqual(h.calls().at(-1), ["herdr", "tab", "close", "w1:t-review"]);
+	assert.deepEqual(h.sessionDirs(), []);
+	await untilUnguarded(h);
 });
 
 test("App: an answer without an address kills and removes the possibly started terminal by name", async (t) => {
@@ -524,7 +617,6 @@ test("TUI: a tab that is already gone when an unusable tab answer is rolled back
 });
 
 const closes = (h: Harness) => h.calls().filter((call) => call[2] === "close").length;
-const busy = { code: 1, stderr: "server busy\n" };
 
 test("TUI: a tab that cannot be closed when a failed agent start is rolled back stays guarded, and the guardian closes it once the host lets it", async (t) => {
 	const h = harness(t, "tui");
