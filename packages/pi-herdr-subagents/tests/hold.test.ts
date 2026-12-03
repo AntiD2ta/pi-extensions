@@ -4,7 +4,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import test from "node:test";
 
 import { envelope } from "../acceptance.ts";
-import { childOf, HC_BLOCKED, HC_DONE, HC_TIMEOUT, harness, intro, labelOf, startParams, untilSettled } from "./harness.ts";
+import { childOf, HC_BLOCKED, HC_DONE, HC_TIMEOUT, harness, hcExited, intro, labelOf, startParams, untilSettled, untilWaits } from "./harness.ts";
 import { assistant, toolUse, until, user, writeSession } from "./support.ts";
 
 test("a report waits while the parent is in a run, and goes out in one message with the others when it settles", async (t) => {
@@ -58,7 +58,6 @@ test("a steer drops the report held for its child, and only the new round's resu
 
 	await h.call({ action: "steer", name: "review", message: "more" });
 	await h.endRun();
-	await sleep(400);
 	assert.equal(h.sent.length, 0, "the old round's report is gone, and Pi was never given it to queue");
 
 	writeSession(child.sessionDir, [user("x"), assistant("first reply", "stop"), user(`<hc from="t1w">${envelope("steer", "more", 1)}</hc>`), assistant("second reply", "stop")]);
@@ -81,7 +80,7 @@ test("a stop that fails keeps the report waiting for the window, and it is sent 
 	assert.equal(failed.isError, true);
 	await until(() => h.sent.length === 1);
 	assert.match(h.sent[0].message.content, /complete: review \(id [\w-]+, round \d+\)\n<subagent-output name="review">\nthe reply/);
-	await sleep(500);
+	await untilWaits(h, 2);
 	assert.equal(h.sent.length, 1, "once");
 });
 
@@ -113,7 +112,6 @@ test("a stop that succeeds drops the report held for a busy parent", async (t) =
 	await h.call({ action: "stop", name: "review" });
 
 	await h.endRun();
-	await sleep(400);
 
 	assert.equal(h.sent.length, 0);
 });
@@ -163,4 +161,27 @@ test("a report of an earlier round that lands after a steer says which round it 
 	await until(() => h.sent.length === 2);
 	assert.ok(h.sent[1].message.content.includes(`complete: ${labelOf({ ...child, round: 1 })}\n`));
 	assert.match(h.sent[1].message.content, /second reply/);
+});
+
+test("a stop of a child that was retired already takes back the report that waits for a busy parent, for good", async (t) => {
+	const h = harness(t, "app", { timing: { batchMs: 100 } });
+	h.hosts.respond("hc wait|review", { stdout: hcExited(0) });
+	await h.startRun();
+	const child = childOf(await h.call(startParams));
+	writeSession(child.sessionDir, [user("x"), assistant("the reply", "stop")]);
+	// The program ends: the child is retired and removed, and its report waits for the parent.
+	await until(async () => (await h.call({ action: "list", all: true })).details.children?.[0]?.status === "stopped");
+
+	assert.match((await h.call({ action: "stop", name: "review" })).content[0].text, /already stopped/);
+	await h.endRun();
+
+	assert.equal(h.sent.length, 0, "the parent asked for the end, so it does not get the report");
+	// And it stays so after a resume.
+	await h.shutdown("resume");
+	const next = h.load();
+	await next.startRun();
+	await next.start("resume");
+	await next.endRun();
+	assert.equal(next.sent.length, 0);
+	assert.equal(childOf(await next.call({ action: "result", name: "review" })).sessionDir, child.sessionDir);
 });

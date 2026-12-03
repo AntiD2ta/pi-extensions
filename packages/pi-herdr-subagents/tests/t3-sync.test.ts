@@ -238,7 +238,7 @@ test("a T3 instance and a Herdr child get the same tool and extension flags from
 		const herdr = argv.slice(argv.indexOf("--session-dir") + 2);
 		// None of these paths has a space, so launchArgs splits on spaces into the flags a T3 child is started with.
 		const t3 = instances[id].config.launchArgs.split(" ");
-		assert.deepEqual(t3, capabilityArgs(tools, extensions, { discover: true }), id);
+		assert.deepEqual(t3, capabilityArgs(tools, extensions, { skillsAndTemplates: true }), id);
 		assert.deepEqual(herdr.filter((arg) => arg !== "--no-skills" && arg !== "--no-prompt-templates"), t3, id);
 		assert.ok(herdr.includes("--no-skills") && herdr.includes("--no-prompt-templates"), "a Herdr child is given skills per task");
 		assert.ok(!t3.includes("--no-skills") && !t3.includes("--no-prompt-templates"), id);

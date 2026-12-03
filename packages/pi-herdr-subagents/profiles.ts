@@ -98,13 +98,13 @@ export function resolveProfiles(file: ProfileFile, names: readonly string[], bas
 
 /**
  * The flags that fix what a child can use. Herdr children and T3 provider instances both start from these. A Herdr child
- * also gets no skills or prompt templates of its own, because skills are passed per task. A T3 child `discover`s them
- * like any session.
+ * also gets no skills or prompt templates of its own, because skills are passed per task. A T3 child finds them like any
+ * session, with `skillsAndTemplates`.
  */
-export function capabilityArgs(tools: readonly string[], extensions: readonly string[], { discover = false } = {}): string[] {
+export function capabilityArgs(tools: readonly string[], extensions: readonly string[], { skillsAndTemplates = false } = {}): string[] {
 	return [
 		...(tools.length > 0 ? ["--tools", tools.join(",")] : ["--no-tools"]),
-		...(discover ? [] : ["--no-skills", "--no-prompt-templates"]),
+		...(skillsAndTemplates ? [] : ["--no-skills", "--no-prompt-templates"]),
 		"--no-extensions",
 		...extensions.flatMap((path) => ["-e", path]),
 	];
@@ -125,23 +125,26 @@ export function buildPiArgs(launch: PiLaunch): string[] {
 /**
  * Whether Pi has a saved yes for the folder, read as Pi does: the folder is resolved to its real path, and the closest
  * of it and its parents decides. A null entry is skipped. No entry, a no, or a store that is missing, unreadable or
- * malformed (not an object of yes, no and null) is no trust.
+ * malformed (not an object of yes, no and null) is no trust. The real path comes back with the answer, because it is the
+ * folder the answer is for, and the one a child must start in. A folder that is not there stays as given, and is no trust.
  */
-export function folderTrusted(folder: string, dir: string = agentDir()): boolean {
+export function trustedFolder(folder: string, dir: string = agentDir()): { path: string; trusted: boolean } {
+	let path: string;
+	try {
+		path = realpathSync(folder);
+	} catch {
+		return { path: folder, trusted: false };
+	}
 	let store: unknown;
-	let at: string;
 	try {
 		store = JSON.parse(readFileSync(join(dir, "trust.json"), "utf8"));
-		at = realpathSync(folder);
 	} catch {
-		return false;
+		return { path, trusted: false };
 	}
-	if (!isRecord(store) || !Object.values(store).every((saved) => saved === true || saved === false || saved === null)) return false;
-	for (;;) {
+	if (!isRecord(store) || !Object.values(store).every((saved) => saved === true || saved === false || saved === null)) return { path, trusted: false };
+	for (let at = path; ; at = dirname(at)) {
 		const saved = store[at];
-		if (typeof saved === "boolean") return saved;
-		const parent = dirname(at);
-		if (parent === at) return false;
-		at = parent;
+		if (typeof saved === "boolean") return { path, trusted: saved };
+		if (dirname(at) === at) return { path, trusted: false };
 	}
 }

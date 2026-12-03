@@ -3,7 +3,7 @@ import { mkdirSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 
-import { agentDir, buildPiArgs, capabilityArgs, folderTrusted, loadProfileFile, resolvePaths, resolveProfiles, type ProfileFile } from "../profiles.ts";
+import { agentDir, buildPiArgs, capabilityArgs, loadProfileFile, resolvePaths, resolveProfiles, type ProfileFile, trustedFolder } from "../profiles.ts";
 import { setEnv, tempDir, touch, useProfiles } from "./support.ts";
 
 const file: ProfileFile = {
@@ -114,8 +114,8 @@ test("a Herdr child's command line ends with the flags that fix what it can use"
 });
 
 test("a T3 child is left to find skills and prompt templates like a normal session, and is fixed in what else it can use", () => {
-	assert.deepEqual(capabilityArgs(["read", "grep"], ["/e/one.ts"], { discover: true }), ["--tools", "read,grep", "--no-extensions", "-e", "/e/one.ts"]);
-	assert.deepEqual(capabilityArgs([], [], { discover: true }), ["--no-tools", "--no-extensions"]);
+	assert.deepEqual(capabilityArgs(["read", "grep"], ["/e/one.ts"], { skillsAndTemplates: true }), ["--tools", "read,grep", "--no-extensions", "-e", "/e/one.ts"]);
+	assert.deepEqual(capabilityArgs([], [], { skillsAndTemplates: true }), ["--no-tools", "--no-extensions"]);
 });
 
 test("a child gets --approve when its folder is trusted, and --no-approve when it is not", () => {
@@ -179,6 +179,8 @@ test("an unreadable or malformed profile file is reported with its path", (t) =>
 		assert.throws(() => loadProfileFile(dir), pattern, content);
 	}
 });
+
+const folderTrusted = (folder: string, dir?: string) => trustedFolder(folder, dir).trusted;
 
 /** A folder, and its real path, which is how Pi's saved decisions name it. */
 function folder(t: TestContext, ...below: string[]): string {
@@ -260,6 +262,16 @@ test("the folder is resolved to its real path first: a link to a trusted folder 
 test("a folder that does not exist is not trusted", (t) => {
 	const dir = folder(t);
 	assert.equal(folderTrusted(join(dir, "gone"), trustStore(t, { [dir]: true })), false);
+});
+
+test("the real path the lookup used comes back with the answer, so that a child can be started in the very folder it was looked up for", (t) => {
+	const real = folder(t, "real");
+	const link = join(realpathSync(tempDir(t)), "link");
+	symlinkSync(real, link);
+	assert.deepEqual(trustedFolder(link, trustStore(t, { [real]: true })), { path: real, trusted: true });
+	assert.deepEqual(trustedFolder(real, trustStore(t, {})), { path: real, trusted: false });
+	const gone = join(real, "gone");
+	assert.deepEqual(trustedFolder(gone, trustStore(t, { [real]: true })), { path: gone, trusted: false }, "a folder that is not there has no real path, and stays as given");
 });
 
 test("the trust store is read from the agent dir, and read again on every call", (t) => {

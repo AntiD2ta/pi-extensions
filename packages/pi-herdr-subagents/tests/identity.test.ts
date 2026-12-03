@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { setTimeout as sleep } from "node:timers/promises";
 import test from "node:test";
 
-import { childOf, HC_DONE, harness, hcExited, newSession, startParams } from "./harness.ts";
+import { childOf, HC_DONE, harness, hcExited, newSession, startParams, untilSettled } from "./harness.ts";
 import { assistant, toolUse, until, user, writeSession } from "./support.ts";
 
 function alive(pid: number): boolean {
@@ -28,7 +28,7 @@ for (const host of ["app", "tui"] as const) {
 		const first = h.calls().find((call) => call[1] === (host === "app" ? "run" : "tab"));
 		assert.ok(first);
 		if (host === "app") assert.equal(first[first.indexOf("--name") + 1], one.hostName);
-		else assert.equal(first[first.indexOf("--label") + 1], "review", "the tab still shows the model's name");
+		else assert.equal(first[first.indexOf("--label") + 1], one.hostName, "the tab is labelled with the host name, which no other child has, so a guardian can find it by it");
 	});
 }
 
@@ -188,19 +188,18 @@ test("shutdown aborts a monitor's probe too", async (t) => {
 	void hold;
 });
 
-test("a report waiting in the batch window is not sent by a runtime that has shut down, whenever the parent settles", async (t) => {
-	const h = harness(t, "app", { timing: { batchMs: 300 } });
+test("a report waiting for the parent is not sent by a runtime that has shut down, whenever the parent settles", async (t) => {
+	const h = harness(t, "app");
 	h.hosts.respond("hc wait|review", { stdout: HC_DONE });
+	await h.startRun();
 	const child = childOf(await h.call(startParams));
 	writeSession(child.sessionDir, [user("x"), assistant("queued", "stop")]);
-	await until(async () => (await h.call({ action: "list" })).details.children?.[0].status === "complete" && h.sent.length === 0);
+	await untilSettled(h);
 
 	await h.shutdown("reload");
 
-	await sleep(600);
-	assert.equal(h.sent.length, 0);
 	await h.endRun();
-	assert.equal(h.sent.length, 0, "not when the parent settles either");
+	assert.equal(h.sent.length, 0, "not when the parent settles");
 });
 
 test("a shutdown that cuts the adoption short schedules nothing: the result that was waiting is not sent afterwards", async (t) => {
@@ -212,17 +211,43 @@ test("a shutdown that cuts the adoption short schedules nothing: the result that
 	writeSession(child.sessionDir, [user("x"), assistant("finished in the gap", "stop")]);
 	h.hosts.respond("hc get", { gate: h.hosts.gate("probe") });
 	const next = h.load();
+	// What the adoption queues, if it queues anything, goes out when the parent's run settles.
+	await next.startRun();
 	const starting = next.start("reload");
 	await until(() => h.probes().length === 1);
 
 	await next.shutdown("reload");
 	await starting;
 
-	await sleep(600);
-	assert.equal(next.sent.length, 0);
 	await next.endRun();
 	assert.equal(next.sent.length, 0);
 	assert.equal(h.waits().length, 1, "and no monitor was started for the child");
+});
+
+test("a shutdown that comes while the adoption waits for a retirement guards nothing: no guardian starts after it", async (t) => {
+	const h = harness(t, "app");
+	await h.start();
+	const gone = childOf(await h.call(startParams));
+	const live = childOf(await h.call({ ...startParams, name: "second" }));
+	await until(() => h.guardians(gone.hostName).length === 1 && h.guardians(live.hostName).length === 1);
+	await h.shutdown("reload");
+	// The guardians of an earlier Pi are gone, so adopting the live child would start a new one.
+	for (const pid of [...h.guardians(gone.hostName), ...h.guardians(live.hostName)]) process.kill(pid, "SIGKILL");
+	await until(() => h.guardians(live.hostName).length === 0);
+	// One child is gone, and the host holds up the removal of its record.
+	const removal = h.hosts.gate("rm");
+	h.hosts.respond("hc get|review", { code: 3, stderr: "not found" });
+	h.hosts.respond("hc rm|review", { gate: removal });
+
+	const next = h.load();
+	const starting = next.start("reload");
+	await until(() => h.calls().some((call) => call[1] === "rm" && call[2] === "t-review"));
+	const shutting = next.shutdown("reload");
+	h.hosts.open(removal);
+	await starting;
+	await shutting;
+
+	assert.deepEqual(h.guardians(live.hostName), [], "the runtime was over, so it guarded nothing");
 });
 
 test("a steer that is still being sent cannot revive a child the monitor has found gone", async (t) => {
@@ -238,8 +263,10 @@ test("a steer that is still being sent cannot revive a child the monitor has fou
 	const steering = h.call({ action: "steer", name: "review", message: "more" });
 	await until(() => h.calls().some((call) => call[1] === "send"));
 
+	const queued = h.queued();
 	h.hosts.open(exit);
-	await sleep(300);
+	// The monitor's wait ended, and what it saw is in the child's queue, behind the steer.
+	await until(() => h.queued() > queued);
 	// A failed assertion must not leave the steer held, because the test's cleanup waits for it.
 	try {
 		assert.ok(!h.calls().some((call) => call[1] === "rm"), "the removal waits for the steer, which holds the child");
@@ -264,13 +291,13 @@ test("an exit the monitor saw before a steer is not reported as the answer to th
 	await until(() => h.waits().length === 1);
 	const steering = h.call({ action: "steer", name: "review", message: "more" });
 	await until(() => h.calls().some((call) => call[1] === "send"));
+	const queued = h.queued();
 	h.hosts.open(exit);
 	// The monitor has seen the exit, and what it saw is queued behind the steer.
-	await sleep(300);
+	await until(() => h.queued() > queued);
 	h.hosts.open(send);
 	await steering;
 	await until(() => h.sent.length >= 1);
-	await sleep(300);
 
 	const reports = h.sent.map((sent) => sent.message.content).join("\n");
 	assert.doesNotMatch(reports, /the first reply/, "the old round's reply is not what the steer got");
@@ -289,8 +316,9 @@ test("a retirement queued behind a steer when the runtime shuts down is dropped:
 	await until(() => h.waits().length === 1);
 	const steering = h.call({ action: "steer", name: "review", message: "more" });
 	await until(() => h.calls().some((call) => call[1] === "send"));
+	const queued = h.queued();
 	h.hosts.open(exit);
-	await sleep(300);
+	await until(() => h.queued() > queued);
 
 	const shutting = h.shutdown("reload");
 	h.hosts.open(send);
@@ -324,11 +352,13 @@ test("a stop queued behind a steer is not undone by the retirement queued behind
 	const stopping = h.call({ action: "stop", name: "review" });
 
 	// The monitor finds the exit while the stop waits for the steer, so the retirement queues behind the stop.
+	const queued = h.queued();
 	h.hosts.open(exit);
-	await sleep(300);
+	await until(() => h.queued() > queued);
 	h.hosts.open(send);
 	await Promise.all([steering, stopping]);
-	await sleep(400);
+	// A read takes its turn in the child's queue, after the retirement that was queued before it.
+	await h.call({ action: "result", name: "review" });
 
 	const [listed] = (await h.call({ action: "list", all: true })).details.children ?? [];
 	assert.equal(listed.status, "stopped", "the retirement found the child stopped and left it so");

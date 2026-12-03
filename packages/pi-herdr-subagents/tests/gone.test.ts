@@ -53,8 +53,10 @@ for (const host of ["app", "tui"] as const) {
 		await next.shutdown("reload");
 		const asked = h.probes().length;
 		const third = h.load();
+		// Whatever it queued goes out when the parent's run settles, so nothing waits on a window.
+		await third.startRun();
 		await third.start("reload");
-		await sleep(600);
+		await third.endRun();
 		assert.equal(third.sent.length, 0);
 		assert.equal(h.probes().length, asked);
 	});
@@ -89,8 +91,9 @@ for (const host of ["app", "tui"] as const) {
 		const before = h.calls().length;
 
 		const next = h.load();
+		await next.startRun();
 		await next.start("reload");
-		await sleep(700);
+		await next.endRun();
 
 		assert.equal(next.sent.length, 0);
 		assert.deepEqual(h.calls().slice(before), [removal[host]]);
@@ -101,7 +104,7 @@ for (const host of ["app", "tui"] as const) {
 	test(`${host}: a probe that fails for another reason keeps the child, and removes nothing`, async (t) => {
 		const h = harness(t, host);
 		await h.start();
-		await h.call(startParams);
+		const child = childOf(await h.call(startParams));
 		await h.shutdown("reload");
 		h.hosts.respond(probe[host], { code: 1, stderr: "cannot reach the host\n" });
 		const before = h.calls().length;
@@ -113,7 +116,8 @@ for (const host of ["app", "tui"] as const) {
 		await until(() => h.waits().length > waits);
 		assert.deepEqual(h.calls().slice(before), []);
 		assert.match((await next.call({ action: "list" })).content[0].text, /^- review: pending/);
-		assert.ok((await h.endedByGuard()).length > 0, "it is still guarded, so Pi dying cannot leave it running");
+		assert.equal(h.guards().length, 1, "it is still guarded, so Pi dying cannot leave it running");
+		await until(() => h.guardians(child.hostName).length === 1);
 	});
 
 	// Words that say "not found" are not the host's answer that the child is gone: that is hc's exit 3, or herdr's own error code.
@@ -273,8 +277,7 @@ test("a host that merely fails is not a child that is gone: it is kept, and not 
 	await h.call(startParams);
 	await until(() => h.sent.length === 1);
 	assert.match(h.sent[0].message.content, /failed: review \(id [\w-]+, round \d+\): lost contact with the host/);
-	await sleep(300);
-	assert.ok(!hasRemoval(h, "app"));
+	assert.ok(!hasRemoval(h, "app"), "a removal would have been asked for when the child was settled, long before the report went out");
 	const [listed] = (await h.call({ action: "list" })).details.children ?? [];
 	assert.equal(listed.status, "failed", "still listed: the child may be fine");
 });
@@ -298,15 +301,16 @@ test("a child stopped while the monitor asks whether it is gone is not reported 
 });
 
 test("reading the result of a gone child before its report goes out replaces the report", async (t) => {
-	// The window must outlast the read, which a loaded machine can slow a lot.
-	const h = harness(t, "app", { timing: { batchMs: 3000 } });
+	const h = harness(t, "app");
 	h.hosts.respond("hc wait|review", { stdout: hcExited(0) });
 	const child = childOf(await h.call(startParams));
 	writeSession(child.sessionDir, [user("x"), assistant("read in time", "stop")]);
+	// The parent is in a run, so the report waits, however long the window is.
+	await h.startRun();
 	await until(() => hasRemoval(h, "app"));
 	await untilStopped(h);
 	assert.match((await h.call({ action: "result", name: "review" })).content[0].text, /^complete: review \(id [\w-]+, round \d+\)\n<subagent-output name="review">\nread in time/);
-	await sleep(3500);
+	await h.endRun();
 	assert.equal(h.sent.length, 0, "the parent already has it");
 });
 
@@ -424,8 +428,8 @@ test("a quit that waits for a child's retirement does not end the child a second
 	writeSession(child.sessionDir, [user("x"), assistant("done", "stop")]);
 	await until(() => hasRemoval(h, "app"));
 
+	// The quit waits for the retirement, which holds the child, from the moment it is asked for.
 	const quitting = h.shutdown("quit");
-	await sleep(300);
 	h.hosts.open(removal);
 	await quitting;
 

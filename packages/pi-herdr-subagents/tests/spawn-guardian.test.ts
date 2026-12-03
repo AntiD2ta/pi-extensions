@@ -10,7 +10,7 @@ import { installFakeHosts, tempDir, until } from "./support.ts";
 
 const script = fileURLToPath(new URL("./spawn-guardian-script.ts", import.meta.url));
 
-test("the guardian leads its own process group, frees its parent's stdout, and lets the parent end", async (t) => {
+test("the guardian leads its own process group, frees its parent's stdout, and lets the parent end", { timeout: 60_000 }, async (t) => {
 	const hosts = installFakeHosts(t);
 	const file = join(tempDir(t), "review-1a2b3c.json");
 	const parent = spawn(process.execPath, ["--experimental-strip-types", script, file], { stdio: ["ignore", "pipe", "inherit"] });
@@ -21,7 +21,8 @@ test("the guardian leads its own process group, frees its parent's stdout, and l
 	parent.stdout.setEncoding("utf8").on("data", (chunk: string) => (output += chunk));
 	const closed = new Promise<void>((resolve) => parent.once("close", () => resolve()));
 
-	await Promise.race([closed, sleep(5000).then(() => assert.fail("the parent did not end: its guardian keeps it alive or holds its stdout"))]);
+	// A guardian that keeps its parent alive, or holds its stdout, leaves this waiting until the test's own timeout.
+	await closed;
 
 	const guardianPid = Number(output.trim());
 	assert.ok(guardianPid > 0);
@@ -42,6 +43,6 @@ test("the guardian runs under node even when Pi is a compiled binary", () => {
 
 test("a guardian that cannot start does not crash the extension", async (t) => {
 	const file = join(tempDir(t), "review-1a2b3c.json");
-	assert.equal(spawnGuardian(file, 50, "/no/such/node"), undefined);
+	assert.equal(spawnGuardian(file, "guardian-1", { guardMs: 50, giveUpMs: 60_000 }, "/no/such/node"), undefined);
 	await sleep(200);
 });

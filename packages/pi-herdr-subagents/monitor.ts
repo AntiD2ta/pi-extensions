@@ -79,7 +79,6 @@ export async function watchChild(watch: Watch): Promise<void> {
 			if (status === undefined) unknown = true;
 			else hostWait = { ...hostWait, status };
 		}
-		const gap = () => pause(watch.cycleMs - (Date.now() - startedAt));
 
 		// Working: the host says so, or the wait for a stop ran out of time, or the wait for work ended.
 		const working = hostWait.status === "working" || (forWork ? !hostWait.timedOut && !hostWait.error : hostWait.timedOut);
@@ -169,7 +168,7 @@ export async function watchChild(watch: Watch): Promise<void> {
 		});
 
 		if (next === "stale" || next === "done") return;
-		if (next === "gap") await gap();
+		if (next === "gap") await pause(watch.cycleMs - (Date.now() - startedAt));
 		else if (next !== "next") await pause(next.pause);
 	}
 }

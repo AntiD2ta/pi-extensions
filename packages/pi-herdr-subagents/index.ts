@@ -7,11 +7,11 @@ import { type Static, Type } from "typebox";
 
 import { checkSession, envelope, failedWith, type Verdict } from "./acceptance.ts";
 import { CHILD_ENTRY, type Child, type ChildEntry, type Notice, type Report, restoreChildren, restoreReports } from "./children.ts";
-import { guardChild, ownGuards, releaseGuard } from "./guardian.ts";
+import { GUARD_TIMING, type GuardTiming, guardChild, ownGuards, releaseGuard, strandedGuards } from "./guardian.ts";
 import { detectHost, hostOps, RollbackFailed } from "./host.ts";
 import { watchChild } from "./monitor.ts";
-import { agentDir, buildPiArgs, folderTrusted, loadProfileFile, resolvePaths, resolveProfiles } from "./profiles.ts";
-import { flat, idOf, type Item, label, MAX_BATCH, makeReport, renderMessage, renderResult, steeringText } from "./report.ts";
+import { agentDir, buildPiArgs, loadProfileFile, resolvePaths, resolveProfiles, trustedFolder } from "./profiles.ts";
+import { flat, idOf, type Item, label, MAX_BATCH, makeReport, renderItem, renderMessage, renderStranded, steeringText, WHOLE } from "./report.ts";
 import { clip, expandHome, isRecord, unique } from "./util.ts";
 
 const NAME_PATTERN = /^[a-z0-9][a-z0-9_-]{0,31}$/;
@@ -21,19 +21,17 @@ const RESULT_MESSAGE = "subagent-result";
 const MAX_ROW = 500;
 const PAGE = 20;
 
-/** Delays in milliseconds. Pi passes none, so these are the defaults. Tests pass shorter ones. */
-export interface Timing {
+/** Delays in milliseconds. Pi passes none, so these are the defaults. Tests pass shorter ones. A guardian's are `guardMs` and `giveUpMs`. */
+export interface Timing extends GuardTiming {
 	/** Children that settle within this window of the first one go out in one message. */
 	batchMs: number;
 	/** The shortest time between two host waits on one child. */
 	cycleMs: number;
 	/** The pause before the TUI asks again to start an agent in a pane whose shell is not ready. */
 	retryMs: number;
-	/** How often a guardian looks whether Pi is still there. */
-	guardMs: number;
 }
 
-const DEFAULT_TIMING: Timing = { batchMs: 2000, cycleMs: 5000, retryMs: 2000, guardMs: 2000 };
+const DEFAULT_TIMING: Timing = { batchMs: 2000, cycleMs: 5000, retryMs: 2000, ...GUARD_TIMING };
 
 const DESCRIPTION = [
 	"Run Pi child agents the human can see and steer. Children end when Pi quits unless outlive is true. A reload or a session switch keeps them running, and their results still arrive.",
@@ -64,12 +62,20 @@ type Params = Static<typeof parameters>;
 /** A verdict without what the child wrote: the reply and the error text stay in the session file. */
 type Recorded = Omit<Verdict, "text" | "detail">;
 
+/**
+ * A child as the details of `list` hold it: the record, with how many messages it was sent in place of their text, which is
+ * as long as the parent made it, and without what the host said, which its row shows cut.
+ */
+export type Listed = Omit<Child, "steers" | "hostNote"> & { steered: number };
+
 export interface Details {
 	action: Params["action"];
 	child?: Child;
-	children?: Child[];
+	children?: Listed[];
 	/** result: what the session file says. */
 	verdict?: Recorded;
+	/** result: the read gave the parent this round's result, complete or failed. A child still working, or that Pi may retry, is no result. */
+	final?: boolean;
 }
 
 /** The details of a subagent-result message: one entry per child in it. A notice is a child that needs attention but has no result yet. */
@@ -90,15 +96,12 @@ function withoutReply(verdict: Verdict): Recorded {
 	return rest;
 }
 
-/**
- * The children, and rounds, whose results a report carries, or a `result` read gave the parent. A notice is not a
- * result. A read counts when it left the child delivered, which a settled result does.
- */
+/** The children, and rounds, whose results a report carries, or a `result` read gave the parent. A notice is not a result. */
 function carried(details: unknown): Array<{ sessionDir: string; round: number }> {
 	if (!isRecord(details)) return [];
 	const children: unknown[] = Array.isArray(details.results)
 		? details.results.flatMap((result: unknown) => (isRecord(result) && result.notice === undefined ? [result.child] : []))
-		: details.action === "result" && isRecord(details.child) && details.child.delivered === true
+		: details.action === "result" && details.final === true && isRecord(details.child)
 			? [details.child]
 			: [];
 	return children.flatMap((child) => (isRecord(child) && typeof child.sessionDir === "string" && typeof child.round === "number" ? [{ sessionDir: child.sessionDir, round: child.round }] : []));
@@ -111,10 +114,16 @@ const reply = (text: string, details: Details, isError?: boolean) => ({
 	isError,
 });
 
-export default function (pi: ExtensionAPI, overrides: Partial<Timing> = {}) {
+/** What a test can watch of the extension's inside. Pi passes none of it. */
+export interface Probes {
+	/** What a monitor saw of a child went into the child's queue, behind whatever was queued before it. */
+	queued(child: Child): void;
+}
+
+export default function (pi: ExtensionAPI, { queued, ...delays }: Partial<Timing> & Partial<Probes> = {}) {
 	const host = detectHost();
 	if (host !== "tui" && host !== "app") return;
-	const timing = { ...DEFAULT_TIMING, ...overrides };
+	const timing: Timing = { ...DEFAULT_TIMING, ...delays };
 	const ops = hostOps(host);
 	/** Every child of this session, running or stopped, by its session dir. A name can be used again, so it cannot be the key. */
 	const children = new Map<string, Child>();
@@ -165,22 +174,19 @@ export default function (pi: ExtensionAPI, overrides: Partial<Timing> = {}) {
 		child.host === "app" ? `App terminal ${child.address}` : `Herdr tab ${child.tabId}, pane ${child.paneId}`;
 
 	/**
-	 * A steer sent before steers carried their round is told by its words: it is in the file when exactly one message there
-	 * has them, and the child was sent them once. Anything less sure is not confirmed.
+	 * A steer sent before steers carried their round is told by its words: it is in the file when exactly one message in the
+	 * extension's envelope there has them, and the child was sent them once. A message that only came through hc, from any
+	 * sender, is no envelope. Anything less sure is not confirmed.
 	 */
 	const matched = (child: Child, verdict: Verdict) => {
 		const words = child.steers.at(-1)?.trim();
-		return (
-			child.steers.filter((steer) => steer.trim() === words).length === 1 &&
-			verdict.steering.filter((message) => message.source === "parent" && message.round === undefined && message.text === words).length === 1
-		);
+		return child.steers.filter((steer) => steer.trim() === words).length === 1 && verdict.steering.filter((message) => message.untagged === true && message.text === words).length === 1;
 	};
 
 	const judge = (child: Child): Verdict => {
 		const verdict = checkSession(child.sessionDir, child.host);
-		if (child.status === "stopped") return verdict;
-		// A starting child has no session file yet. That is not a failure.
-		if (verdict.noSession) return { status: "pending", noSession: true, steering: verdict.steering };
+		// A starting child has no session file yet. That is not a failure. One that is stopped will write none.
+		if (verdict.noSession && child.status !== "stopped") return { status: "pending", noSession: true, steering: verdict.steering };
 		// The latest steer is in the file once a message of its round is. A steer the child missed earlier does not matter.
 		if (child.round === 0 || verdict.steering.some((message) => message.round === child.round) || matched(child, verdict)) return verdict;
 		// The child has not taken the last steer in, so the reply in its file is an older round's. A reply written after
@@ -193,6 +199,13 @@ export default function (pi: ExtensionAPI, overrides: Partial<Timing> = {}) {
 	const withdraw = (child: Child) => {
 		outbox.delete(child.sessionDir);
 		inFlight.delete(child.sessionDir);
+	};
+
+	/** The child is over: stopped, recorded as such, and guarded no more. `cancelled` is `null` when a report that was never sent is taken back with it. */
+	const ended = (child: Child, cancelled?: null) => {
+		child.status = "stopped";
+		persist("stop", child, cancelled);
+		releaseGuard(child.hostName);
 	};
 
 	/**
@@ -212,7 +225,7 @@ export default function (pi: ExtensionAPI, overrides: Partial<Timing> = {}) {
 					customType: RESULT_MESSAGE,
 					content: renderMessage(batch),
 					display: true,
-					details: { results: batch.map(({ child, verdict, notice }) => ({ child, verdict: withoutReply(verdict), ...(notice ? { notice } : {}) })) },
+					details: { results: batch.map(({ child, report, notice }) => ({ child, verdict: withoutReply(report.verdict), ...(notice ? { notice } : {}) })) },
 				},
 				{ triggerTurn: true, deliverAs: "followUp" },
 			);
@@ -245,14 +258,13 @@ export default function (pi: ExtensionAPI, overrides: Partial<Timing> = {}) {
 		const report = makeReport(child, verdict);
 		persist("report", child, report);
 		inFlight.add(child.sessionDir);
-		queue({ child: structuredClone(child), verdict: report.verdict, steered: report.steered });
+		queue({ child: structuredClone(child), report });
 	};
 
 	/** The child is blocked or in error, and the monitor keeps watching it. */
 	const notify = (child: Child, notice: Notice, note: string | undefined, verdict: Verdict) => {
 		child.notice = notice;
-		const report = makeReport(child, verdict);
-		queue({ child: structuredClone(child), verdict: report.verdict, steered: report.steered, notice, note });
+		queue({ child: structuredClone(child), report: makeReport(child, verdict), notice, note });
 	};
 
 	/** The child works again, so a notice not yet sent is stale and the next stop is a new episode. */
@@ -282,11 +294,14 @@ export default function (pi: ExtensionAPI, overrides: Partial<Timing> = {}) {
 			notice: child.notice,
 			// What the monitor saw is decided here, in the child's queue, from the child as it is then: if a steer ran first, or this
 			// runtime is gone, what it saw belongs to another round or another runtime, and is dropped.
-			commit: (decide) =>
-				exclusive(child, async () => {
+			commit: (decide) => {
+				const decided = exclusive(child, async () => {
 					if (controller.signal.aborted || lifetime.signal.aborted || child.round !== round) return "stale";
 					return decide(judge(child), child.delivered || inFlight.has(child.sessionDir));
-				}),
+				});
+				queued?.(child);
+				return decided;
+			},
 			onNote: (note) => {
 				child.hostNote = note;
 			},
@@ -310,9 +325,7 @@ export default function (pi: ExtensionAPI, overrides: Partial<Timing> = {}) {
 		settle(child, verdict);
 		const warnings = await ops.cleanup(child, true);
 		if (warnings.length > 0) return;
-		child.status = "stopped";
-		persist("stop", child);
-		releaseGuard(child.hostName);
+		ended(child);
 	};
 
 	/** Retire the child after what is queued before, judging it from its session file then. A runtime that has shut down retires nothing. */
@@ -322,6 +335,19 @@ export default function (pi: ExtensionAPI, overrides: Partial<Timing> = {}) {
 			const verdict = judge(child);
 			await retireLocked(child, verdict.status === "pending" ? failedWith(verdict, reason) : verdict);
 		});
+
+	/**
+	 * Tell the parent of the children whose guardian gave up on removing them, in this agent dir, whoever started them: at
+	 * most MAX_BATCH at a time. They are let go once told, with where each is and how to remove it by hand. It does not wake
+	 * the parent, because it is not an answer to anything the parent is waiting for.
+	 */
+	const reportStranded = () => {
+		const stranded = strandedGuards();
+		if (stranded.length === 0) return;
+		const shown = stranded.slice(0, MAX_BATCH);
+		pi.sendMessage<Delivered>({ customType: RESULT_MESSAGE, content: renderStranded(shown, stranded.length), display: true, details: { results: [] } });
+		for (const { hostName } of shown) releaseGuard(hostName);
+	};
 
 	/** Stop every monitor and probe, and drop what was waiting to be sent. The children are left alone. */
 	const quiet = () => {
@@ -334,6 +360,10 @@ export default function (pi: ExtensionAPI, overrides: Partial<Timing> = {}) {
 	};
 
 	const start = (params: Params, cwd: string, signal: AbortSignal | undefined) => {
+		// Pi lets an argument the schema does not name through, and a model may still send the removed one.
+		if (Object.hasOwn(params, "extensions")) {
+			throw new Error('the "extensions" parameter was removed: a child\'s extensions come from the profile file (childExtensions, and the extensions of its profiles)');
+		}
 		const name = need(params.name, "name", "start");
 		if (!NAME_PATTERN.test(name)) {
 			throw new Error(`invalid name "${name}": use a-z, 0-9, _ or -, up to 32 characters, starting with a letter or digit`);
@@ -345,7 +375,8 @@ export default function (pi: ExtensionAPI, overrides: Partial<Timing> = {}) {
 		const thinking = need(params.thinking, "thinking", "start");
 		if (!params.profiles) throw new Error("start requires profiles (use [] for no tools)");
 
-		const dir = resolve(cwd, expandHome(params.cwd ?? "."));
+		// The child starts in the very folder its trust is looked up for: its real path, which a link may point elsewhere by launch time.
+		const { path: dir, trusted } = trustedFolder(resolve(cwd, expandHome(params.cwd ?? ".")));
 		const agent = agentDir();
 		const file = loadProfileFile(agent);
 		const { tools, extensions: profileExtensions } = resolveProfiles(file, params.profiles, agent);
@@ -376,7 +407,7 @@ export default function (pi: ExtensionAPI, overrides: Partial<Timing> = {}) {
 		return exclusive(child, async () => {
 			try {
 				// The guardian is there before the host makes anything, and learns where it is kept as soon as it is.
-				if (!child.outlive) guardChild(child, timing.guardMs);
+				if (!child.outlive) guardChild(child, timing);
 				await ops.start({
 					name,
 					hostName,
@@ -385,10 +416,10 @@ export default function (pi: ExtensionAPI, overrides: Partial<Timing> = {}) {
 					outlive: child.outlive,
 					retryMs: timing.retryMs,
 					signal,
-					piArgs: buildPiArgs({ model, thinking, name, sessionDir, approve: folderTrusted(dir), tools, extensions, skills }),
+					piArgs: buildPiArgs({ model, thinking, name, sessionDir, approve: trusted, tools, extensions, skills }),
 					onCreated: (ref) => {
 						Object.assign(child, ref);
-						if (!child.outlive) guardChild(child, timing.guardMs);
+						if (!child.outlive) guardChild(child, timing);
 					},
 				});
 			} catch (error) {
@@ -400,7 +431,7 @@ export default function (pi: ExtensionAPI, overrides: Partial<Timing> = {}) {
 					// Not empty or already gone. Either way the start error is the one to report.
 				}
 				// What the rollback could not remove is not wanted either way, so a guardian removes it, an outlive child's too.
-				if (error instanceof RollbackFailed) guardChild(error.ref, timing.guardMs, true);
+				if (error instanceof RollbackFailed) guardChild(error.ref, timing, true);
 				else releaseGuard(hostName);
 				throw error;
 			}
@@ -432,15 +463,19 @@ export default function (pi: ExtensionAPI, overrides: Partial<Timing> = {}) {
 			const retrying = verdict.status === "failed" && verdict.transient === true && child.status === "pending";
 			const final = verdict.status !== "pending" && !retrying;
 			if (!stopped && !retrying) child.status = verdict.status;
-			// The parent has a settled result now, so it is not sent again. A stopped child has a report to cancel only while one is on its way.
-			if (final && !child.delivered && (!stopped || outbox.has(child.sessionDir) || inFlight.has(child.sessionDir))) {
-				child.delivered = true;
+			const id = child.sessionDir;
+			// The read is the parent's copy of the result, so the report of it is not sent. The read counts as delivered only when the
+			// transcript has it, so the report is kept, and goes again after a crash that loses the read. A stopped child has a report
+			// to take over only while one is waiting or on its way.
+			if (final && !child.delivered && (!stopped || outbox.has(id) || inFlight.has(id))) {
+				outbox.delete(id);
 				child.notice = undefined;
-				withdraw(child);
-				persist("result", child);
+				const kept = inFlight.has(id);
+				inFlight.add(id);
+				persist("result", child, kept ? undefined : makeReport(child, verdict));
 			}
-			const details: Details = { action: "result", child, verdict: withoutReply(verdict) };
-			if (final) return reply(renderResult({ child, verdict, steered: verdict.steering.length }), details, verdict.status === "failed");
+			const details: Details = { action: "result", child, verdict: withoutReply(verdict), final };
+			if (final) return reply(renderItem({ child, report: { round: child.round, steered: verdict.steering.length, verdict } }, WHOLE), details, verdict.status === "failed");
 			if (stopped) return reply(`stopped: ${label(child)} ended without a final reply.${steeringText(verdict.steering)}`, details);
 			const note = child.hostNote ? ` Host said: ${flat(child.hostNote, 300)}.` : "";
 			const state =
@@ -499,9 +534,7 @@ export default function (pi: ExtensionAPI, overrides: Partial<Timing> = {}) {
 		}
 		// The parent asked for the end, so a result it has not been sent is not wanted, and it stays so after a resume. One that is sent cannot be taken back.
 		withdraw(child);
-		child.status = "stopped";
-		persist("stop", child, held && !held.notice ? null : undefined);
-		releaseGuard(child.hostName);
+		ended(child, held && !held.notice ? null : undefined);
 		return [];
 	};
 
@@ -509,7 +542,15 @@ export default function (pi: ExtensionAPI, overrides: Partial<Timing> = {}) {
 		const child = find(params.name, "stop");
 		return exclusive(child, async () => {
 			if (!children.has(child.sessionDir)) throw new Error(`"${child.name}" did not start`);
-			if (child.status === "stopped") return reply(`"${child.name}" is already stopped. Session dir: ${child.sessionDir}`, { action: "stop", child });
+			if (child.status === "stopped") {
+				// A retirement ended it first, and its report may still wait for the parent. That is not wanted either.
+				const held = outbox.get(child.sessionDir);
+				if (held && !held.notice) {
+					withdraw(child);
+					persist("stop", child, null);
+				}
+				return reply(`"${child.name}" is already stopped. Session dir: ${child.sessionDir}`, { action: "stop", child });
+			}
 			const warnings = await stopChild(child);
 			if (warnings.length > 0) {
 				return reply(
@@ -538,7 +579,7 @@ export default function (pi: ExtensionAPI, overrides: Partial<Timing> = {}) {
 		const last = offset + page.length;
 		const more = last < records.length ? ` List again with ${params.all ? "all: true and " : ""}offset: ${last} to go on.` : "";
 		const footer = page.length < records.length ? `\nShowing ${offset + 1}-${last} of ${records.length}, ${records.length - page.length} not shown.${more}` : "";
-		return reply(`${rows.join("\n")}${footer}`, { action: "list", children: page });
+		return reply(`${rows.join("\n")}${footer}`, { action: "list", children: page.map(({ steers, hostNote: _note, ...record }): Listed => ({ ...record, steered: steers.length })) });
 	};
 
 	pi.registerTool(
@@ -576,13 +617,14 @@ export default function (pi: ExtensionAPI, overrides: Partial<Timing> = {}) {
 		flush();
 	});
 
-	// A report counts as delivered when its message lands in the parent's transcript, not when it is queued. Pi tells an
-	// extension a message has ended just before it writes it, so this runtime takes it as landed, but records nothing: after
-	// a reload or a resume only the transcript says.
+	// A report, or a `result` read, counts as delivered when it lands in the parent's transcript, not when it is queued or
+	// returned. Pi tells an extension a message has ended just before it writes it, so this runtime takes it as landed, but
+	// records nothing: after a reload or a resume only the transcript says.
 	pi.on("message_end", (event) => {
 		const { message } = event;
-		if (lifetime.signal.aborted || message.role !== "custom" || message.customType !== RESULT_MESSAGE) return;
-		for (const { sessionDir, round } of carried(message.details)) {
+		if (lifetime.signal.aborted) return;
+		const landing = message.role === "custom" && message.customType === RESULT_MESSAGE ? message.details : message.role === "toolResult" && message.toolName === "subagent" ? message.details : undefined;
+		for (const { sessionDir, round } of carried(landing)) {
 			const child = children.get(sessionDir);
 			if (!child || child.round !== round) continue;
 			inFlight.delete(sessionDir);
@@ -620,7 +662,7 @@ export default function (pi: ExtensionAPI, overrides: Partial<Timing> = {}) {
 			const report = reports.get(child.sessionDir);
 			if (report?.round === child.round && !child.delivered) {
 				inFlight.add(child.sessionDir);
-				queue({ child: structuredClone(child), verdict: report.verdict, steered: report.steered });
+				queue({ child: structuredClone(child), report });
 			}
 		}
 		const candidates = live();
@@ -640,8 +682,11 @@ export default function (pi: ExtensionAPI, overrides: Partial<Timing> = {}) {
 			arm(child);
 		}
 		await Promise.all(retiring);
+		// A shutdown that came in while the retirements ran leaves the children to the next runtime: this one guards nothing.
+		if (lifetime.signal.aborted) return;
 		// Pi may be a new process, and a guardian of an earlier one is gone or on its way out: these children are guarded again.
-		for (const child of live()) if (!child.outlive) guardChild(child, timing.guardMs);
+		for (const child of live()) if (!child.outlive) guardChild(child, timing);
+		reportStranded();
 	});
 
 	// A reload and a switch to another session keep the children running: the next session_start adopts
@@ -665,5 +710,6 @@ export default function (pi: ExtensionAPI, overrides: Partial<Timing> = {}) {
 				}),
 		]);
 		// What could not be removed stays guarded, and its guardian tries again once Pi is gone.
+		reportStranded();
 	});
 }

@@ -131,6 +131,21 @@ test("hc's own wrapper marks the parent too, with or without the envelope inside
 	]);
 });
 
+test("an envelope that has no round, as an earlier version of the extension sent it, is marked so, and a bare hc wrapper is not an envelope at all", (t) => {
+	const verdict = check(t, [
+		user("task"),
+		assistant("first", "stop"),
+		user(`<hc from="t1w"><subagent-steer from="parent">old style</subagent-steer></hc>`),
+		assistant("second", "stop"),
+		user('<hc from="t9z">a note from another terminal</hc>'),
+		assistant("third", "stop"),
+	]);
+	assert.deepEqual(verdict.steering, [
+		{ source: "parent", text: "old style", untagged: true },
+		{ source: "parent", text: "a note from another terminal" },
+	]);
+});
+
 test("TUI: hc's wrapper is not the parent's, so a message that looks like one is the human, and only the envelope counts", (t) => {
 	const verdict = check(
 		t,

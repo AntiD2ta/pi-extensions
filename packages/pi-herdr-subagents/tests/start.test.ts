@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import test from "node:test";
 
@@ -123,16 +123,17 @@ test("extensions load in order: child extensions, then profile extensions; skill
 	assert.deepEqual(child.tools, ["read", "grep", "find", "ls", "web_search", "fetch_content", "codemode"]);
 });
 
-test("the extensions a call asks for are not loaded: a child's extensions come from the profile file alone", async (t) => {
-	for (const host of ["app", "tui"] as const) {
+for (const host of ["app", "tui"] as const) {
+	test(`${host}: a start that passes extensions is refused, because a child's extensions come from the profile file alone`, async (t) => {
 		const h = harness(t, host);
-		const requested = touch(join(h.cwd, `mine-${host}.ts`));
-		await h.call({ ...startParams, extensions: [requested, "/missing/ext.ts"] });
-		const argv = h.calls().flat();
-		assert.ok(!argv.includes(requested) && !argv.includes("/missing/ext.ts"), `${host}: ${argv.join(" ")}`);
-		assert.deepEqual(argv.filter((_arg, index) => argv[index - 1] === "-e"), [h.paths.childExtension], `${host}: only the profile file's`);
-	}
-});
+		const requested = touch(join(h.cwd, "mine.ts"));
+		await assert.rejects(h.call({ ...startParams, extensions: [requested] }), /"extensions" parameter was removed.*profile file/);
+		assert.deepEqual(h.calls(), [], "nothing was started");
+		assert.deepEqual(h.sessionDirs(), [], "and no session dir is left behind");
+		assert.deepEqual(h.guards(), []);
+		assert.match((await h.call({ action: "list" })).content[0].text, /No subagents/);
+	});
+}
 
 /** Pi's saved decisions, in the agent dir, naming folders by their real paths. */
 const saveTrust = (agentDir: string, decisions: Record<string, boolean | null>) => writeFileSync(join(agentDir, "trust.json"), JSON.stringify(decisions));
@@ -174,6 +175,21 @@ for (const host of ["app", "tui"] as const) {
 		assert.equal(await decide({ [cwd]: true, [join(cwd, "a", "b")]: null }, "skipped"), "--approve", "a null entry is skipped");
 		assert.equal(await decide({ [join(cwd, "a", "b")]: true }, "own"), "--approve", "its own entry");
 		assert.equal(await decide({ [join(cwd, "a", "b", "c")]: true }, "below"), "--no-approve", "an entry for a folder below it says nothing");
+	});
+
+	test(`${host}: a child starts in the real path of its folder, the one its trust was looked up by, not in the link it was asked for`, async (t) => {
+		const h = harness(t, host);
+		const real = realpathSync(h.cwd);
+		const link = join(dirname(real), "link");
+		symlinkSync(real, link);
+		saveTrust(h.agentDir, { [real]: true });
+
+		const child = childOf(await h.call({ ...startParams, cwd: link }));
+
+		const argv = h.calls()[0];
+		assert.equal(argv[argv.indexOf("--cwd") + 1], real, "the host is told the real path");
+		assert.equal(child.cwd, real);
+		assert.ok(h.calls().flat().includes("--approve"), "and it is the folder that was trusted");
 	});
 
 	test(`${host}: a trust store that cannot be read, or is malformed, trusts no folder`, async (t) => {
@@ -228,7 +244,7 @@ test("TUI: start opens an unfocused tab, starts pi in its pane, then prompts the
 	const child = childOf(result);
 
 	assert.deepEqual(h.calls(), [
-		["herdr", "tab", "create", "--workspace", "w1", "--cwd", h.cwd, "--label", "review", "--no-focus"],
+		["herdr", "tab", "create", "--workspace", "w1", "--cwd", h.cwd, "--label", child.hostName, "--no-focus"],
 		["herdr", "agent", "start", child.hostName, "--kind", "pi", "--pane", "w1:p-review", "--timeout", "120000", "--", ...piArgs(child.sessionDir, ["-e", h.paths.childExtension])],
 		["herdr", "agent", "prompt", child.hostName, envelope("task", "Review src/x.ts")],
 	]);
@@ -249,10 +265,10 @@ test("TUI: outlive changes nothing on the command line", async (t) => {
 test("TUI: HERDR_BIN_PATH picks the herdr binary and no workspace flag is sent without HERDR_WORKSPACE_ID", async (t) => {
 	const h = harness(t, "tui");
 	setEnv(t, { HERDR_BIN_PATH: h.hosts.extraBinary("my-herdr"), HERDR_WORKSPACE_ID: undefined });
-	await h.call(startParams);
+	const child = childOf(await h.call(startParams));
 	const calls = h.calls();
 	assert.deepEqual(calls.map((call) => call[0]), ["my-herdr", "my-herdr", "my-herdr"]);
-	assert.deepEqual(calls[0], ["my-herdr", "tab", "create", "--cwd", h.cwd, "--label", "review", "--no-focus"]);
+	assert.deepEqual(calls[0], ["my-herdr", "tab", "create", "--cwd", h.cwd, "--label", child.hostName, "--no-focus"]);
 });
 
 test("TUI: a name must start with a letter", async (t) => {

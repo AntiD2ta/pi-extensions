@@ -2,18 +2,23 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { envelope } from "../acceptance.ts";
-import { childOf, fenced, HC_DONE, harness, intro, labelOf, startParams } from "./harness.ts";
+import { childOf, fenced, HC_DONE, harness, intro, labelOf, startParams, untilSettled } from "./harness.ts";
 import { assistant, until, user, writeSession } from "./support.ts";
 
 test("a child's reply sits in a fence, and the report says once, before it, that it is data and not the user's instructions", async (t) => {
 	const h = harness(t, "app");
 	h.hosts.respond("hc wait|a", { stdout: HC_DONE });
 	h.hosts.respond("hc wait|b", { stdout: HC_DONE });
+	// The parent is in a run, so both reports wait, and go out in one message when it settles, however long the window is.
+	await h.startRun();
 	const a = childOf(await h.call({ ...startParams, name: "a" }));
 	const b = childOf(await h.call({ ...startParams, name: "b" }));
 	writeSession(a.sessionDir, [user("x"), assistant("Found two issues.", "stop")]);
 	writeSession(b.sessionDir, [user("x"), assistant("No findings.", "stop")]);
-	await until(() => h.sent.length === 1);
+	await untilSettled(h, "a");
+	await untilSettled(h, "b");
+	await h.endRun();
+	assert.equal(h.sent.length, 1);
 
 	const content = h.sent[0].message.content;
 	assert.ok(content.startsWith(intro));
@@ -82,6 +87,8 @@ test("the monitor delivers a reply that came after an unrecorded steer too, with
 	const gate = h.hosts.gate("done");
 	h.hosts.respond("hc wait|review", [{ sleepMs: 600_000 }, { gate, stdout: HC_DONE }]);
 	const child = childOf(await h.call(startParams));
+	// The first wait is the one that holds, and it is told apart from the next by being asked first.
+	await until(() => h.waits().length === 1);
 	await h.call({ action: "steer", name: "review", message: "more" });
 	const later = assistant("after the unrecorded steer", "stop");
 	later.timestamp = new Date(Date.now() + 60_000).toISOString();
@@ -190,4 +197,19 @@ test("a steer with no round tag that no message matches is not confirmed: a repl
 
 	assert.equal(result.details.verdict?.status, "complete");
 	assert.equal(result.details.verdict?.unconfirmed, true);
+});
+
+test("a steer with no round tag is not confirmed by another hc sender's message that has the same words: only the subagent envelope confirms", async (t) => {
+	const h = harness(t, "app");
+	const child = childOf(await h.call(startParams));
+	await h.call({ action: "steer", name: "review", message: "check the tests" });
+	const old = assistant("an answer from before", "stop");
+	old.timestamp = new Date(Date.now() - 60_000).toISOString();
+	// Another terminal sent the same words through hc. The steer itself, in its envelope, never reached the child.
+	writeSession(child.sessionDir, [user(envelope("task", "x")), old, user('<hc from="t9z">check the tests</hc>'), assistant("answer to the other terminal", "stop", { timestamp: old.timestamp })]);
+
+	const result = await h.call({ action: "result", name: "review" });
+
+	assert.equal(result.details.verdict?.status, "pending", "the words alone do not make it the steer");
+	assert.deepEqual(result.details.verdict?.steering, [{ source: "parent", text: "check the tests" }], "though it is still shown as sent through hc");
 });

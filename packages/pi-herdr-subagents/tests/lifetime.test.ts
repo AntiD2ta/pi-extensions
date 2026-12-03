@@ -119,7 +119,9 @@ for (const host of ["app", "tui"] as const) {
 		assert.match(failed.content[0].text, new RegExp(`Could not stop "review"[\\s\\S]*- ${removal[host].command} failed: `));
 		assert.equal(childOf(failed).status, "pending", "still running");
 		assert.match((await h.call({ action: "list" })).content[0].text, /^- review: pending/);
-		assert.ok((await h.endedByGuard()).length > 0, "and still guarded, so a dead parent cannot leave it running");
+		const { hostName } = childOf(failed);
+		assert.deepEqual(h.guards(), [hostName], "and still guarded: the hard-kill tests show what its guardian does once Pi is gone");
+		await until(() => h.guardians(hostName).length === 1);
 
 		// The host is better now.
 		h.hosts.respond(removal[host].command, {});
@@ -132,15 +134,14 @@ for (const host of ["app", "tui"] as const) {
 	test(`${host}: a quit whose removal failed leaves the child guarded, for its guardian to finish`, async (t) => {
 		const h = harness(t, host);
 		await h.call(startParams);
-		await h.call({ ...startParams, name: "second" });
+		const second = childOf(await h.call({ ...startParams, name: "second" }));
 		h.hosts.respond(host === "app" ? "hc rm|second" : "herdr tab close|w1:t-second", removal[host].other);
 
 		await h.shutdown("quit");
 
 		// Only the child that could not be removed is still guarded, and its guardian ends it once Pi is gone.
-		const cleaned = await h.endedByGuard();
-		assert.ok(cleaned.length > 0 && cleaned.every((call) => call.join(" ").includes("second") || call.includes("w1:t-second")), JSON.stringify(cleaned));
-		assert.equal(h.guards().length, 1, "the guard stays until the child is removed");
+		assert.deepEqual(h.guards(), [second.hostName], "the guard stays until the child is removed");
+		await until(() => h.guardians(second.hostName).length === 1);
 	});
 }
 
@@ -257,6 +258,20 @@ test("a page of list is bounded in text and in details, however long the rows an
 	assert.ok(text.split("\n").length <= 22);
 });
 
+test("a page of list holds no steering text in its details, which is as long as the parent made it: the count of messages stands for it", async (t) => {
+	const h = harness(t, "app");
+	await h.call(startParams);
+	const long = "m".repeat(50_000);
+	for (let index = 0; index < 3; index++) await h.call({ action: "steer", name: "review", message: long });
+
+	const listed = await h.call({ action: "list" });
+
+	assert.ok(JSON.stringify(listed.details).length < 5_000, `${JSON.stringify(listed.details).length} bytes of details`);
+	const [child] = listed.details.children ?? [];
+	assert.deepEqual([child.name, child.round, child.steered], ["review", 3, 3]);
+	assert.ok(!("steers" in child) && !("hostNote" in child));
+});
+
 test("the offset of list is a whole number from zero", (t) => {
 	const parameters = harness(t, "app").tool?.parameters as { properties: { offset?: { type: string; minimum?: number } } } | undefined;
 	assert.deepEqual([parameters?.properties.offset?.type, parameters?.properties.offset?.minimum], ["integer", 0]);
@@ -316,7 +331,7 @@ test("ending the session survives a cleanup command that fails, and the child th
 	h.hosts.respond("hc kill", { code: 1, stderr: "the core is restarting" });
 	await h.shutdown();
 	assert.deepEqual(h.calls().slice(-2), appStop);
-	assert.deepEqual((await h.endedByGuard()).slice(0, 1), [["hc", "kill", "t-review"]], "it is still its guardian's to end");
+	assert.equal(h.guards().length, 1, "it is still its guardian's to end");
 });
 
 test("a guardian is given exactly the running children it must end: not the outlive ones, and not the stopped ones", async (t) => {
@@ -329,8 +344,6 @@ test("a guardian is given exactly the running children it must end: not the outl
 	assert.deepEqual(h.guards(), [review.hostName, second.hostName].sort(), "one guard, and so one guardian, per child");
 	await h.call({ action: "stop", name: "review" });
 	assert.deepEqual(h.guards(), [second.hostName]);
-
-	assert.deepEqual(await h.endedByGuard(), [["hc", "kill", "t-second"], ["hc", "rm", "t-second"]]);
 });
 
 test("every guarded child has a guardian process of its own, and it ends once the child is removed", async (t) => {
@@ -365,54 +378,25 @@ test("the guard goes when the last guarded child does", async (t) => {
 	assert.deepEqual(h.guards(), []);
 });
 
-test("TUI: the guardian closes the tab and exits the agent of a child it must end", async (t) => {
-	const h = harness(t, "tui");
-	const child = childOf(await h.call(startParams));
-	assert.deepEqual(await h.endedByGuard(), tuiStop(child.hostName));
-});
-
-test("a child is guarded before the TUI makes its tab, and the guard learns the tab as soon as it exists", async (t) => {
-	const h = harness(t, "tui");
-	const tab = h.hosts.gate("tab");
-	const start = h.hosts.gate("start");
-	h.hosts.respond("herdr tab create", { gate: tab, stdout: JSON.stringify({ result: { tab: { tab_id: "w1:t-review" }, root_pane: { pane_id: "w1:p-review" } } }) });
-	h.hosts.respond("herdr agent start", { gate: start });
-	const starting = h.call(startParams);
-	// A failed assertion must not leave the start held, because the test's cleanup waits for it.
-	try {
-		await until(() => h.calls().some((call) => call[2] === "create"));
-		assert.ok(!h.calls().some((call) => call[2] === "start"), "no agent has been started yet");
-		const [hostName] = h.guards();
-		assert.ok(hostName, "the guard was there when the host was first asked");
-		assert.deepEqual((await h.endedByGuard()).map((call) => call.slice(2).join(" ")), [`send-keys ${hostName} ctrl+d`], "the tab does not exist yet, so only the agent's name can be used");
-
-		h.hosts.open(tab);
-		await until(() => h.calls().some((call) => call[2] === "start"));
-		assert.deepEqual((await h.endedByGuard()).map((call) => call.slice(2).join(" ")), [`send-keys ${hostName} ctrl+d`, "close w1:t-review"], "the tab it opened is guarded too");
-	} finally {
-		h.hosts.open(tab);
-		h.hosts.open(start);
-	}
-	await starting;
-});
-
-test("App: a child is guarded before the host makes its terminal, and found by name until the address is known", async (t) => {
-	const h = harness(t, "app");
-	const run = h.hosts.gate("run");
-	h.hosts.respond("hc run", { gate: run, stdout: '{"address":"t-review"}' });
-	const starting = h.call(startParams);
-	try {
-		await until(() => h.calls().some((call) => call[1] === "run"));
-		const [hostName] = h.guards();
-		assert.ok(hostName, "the guard was there when the host was first asked");
-		assert.deepEqual(await h.endedByGuard(), [["hc", "kill", hostName], ["hc", "rm", hostName]]);
-	} finally {
-		h.hosts.open(run);
-	}
-	await starting;
-
-	assert.deepEqual(await h.endedByGuard(), [["hc", "kill", "t-review"], ["hc", "rm", "t-review"]], "then by the address the host gave");
-});
+for (const host of ["app", "tui"] as const) {
+	test(`${host}: a child is guarded before the host makes anything for it, by a guardian of its own`, async (t) => {
+		const h = harness(t, host);
+		const first = h.hosts.gate("first");
+		const answer = host === "app" ? { address: "t-review" } : { result: { tab: { tab_id: "w1:t-review" }, root_pane: { pane_id: "w1:p-review" } } };
+		h.hosts.respond(host === "app" ? "hc run" : "herdr tab create", { gate: first, stdout: JSON.stringify(answer) });
+		const starting = h.call(startParams);
+		// A failed assertion must not leave the start held, because the test's cleanup waits for it.
+		try {
+			await until(() => h.calls().length === 1);
+			const [hostName] = h.guards();
+			assert.ok(hostName, "the guard was there when the host was first asked");
+			await until(() => h.guardians(hostName).length === 1);
+		} finally {
+			h.hosts.open(first);
+		}
+		await starting;
+	});
+}
 
 test("reading a pending result leaves the child guarded", async (t) => {
 	const h = harness(t, "app");

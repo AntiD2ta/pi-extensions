@@ -52,7 +52,7 @@ interface HostWait {
 	timedOut: boolean;
 	/** What the host reported, in its own words. */
 	note?: string;
-	/** The status the host reported: idle, working, blocked, done, error or unknown. */
+	/** The status the host reported: idle, working, blocked, done or error. A host that cannot classify the child reports none. */
 	status?: string;
 	/** How the child's process ended, when the host says it did. */
 	exited?: string;
@@ -141,10 +141,10 @@ function hcStatus(answer: unknown): string | undefined {
 	return typeof state === "string" ? state : undefined;
 }
 
-/** herdr reports an agent's status at `result.agent.agent_status`. */
+/** herdr reports an agent's status at `result.agent.agent_status`. Its `unknown` says an agent is there that it cannot classify: no status at all. */
 function herdrStatus(answer: unknown): string | undefined {
 	const status = field(answer, "result", "agent", "agent_status");
-	return typeof status === "string" ? status : undefined;
+	return typeof status === "string" && status !== "unknown" ? status : undefined;
 }
 
 /** How hc says the terminal's program ended. */
@@ -253,22 +253,36 @@ const appOps: HostOps = {
 
 const agentGet = (child: ChildRef, signal?: AbortSignal) => herdr(["agent", "get", child.hostName], { timeoutMs: PROBE_TIMEOUT_MS, signal });
 
+/** Tabs are made, and looked for, in the workspace Pi runs in. */
+const workspaceArgs = () => (process.env.HERDR_WORKSPACE_ID ? ["--workspace", process.env.HERDR_WORKSPACE_ID] : []);
+
+/** The tabs a `herdr tab list` answer shows with this label: the host name is the label a child's tab is made with, so no other child's has it. */
+function tabsLabelled(stdout: string, label: string): string[] {
+	const tabs = field(parseJson(stdout), "result", "tabs");
+	if (!Array.isArray(tabs)) return [];
+	return tabs.flatMap((tab) => {
+		const id = field(tab, "tab_id");
+		return field(tab, "label") === label && typeof id === "string" ? [id] : [];
+	});
+}
+
 const tuiOps: HostOps = {
 	async start({ name, hostName, cwd, piArgs, task, retryMs, signal, onCreated }) {
-		const workspace = process.env.HERDR_WORKSPACE_ID;
-		const tab = await herdr(["tab", "create", ...(workspace ? ["--workspace", workspace] : []), "--cwd", cwd, "--label", name, "--no-focus"]);
+		// The tab is labelled with the host name, which only this child has, so that a guardian can find a tab whose id never reached it.
+		const tab = await herdr(["tab", "create", ...workspaceArgs(), "--cwd", cwd, "--label", hostName, "--no-focus"]);
 		if (tab.code !== 0) throw failure("herdr tab create", tab);
 		const created = parseJson(tab.stdout);
 		const tabId = field(created, "result", "tab", "tab_id");
 		const paneId = field(created, "result", "root_pane", "pane_id");
+		// What the host made is saved before anything uses it, so that a Pi that dies from here on leaves nothing it cannot find.
+		const ref: ChildRef = { host: "tui", name, hostName, tabId: typeof tabId === "string" ? tabId : undefined, paneId: typeof paneId === "string" ? paneId : undefined };
+		onCreated(ref);
 		if (typeof tabId !== "string" || typeof paneId !== "string") {
 			const unusable = new Error(`herdr tab create returned no tab and pane ids: ${tab.stdout.trim()}`);
 			// A tab that was made and cannot be used is closed, whatever else the answer lacks.
-			if (typeof tabId === "string") return rollback(tuiOps, { host: "tui", name, hostName, tabId }, unusable, true);
+			if (typeof tabId === "string") return rollback(tuiOps, ref, unusable, true);
 			throw unusable;
 		}
-		const ref: ChildRef = { host: "tui", name, hostName, tabId, paneId };
-		onCreated(ref);
 		try {
 			const args = ["agent", "start", hostName, "--kind", "pi", "--pane", paneId, "--timeout", String(AGENT_START_TIMEOUT_MS), "--", ...piArgs];
 			let started = await herdr(args, { signal });
@@ -313,13 +327,26 @@ const tuiOps: HostOps = {
 		if (result.code !== 0) throw failure("herdr agent prompt", result);
 	},
 
-	cleanup(child, gone = false) {
+	async cleanup(child, gone = false) {
 		const options = { timeoutMs: CLEANUP_TIMEOUT_MS };
 		const { tabId } = child;
 		const steps: Array<[string, () => Promise<ExecResult>]> = [];
 		if (!gone) steps.push(["herdr agent send-keys", () => herdr(["agent", "send-keys", child.hostName, "ctrl+d"], options)]);
-		if (tabId) steps.push(["herdr tab close", () => herdr(["tab", "close", tabId], options)]);
-		return runCleanup(steps, herdrMissing);
+		// A tab whose id never reached anyone is found by its label.
+		const found: string[] = [];
+		if (!tabId) {
+			steps.push([
+				"herdr tab list",
+				async () => {
+					const listed = await herdr(["tab", "list", ...workspaceArgs()], options);
+					if (listed.code === 0) found.push(...tabsLabelled(listed.stdout, child.hostName));
+					return listed;
+				},
+			]);
+		}
+		const warnings = await runCleanup(steps, herdrMissing);
+		const closings = (tabId ? [tabId] : found).map((tab): [string, () => Promise<ExecResult>] => ["herdr tab close", () => herdr(["tab", "close", tab], options)]);
+		return [...warnings, ...(await runCleanup(closings, herdrMissing))];
 	},
 };
 

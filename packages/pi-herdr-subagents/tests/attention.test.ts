@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { setTimeout as sleep } from "node:timers/promises";
 import test from "node:test";
 
-import { childOf, fenced, HC_BLOCKED, HC_DONE, HC_ERROR, HC_TIMEOUT, harness, hcExited, intro, labelOf, startParams } from "./harness.ts";
+import { childOf, fenced, HC_BLOCKED, HC_DONE, HC_ERROR, HC_TIMEOUT, harness, hcExited, intro, labelOf, startParams, untilSettled, untilWaits } from "./harness.ts";
 import { assistant, toolUse, until, user, writeSession } from "./support.ts";
 
 const hostSaid = "Host said: reason status, status blocked";
@@ -55,8 +55,7 @@ test("App: a blocked child is reported once per blocked episode, and its result 
 });
 
 test("a blocked child's notice goes out in the same batch as another child's result", async (t) => {
-	// The window must outlast the two answers, which a loaded machine can spread over a second or more.
-	const h = harness(t, "app", { timing: { batchMs: 4000 } });
+	const h = harness(t, "app");
 	const gates = { a: h.hosts.gate("a"), b: h.hosts.gate("b") };
 	h.hosts.respond("hc wait|a", { gate: gates.a, stdout: HC_BLOCKED });
 	h.hosts.respond("hc wait|b", { gate: gates.b, stdout: HC_DONE });
@@ -64,9 +63,14 @@ test("a blocked child's notice goes out in the same batch as another child's res
 	const b = childOf(await h.call({ ...startParams, name: "b" }));
 	writeSession(a.sessionDir, [user("x"), toolUse()]);
 	writeSession(b.sessionDir, [user("x"), assistant("b is done", "stop")]);
+	// The parent is in a run, so what settles waits together, however long the window is. A notice is queued when the record shows it.
+	await h.startRun();
 	h.hosts.open(gates.a);
 	h.hosts.open(gates.b);
-	await until(() => h.sent.length === 1);
+	await untilSettled(h, "b");
+	await until(async () => (await h.call({ action: "list" })).details.children?.find((child) => child.name === "a")?.notice === "blocked");
+	await h.endRun();
+	assert.equal(h.sent.length, 1);
 	const content = h.sent[0].message.content;
 	assert.match(content, /blocked: a \(id [\w-]+, round \d+\) needs a person/);
 	assert.match(content, /complete: b \(id [\w-]+, round \d+\)\n<subagent-output name="b">\nb is done/);
@@ -74,36 +78,40 @@ test("a blocked child's notice goes out in the same batch as another child's res
 	assert.deepEqual(h.sent[0].message.details.results.map((result) => [result.child.name, result.notice]).sort(), [["a", "blocked"], ["b", undefined]]);
 });
 
-test("a notice that waits out the batch window is replaced by the child's result", async (t) => {
-	const h = harness(t, "app", { timing: { cycleMs: 40, batchMs: 1500 } });
+test("a notice that waits for the parent is replaced by the child's result", async (t) => {
+	const h = harness(t, "app", { timing: { cycleMs: 40 } });
 	const blocked = h.hosts.gate("blocked");
 	const done = h.hosts.gate("done");
 	h.hosts.respond("hc wait|review", [{ gate: blocked, stdout: HC_BLOCKED }, { gate: done, stdout: HC_DONE }]);
+	// The parent is in a run, so the notice waits, however long the window is.
+	await h.startRun();
 	const child = childOf(await h.call(startParams));
 	writeSession(child.sessionDir, [user("x"), toolUse()]);
 	h.hosts.open(blocked);
 	await until(() => h.waits().length === 2);
+	await until(async () => (await h.call({ action: "list" })).details.children?.[0].notice === "blocked");
 	writeSession(child.sessionDir, [user("x"), assistant("finished at once", "stop")]);
 	h.hosts.open(done);
-	await until(() => h.sent.length === 1, 30_000);
+	await untilSettled(h);
+	await h.endRun();
+	assert.equal(h.sent.length, 1, "one message, and the notice is not in it");
 	assert.equal(h.sent[0].message.content, `${intro}\n\ncomplete: ${labelOf(child)}\n${fenced("review", "finished at once")}`);
-	await sleep(500);
-	assert.equal(h.sent.length, 1);
 });
 
 test("a notice not yet sent is dropped when the child works again", async (t) => {
-	// The window must outlast the two host answers it waits for, which a loaded machine can slow a lot.
-	const h = harness(t, "app", { timing: { cycleMs: 40, batchMs: 3000 } });
+	const h = harness(t, "app", { timing: { cycleMs: 40 } });
 	const blocked = h.hosts.gate("blocked");
 	const working = h.hosts.gate("working");
 	h.hosts.respond("hc wait|review", [{ gate: blocked, stdout: HC_BLOCKED }, { gate: working, stdout: HC_TIMEOUT }]);
+	// The parent is in a run, so the notice waits, however long the window is.
+	await h.startRun();
 	const child = childOf(await h.call(startParams));
 	writeSession(child.sessionDir, [user("x"), toolUse()]);
 	h.hosts.open(blocked);
-	await until(() => h.waits().length === 2);
+	await until(async () => (await h.call({ action: "list" })).details.children?.[0].notice === "blocked");
 	h.hosts.open(working);
-	await until(() => h.waits().length >= 3);
-	await sleep(3500);
+	await until(async () => (await h.call({ action: "list" })).details.children?.[0].notice === undefined);
+	await h.endRun();
 	assert.equal(h.sent.length, 0, "it was only blocked for a moment");
 });
 
@@ -121,8 +129,8 @@ test("a reload in the middle of a blocked episode does not repeat the notice", a
 
 	const next = h.load({ timing: { cycleMs: 40, batchMs: 100 } });
 	await next.start("reload");
-	await until(() => h.waits().length >= 5);
-	await sleep(600);
+	await until(() => next.sent.length === 1);
+	await untilWaits(h, 2);
 	assert.equal(next.sent.length, 1, "only the second episode is reported after the reload");
 });
 
@@ -134,7 +142,6 @@ test("App: a child that exited without a result fails with its exit code and sto
 	await until(() => h.sent.length === 1);
 	assert.equal(h.sent[0].message.content, `${intro}\n\nfailed: ${labelOf(child)}: the child exited with code 137\nSession file: ${file}`);
 	assert.equal(h.sent[0].message.details.results[0].child.status, "failed");
-	await sleep(300);
 	assert.equal(h.waits().length, 1, "an exited child is over, so the loop ends");
 	assert.equal(h.sent.length, 1);
 });
@@ -202,7 +209,7 @@ test("App: an error is reported once, and the child fails only if it is still in
 	assert.equal(h.sent[0].message.details.results[0].notice, "error");
 	assert.match(h.sent[1].message.content, /failed: review \(id [\w-]+, round \d+\): the child is in error and not working \(reason status, status error\)/);
 	assert.equal(h.sent[1].message.details.results[0].notice, undefined);
-	await sleep(300);
+	await untilWaits(h, 2);
 	assert.equal(h.sent.length, 2, "the failure is the last word");
 });
 
@@ -241,7 +248,7 @@ test("App: a provider error in the child's file is one notice, and the child kee
 	h.hosts.open(done);
 	await until(() => h.sent.length === 2);
 	assert.equal(h.sent[1].message.content, `${intro}\n\ncomplete: ${labelOf(child)}\n${fenced("review", "recovered")}`);
-	await sleep(300);
+	await untilWaits(h, 2);
 	assert.equal(h.sent.length, 2, "it was never reported as failed");
 });
 
@@ -285,12 +292,14 @@ test("TUI: when waiting for work times out after an error notice, the host is as
 	await until(() => h.sent.length === 1);
 	await until(() => h.waits().length === 2);
 	assert.deepEqual(h.probes(), [], "the host is not asked while the wait for work runs");
+	// What is queued from here on goes out when the parent's run settles, so a failure that was wrongly decided cannot hide in a window.
+	await h.startRun();
 	h.hosts.open(timeout);
 
 	await until(() => h.waits().length === 3);
 	assert.deepEqual(h.probes(), [["herdr", "agent", "get", child.hostName]], "asked once, before anything was decided");
 	assert.deepEqual(h.waits()[2], normalWait(child.hostName), "the monitor is back to waiting for the child's stop");
-	await sleep(300);
+	await h.endRun();
 	assert.equal(h.sent.length, 1, "no failure");
 	assert.match((await h.call({ action: "result", name: "review" })).content[0].text, /^pending: review \(id [\w-]+, round 0\) is still working\./, "and the episode is over: it is working, not in error");
 });
@@ -353,10 +362,39 @@ test("TUI: after a reload in the middle of an error episode the monitor waits fo
 	try {
 		await until(() => h.waits().length > waits);
 		assert.deepEqual(h.waits()[waits], waitForWork(child.hostName), "the first look is a wait for the agent to work, as in a live episode");
-		await sleep(400);
 		assert.equal(next.sent.length, 0, "nothing fails the child before the host has been asked whether it works");
 	} finally {
 		h.hosts.open(timeout);
+	}
+
+	await until(() => next.sent.length === 1);
+	assert.match(next.sent[0].message.content, /failed: review \(id [\w-]+, round \d+\): the child is in error and not working/);
+});
+
+test("TUI: a status of unknown, which herdr gives an agent it cannot classify, is no answer: an adopted child in an error episode is not failed on it", async (t) => {
+	const h = harness(t, "tui", { timing: { cycleMs: 40, batchMs: 100 } });
+	await h.start();
+	h.hosts.respond("herdr agent wait|review", [{ stdout: tuiError }, { sleepMs: 600_000 }]);
+	h.hosts.respond("herdr agent wait|working", { sleepMs: 600_000 });
+	const child = childOf(await h.call(startParams));
+	writeSession(child.sessionDir, [user("x"), toolUse()]);
+	await until(() => h.sent.length === 1);
+	await h.shutdown("reload");
+	const timeout = h.hosts.gate("timeout");
+	const second = h.hosts.gate("second-probe");
+	h.hosts.respond("herdr agent wait|review", { stdout: tuiError });
+	h.hosts.respond("herdr agent wait|working", { gate: timeout, code: 1, stderr: '{"error":{"code":"timeout"}}' });
+	// The adoption's own probe, then a probe that says unknown, then one that says the agent is idle.
+	h.hosts.respond("herdr agent get", [{ stdout: tuiIdle }, { stdout: tuiAnswer("unknown") }, { gate: second, stdout: tuiIdle }]);
+
+	const next = h.load({ timing: { cycleMs: 40, batchMs: 100 } });
+	await next.start("reload");
+	try {
+		h.hosts.open(timeout);
+		await until(() => h.probes().length === 3, 10_000);
+		assert.equal(next.sent.length, 0, "unknown says nothing, so the child was not failed on it");
+	} finally {
+		h.hosts.open(second);
 	}
 
 	await until(() => next.sent.length === 1);
@@ -462,7 +500,7 @@ test("TUI: a blocked agent is reported, then waited on for work and not polled",
 	const file = writeSession(child.sessionDir, [user("x"), toolUse()]);
 
 	await until(() => h.sent.length === 1);
-	await sleep(800);
+	await until(() => h.waits().length >= 2);
 	assert.equal(h.sent[0].message.content, `${intro}\n\nblocked: ${labelOf(child)} needs a person\nHost said: ${tuiBlocked}\nSession file: ${file}`);
 	assert.deepEqual(h.waits(), [normalWait(child.hostName), waitForWork(child.hostName)], "one wait for the stop, then one wait for work that holds until the agent works");
 
@@ -480,11 +518,13 @@ test("TUI: an agent that is idle without a result is waited on for work, with no
 	const h = harness(t, "tui");
 	h.hosts.respond("herdr agent wait|review", { stdout: tuiIdle });
 	h.hosts.respond("herdr agent wait|working", { sleepMs: 600_000 });
+	// A notice that was queued would go out when the parent's run settles, so none can hide in a window.
+	await h.startRun();
 	const child = childOf(await h.call(startParams));
 	writeSession(child.sessionDir, [user("x"), toolUse()]);
 	await until(() => h.waits().length >= 2);
-	await sleep(800);
-	assert.deepEqual(h.waits(), [normalWait(child.hostName), waitForWork(child.hostName)]);
+	assert.deepEqual(h.waits(), [normalWait(child.hostName), waitForWork(child.hostName)], "the second wait is the one for work, which holds, so nothing polls");
+	await h.endRun();
 	assert.equal(h.sent.length, 0);
 });
 
@@ -492,11 +532,12 @@ test("TUI: an answer without a status is a plain stop", async (t) => {
 	const h = harness(t, "tui");
 	h.hosts.respond("herdr agent wait|review", { stdout: "{}" });
 	h.hosts.respond("herdr agent wait|working", { sleepMs: 600_000 });
+	await h.startRun();
 	const child = childOf(await h.call(startParams));
 	writeSession(child.sessionDir, [user("x"), toolUse()]);
 	await until(() => h.waits().length >= 2);
-	await sleep(500);
 	assert.deepEqual(h.waits(), [normalWait(child.hostName), waitForWork(child.hostName)]);
+	await h.endRun();
 	assert.equal(h.sent.length, 0);
 });
 
@@ -639,7 +680,7 @@ test("App: an empty signal and no exit code is not an exit", async (t) => {
 	const child = childOf(await h.call(startParams));
 	writeSession(child.sessionDir, [user("x"), toolUse()]);
 	await until(() => h.waits().length >= 3);
-	await sleep(300);
+	await untilWaits(h, 2);
 	assert.equal(h.sent.length, 0);
 	assert.equal(h.calls().some((call) => call[1] === "rm"), false, "nothing is removed");
 });

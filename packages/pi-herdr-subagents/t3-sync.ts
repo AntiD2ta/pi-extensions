@@ -41,7 +41,7 @@ function syncT3(options: { dryRun?: boolean } = {}) {
 			displayName: `Pi · ${names.map((name) => name.charAt(0).toUpperCase() + name.slice(1)).join(" + ")}`,
 			enabled: true,
 			// T3 holds launchArgs as one string and splits it like a shell, so an argument with a space or quote is double-quoted.
-			config: { ...baseConfig, launchArgs: capabilityArgs(tools, extensions, { discover: true }).map((arg) => (/[\s"'\\]/.test(arg) ? `"${arg.replace(/(["\\])/g, "\\$1")}"` : arg)).join(" ") },
+			config: { ...baseConfig, launchArgs: capabilityArgs(tools, extensions, { skillsAndTemplates: true }).map((arg) => (/[\s"'\\]/.test(arg) ? `"${arg.replace(/(["\\])/g, "\\$1")}"` : arg)).join(" ") },
 		};
 	}
 

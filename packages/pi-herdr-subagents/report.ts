@@ -4,6 +4,7 @@ import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, truncateHead } from "@earendil-wo
 
 import type { Steering, Verdict } from "./acceptance.ts";
 import type { Child, Notice, Report } from "./children.ts";
+import type { Guard } from "./guardian.ts";
 import { clip } from "./util.ts";
 
 /** Said once at the top of every report, because Pi shows the parent a report as a message from the user. */
@@ -30,19 +31,17 @@ const NOT_IN_SESSION = "\nNote: this steer is not in the child's session, so the
 /** A child, as a report names it. */
 type Subject = Pick<Child, "name" | "sessionDir" | "round">;
 
-/** What one child adds to a message: its result or failure, or a notice that it needs attention. */
+/** What one child adds to a message: its report, which is a result or a failure, or a notice that it needs attention. */
 export interface Item {
 	child: Subject;
-	verdict: Verdict;
-	/** How many messages the child was sent after its task. `verdict.steering` holds the last few. */
-	steered: number;
+	report: Report;
 	notice?: Notice;
 	/** The host's words for a notice. */
 	note?: string;
 }
 
 /** What a text may take against Pi's limits: bytes, and line breaks (a text of n lines has n - 1). */
-interface Budget {
+export interface Budget {
 	bytes: number;
 	breaks: number;
 }
@@ -50,7 +49,7 @@ interface Budget {
 const weigh = (text: string): Budget => ({ bytes: Buffer.byteLength(text), breaks: text.split("\n").length - 1 });
 
 /** What one tool result may take. */
-const WHOLE: Budget = { bytes: DEFAULT_MAX_BYTES, breaks: DEFAULT_MAX_LINES - 1 };
+export const WHOLE: Budget = { bytes: DEFAULT_MAX_BYTES, breaks: DEFAULT_MAX_LINES - 1 };
 
 /** The child's id: its session dir's name, which no other child has and no steer changes. */
 export const idOf = (child: Pick<Child, "sessionDir">) => basename(child.sessionDir);
@@ -66,6 +65,20 @@ export function steeringText(steering: readonly Steering[], total = steering.len
 	const shown = steering.slice(-MAX_STEERING);
 	const more = shown.length < total ? `, the last ${shown.length} shown` : "";
 	return `\n\nMessages sent to the child after its task (${total}${more}):\n${shown.map((message) => `- ${message.source}: ${flat(message.text, MAX_REASON)}`).join("\n")}`;
+}
+
+/** Said where a text was cut short of what it holds, because it would not fit. */
+const CUT = "\n[Cut to fit Pi's limits]";
+
+/**
+ * The text, or its start if it is longer than `room`. Every piece of a report has a size of its own, and this is what keeps
+ * them in Pi's limits whatever else adds up, such as a path as long as a path can be.
+ */
+function within(text: string, room: Budget): string {
+	const size = weigh(text);
+	if (size.bytes <= room.bytes && size.breaks <= room.breaks) return text;
+	// The mark takes room too: a line break, and the three bytes of the ellipsis that `clip` adds.
+	return `${clip(text.split("\n").slice(0, Math.max(0, room.breaks)).join("\n"), Math.max(0, room.bytes - Buffer.byteLength(CUT) - 3))}${CUT}`;
 }
 
 /** The fence a child's words sit in. A closing tag inside them is defused. */
@@ -89,7 +102,7 @@ function replyText(text: string, sessionFile: string | undefined, room: Budget):
 }
 
 /** What comes before and after a reply, which is what the reply's room is what is left of. */
-function frame({ child, verdict, steered }: Item): { head: string; tail: string } {
+function frame({ child, report: { verdict, steered } }: Item): { head: string; tail: string } {
 	const unconfirmed = verdict.unconfirmed ? NOT_IN_SESSION : "";
 	return { head: `complete: ${label(child)}\n${open(child.name)}`, tail: `${CLOSE}${unconfirmed}${steeringText(verdict.steering, steered)}` };
 }
@@ -99,7 +112,8 @@ function frame({ child, verdict, steered }: Item): { head: string; tail: string 
  * user's. `room` is all the text may take: the reply gets what the rest of it leaves.
  */
 export function renderItem(item: Item, room: Budget): string {
-	const { child, verdict, steered, notice, note } = item;
+	const { child, report, notice, note } = item;
+	const { verdict, steered } = report;
 	const steering = steeringText(verdict.steering, steered);
 	const file = verdict.sessionFile ? `\nSession file: ${verdict.sessionFile}` : "";
 	if (notice) {
@@ -108,19 +122,16 @@ export function renderItem(item: Item, room: Budget): string {
 			notice === "blocked"
 				? `blocked: ${label(child)} needs a person`
 				: `error: ${label(child)} reported an error. Pi retries some errors, so it is still watched, and it fails if it stays in error without working`;
-		return `${head}${said}${file}${steering}`;
+		return within(`${head}${said}${file}${steering}`, room);
 	}
 	if (verdict.status !== "complete") {
 		const detail = verdict.detail ? `\n${open(child.name)}${defuse(flat(verdict.detail, MAX_REASON))}${CLOSE}` : "";
-		return `failed: ${label(child)}: ${flat(verdict.reason ?? "", MAX_REASON)}${detail}${file}${verdict.unconfirmed ? NOT_IN_SESSION : ""}${steering}`;
+		return within(`failed: ${label(child)}: ${flat(verdict.reason ?? "", MAX_REASON)}${detail}${file}${verdict.unconfirmed ? NOT_IN_SESSION : ""}${steering}`, room);
 	}
 	const { head, tail } = frame(item);
 	const fixed = weigh(head + tail);
-	return `${head}${replyText(defuse(verdict.text ?? ""), verdict.sessionFile, { bytes: room.bytes - fixed.bytes, breaks: room.breaks - fixed.breaks })}${tail}`;
+	return within(`${head}${replyText(defuse(verdict.text ?? ""), verdict.sessionFile, { bytes: room.bytes - fixed.bytes, breaks: room.breaks - fixed.breaks })}${tail}`, room);
 }
-
-/** A child that has a result, as one tool result: all that Pi lets it hold. */
-export const renderResult = (item: Item) => renderItem(item, WHOLE);
 
 /** The children in one message. They share what Pi lets one hold after the intro and the separators. */
 export function renderMessage(items: readonly Item[]): string {
@@ -130,7 +141,7 @@ export function renderMessage(items: readonly Item[]): string {
 		bytes: Math.floor((WHOLE.bytes - overhead.bytes) / items.length),
 		breaks: Math.floor((WHOLE.breaks - overhead.breaks) / items.length),
 	};
-	return `${intro}${items.map((item) => renderItem(item, share)).join(SEPARATOR)}`;
+	return within(`${intro}${items.map((item) => renderItem(item, share)).join(SEPARATOR)}`, WHOLE);
 }
 
 /**
@@ -146,11 +157,32 @@ export function makeReport(child: Subject, verdict: Verdict): Report {
 		reason: verdict.reason === undefined ? undefined : flat(verdict.reason, MAX_REASON),
 		detail: verdict.detail === undefined ? undefined : flat(verdict.detail, MAX_REASON),
 	};
+	const report: Report = { round: child.round, steered: verdict.steering.length, verdict: bounded };
 	if (verdict.text !== undefined) {
 		const intro = weigh(`${REPORT_INTRO}\n\n`);
-		const { head, tail } = frame({ child, verdict: bounded, steered: verdict.steering.length });
+		const { head, tail } = frame({ child, report });
 		const fixed = weigh(head + tail);
 		bounded.text = replyText(verdict.text, verdict.sessionFile, { bytes: WHOLE.bytes - intro.bytes - fixed.bytes, breaks: WHOLE.breaks - intro.breaks - fixed.breaks });
 	}
-	return { round: child.round, steered: verdict.steering.length, verdict: bounded };
+	return report;
+}
+
+/**
+ * Children whose guardian gave up removing them: where each is, what the host last said, and how to remove it by hand.
+ * `total` is how many there are, of which `guards` are the ones this message names.
+ */
+export function renderStranded(guards: readonly Guard[], total: number): string {
+	const items = guards.map(({ host, name, hostName, address, tabId, gaveUp }) => {
+		const app = address ?? hostName;
+		const place = host === "app" ? `App terminal ${app}` : tabId ? `Herdr tab ${tabId}` : `a Herdr tab labelled ${hostName}`;
+		const remove =
+			host === "app"
+				? `hc kill ${app}, then hc rm ${app}`
+				: `herdr agent send-keys ${hostName} ctrl+d, then ${tabId ? `herdr tab close ${tabId}` : `herdr tab list, then herdr tab close for the tab labelled ${hostName}`}`;
+		const said = gaveUp ? ` Its guardian gave up on ${new Date(gaveUp.at).toISOString()} without the host confirming the removal. The host last said: ${flat(gaveUp.warnings.join("; "), MAX_NOTE)}.` : "";
+		return `stranded: ${name} (host name ${hostName}) is still on ${place}.${said} Remove it by hand: ${remove}.`;
+	});
+	const rest = total - guards.length;
+	const more = rest > 0 ? `\n\n${rest} more ${rest === 1 ? "child is" : "children are"} stranded, and are reported at the next session start or quit.` : "";
+	return within(`${REPORT_INTRO}\n\n${items.join("\n\n")}${more}`, WHOLE);
 }

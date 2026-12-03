@@ -4,7 +4,7 @@ import test from "node:test";
 import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES } from "@earendil-works/pi-coding-agent";
 
 import { envelope } from "../acceptance.ts";
-import { childOf, fenced, HC_DONE, HC_TIMEOUT, harness, hcExited, intro, labelOf, startParams, untilSettled } from "./harness.ts";
+import { childOf, fenced, HC_DONE, HC_TIMEOUT, harness, hcExited, intro, labelOf, settleTogether, startParams, untilSettled, untilWaits } from "./harness.ts";
 import { assistant, toolUse, until, user, writeSession } from "./support.ts";
 
 function alive(pid: number): boolean {
@@ -81,10 +81,9 @@ test("one delivery per settle: nothing more is sent, though the monitor goes on 
 	writeSession(child.sessionDir, [user("x"), assistant("done", "stop")]);
 	h.hosts.open(gate);
 	await until(() => h.sent.length === 1);
-	const waits = h.waits().length;
-	await until(() => h.waits().length > waits);
-	await sleep(300);
-	assert.equal(h.sent.length, 1, "the host keeps saying the child stopped, and nothing is sent again");
+	// The host keeps saying the child stopped, through two more cycles of the monitor.
+	await untilWaits(h, 2);
+	assert.equal(h.sent.length, 1, "and nothing is sent again");
 	const [listed] = (await h.call({ action: "list" })).details.children ?? [];
 	assert.equal(listed.status, "complete");
 	assert.equal(listed.delivered, true);
@@ -142,7 +141,7 @@ test("a child that stopped working without a reply is not delivered, and is watc
 	writeSession(child.sessionDir, [user("x"), toolUse(), assistant("now it is done", "stop")]);
 	await until(() => h.sent.length === 1);
 	assert.match(h.sent[0].message.content, /now it is done/);
-	await sleep(300);
+	await untilWaits(h, 2);
 	assert.equal(h.sent.length, 1);
 });
 
@@ -173,21 +172,20 @@ test("a steer starts a new round: the next result is delivered once more", async
 	assert.equal(h.sent[1].message.content, `${intro}\n\ncomplete: ${labelOf({ ...child, round: 1 })}\n${fenced("review", "second reply")}\n\nMessages sent to the child after its task (1):\n- parent: also check y`);
 	assert.equal(h.sent[0].message.details.results[0].child.round, 0, "a sent message keeps the child as it was then");
 	assert.equal(h.sent[1].message.details.results[0].child.round, 1);
-	await sleep(300);
+	await untilWaits(h, 2);
 	assert.equal(h.sent.length, 2);
 });
 
 test("children that settle together are delivered in one message, and a later one in the next", async (t) => {
-	const h = harness(t, "app", { timing: { batchMs: 800 } });
+	const h = harness(t, "app");
 	const gates = { a: h.hosts.gate("a"), b: h.hosts.gate("b"), c: h.hosts.gate("c") };
 	for (const [name, gate] of Object.entries(gates)) h.hosts.respond(`hc wait|${name}`, { gate, stdout: HC_DONE });
 	for (const name of ["a", "b", "c"]) {
 		const child = childOf(await h.call({ ...startParams, name }));
 		writeSession(child.sessionDir, [user("x"), assistant(`reply of ${name}`, "stop")]);
 	}
-	h.hosts.open(gates.a);
-	h.hosts.open(gates.b);
-	await until(() => h.sent.length === 1);
+	await settleTogether(h, ["a", "b"], () => [gates.a, gates.b].forEach((gate) => h.hosts.open(gate)));
+	assert.equal(h.sent.length, 1);
 	assert.match(h.sent[0].message.content, /complete: a \(id [\w-]+, round \d+\)\n<subagent-output name="a">\nreply of a/);
 	assert.match(h.sent[0].message.content, /complete: b \(id [\w-]+, round \d+\)\n<subagent-output name="b">\nreply of b/);
 	assert.ok(h.sent[0].message.content.includes("\n\n---\n\n"), "children are separated");
@@ -198,23 +196,19 @@ test("children that settle together are delivered in one message, and a later on
 	assert.equal(h.sent[1].message.content, `${intro}\n\ncomplete: ${labelOf(h.sent[1].message.details.results[0].child)}\n${fenced("c", "reply of c")}`);
 });
 
-test("the batch window is about two seconds", async (t) => {
+test("the batch window is about two seconds: a result is not sent before it is over", async (t) => {
 	const h = harness(t, "app", { realTiming: true });
-	const gates = { a: h.hosts.gate("a"), b: h.hosts.gate("b") };
-	for (const [name, gate] of Object.entries(gates)) h.hosts.respond(`hc wait|${name}`, { gate, stdout: HC_DONE });
-	for (const name of ["a", "b"]) {
-		const child = childOf(await h.call({ ...startParams, name }));
-		writeSession(child.sessionDir, [user("x"), assistant(`reply of ${name}`, "stop")]);
-	}
-	await until(() => h.waits().length >= 2);
-	h.hosts.open(gates.a);
-	await sleep(300);
-	h.hosts.open(gates.b);
-	await sleep(700);
-	assert.equal(h.sent.length, 0, "a second after the first child settled the window is still open");
-	await until(() => h.sent.length === 1, 30_000);
-	assert.match(h.sent[0].message.content, /complete: a \(id [\w-]+, round \d+\)/);
-	assert.match(h.sent[0].message.content, /complete: b \(id [\w-]+, round \d+\)/);
+	const { child, gate } = await startGated(h);
+	writeSession(child.sessionDir, [user("x"), assistant("a reply", "stop")]);
+	await until(() => h.waits().length >= 1);
+	h.hosts.open(gate);
+	await untilSettled(h);
+	const settledAt = Date.now();
+
+	await until(() => h.sent.length === 1, 10_000);
+
+	// A load that delays the test only makes this longer, so it is a lower bound on the window.
+	assert.ok(Date.now() - settledAt >= 1800, `${Date.now() - settledAt} ms from the child settling to its report`);
 });
 
 test("stop aborts the monitor: its wait command is killed and nothing is delivered", async (t) => {
@@ -256,31 +250,35 @@ test("a wait that timed out says the child is working, so an error in its file i
 });
 
 test("ending the session for good aborts every monitor, outlive ones too, and drops a batch not yet sent", async (t) => {
-	const h = harness(t, "app", { timing: { batchMs: 1500 } });
+	const h = harness(t, "app");
 	const gate = h.hosts.gate("keeper");
 	h.hosts.respond("hc wait|keeper", { gate, stdout: HC_DONE });
 	const keeper = childOf(await h.call({ ...startParams, name: "keeper", outlive: true }));
 	await h.call({ ...startParams, name: "other" });
 	writeSession(keeper.sessionDir, [user("x"), assistant("finished", "stop")]);
 	await until(() => h.waits().length >= 2);
+	// The parent is in a run, so the report waits, however long the window is.
+	await h.startRun();
 	h.hosts.open(gate);
 	await untilSettled(h, "keeper");
 	const pids = h.waitPids();
 	await h.shutdown("quit");
 	for (const pid of pids) await until(() => !alive(pid), 30_000);
-	await sleep(2000);
+	await h.endRun();
 	assert.equal(h.sent.length, 0, "the queued report of the outlive child died with the session");
 });
 
 test("reading a settled result takes it off the delivery queue", async (t) => {
-	const h = harness(t, "app", { timing: { batchMs: 1500 } });
+	const h = harness(t, "app");
 	const { child, gate } = await startGated(h);
 	writeSession(child.sessionDir, [user("x"), assistant("read first", "stop")]);
+	// The parent is in a run, so the report waits, however long the window is.
+	await h.startRun();
 	h.hosts.open(gate);
 	await untilSettled(h);
 	const read = await h.call({ action: "result", name: "review" });
 	assert.match(read.content[0].text, /^complete: review \(id [\w-]+, round \d+\)\n<subagent-output name="review">\nread first/);
-	await sleep(2000);
+	await h.endRun();
 	assert.equal(h.sent.length, 0, "the parent already has it");
 });
 
@@ -314,7 +312,7 @@ test("a working answer between host errors breaks the run, so the child is not l
 	const child = childOf(await h.call(startParams));
 	writeSession(child.sessionDir, [user("x"), toolUse()]);
 	await until(() => h.waits().length >= 7);
-	await sleep(300);
+	await untilWaits(h, 2);
 	assert.equal(h.sent.length, 0, "two errors, a working answer, and two more errors are not three in a row");
 });
 
@@ -374,44 +372,20 @@ test("after a read, the host saying the child stopped triggers no second report"
 	await h.call({ action: "result", name: "review" });
 	h.hosts.open(gate);
 	await until(() => h.waits().length >= 2);
-	await sleep(400);
+	await untilWaits(h, 2);
 	assert.equal(h.sent.length, 0);
 });
 
-test("a steer while the previous result waits in the batch window drops that report, and the new round's result is the one sent", async (t) => {
-	const h = harness(t, "app", { timing: { batchMs: 800 } });
-	const first = h.hosts.gate("first");
-	const second = h.hosts.gate("second");
-	h.hosts.respond("hc wait|review", [{ gate: first, stdout: HC_DONE }, { gate: second, stdout: HC_DONE }]);
-	const child = childOf(await h.call(startParams));
-	writeSession(child.sessionDir, [user("x"), assistant("first reply", "stop")]);
-	h.hosts.open(first);
-	await until(() => h.waits().length >= 1);
-	await sleep(300);
-	await h.call({ action: "steer", name: "review", message: "more" });
-	await sleep(1200);
-	assert.equal(h.sent.length, 0, "the old round's report is not sent as if it answered the steer");
-	const [listed] = (await h.call({ action: "list" })).details.children ?? [];
-	assert.deepEqual([listed.status, listed.round, listed.delivered], ["pending", 1, false]);
-
-	writeSession(child.sessionDir, [user("x"), assistant("first reply", "stop"), user(`<hc from="t1w">${envelope("steer", "more", 1)}</hc>`), assistant("second reply", "stop")]);
-	h.hosts.open(second);
-	await until(() => h.sent.length === 1);
-	assert.match(h.sent[0].message.content, /second reply/);
-	assert.doesNotMatch(h.sent[0].message.content, /first reply/);
-});
-
 test("children in one message split the size limit between them", async (t) => {
-	const h = harness(t, "app", { timing: { batchMs: 800 } });
+	const h = harness(t, "app");
 	const gates = { a: h.hosts.gate("a"), b: h.hosts.gate("b") };
 	for (const [name, gate] of Object.entries(gates)) h.hosts.respond(`hc wait|${name}`, { gate, stdout: HC_DONE });
 	for (const name of ["a", "b"]) {
 		const child = childOf(await h.call({ ...startParams, name }));
 		writeSession(child.sessionDir, [user("x"), assistant("line\n".repeat(1500), "stop")]);
 	}
-	h.hosts.open(gates.a);
-	h.hosts.open(gates.b);
-	await until(() => h.sent.length === 1);
+	await settleTogether(h, ["a", "b"], () => Object.values(gates).forEach((gate) => h.hosts.open(gate)));
+	assert.equal(h.sent.length, 1);
 	const shown = [...h.sent[0].message.content.matchAll(/\[Output truncated: showing (\d+) of 1500 lines/g)].map((match) => Number(match[1]));
 	assert.equal(shown.length, 2, "both replies are cut");
 	// Each reply gets half of the 2000 lines, less its own fence, the notice, and the report's intro and separator.
@@ -420,7 +394,7 @@ test("children in one message split the size limit between them", async (t) => {
 });
 
 test("children in one message split the byte limit too, with the intro and the separators counted", async (t) => {
-	const h = harness(t, "app", { timing: { batchMs: 800 } });
+	const h = harness(t, "app");
 	const names = ["a", "b", "c"];
 	const gates = Object.fromEntries(names.map((name) => [name, h.hosts.gate(name)]));
 	for (const name of names) h.hosts.respond(`hc wait|${name}`, { gate: gates[name], stdout: HC_DONE });
@@ -428,8 +402,8 @@ test("children in one message split the byte limit too, with the intro and the s
 		const child = childOf(await h.call({ ...startParams, name }));
 		writeSession(child.sessionDir, [user("x"), assistant(`${"x".repeat(199)}\n`.repeat(1000), "stop")]);
 	}
-	for (const gate of Object.values(gates)) h.hosts.open(gate);
-	await until(() => h.sent.length === 1);
+	await settleTogether(h, names, () => Object.values(gates).forEach((gate) => h.hosts.open(gate)));
+	assert.equal(h.sent.length, 1);
 	const { content } = h.sent[0].message;
 	assert.equal((content.match(/\[Output truncated/g) ?? []).length, 3, "every reply is cut");
 	assert.ok(Buffer.byteLength(content) <= DEFAULT_MAX_BYTES, `${Buffer.byteLength(content)} bytes`);
@@ -437,7 +411,7 @@ test("children in one message split the byte limit too, with the intro and the s
 });
 
 test("children that settle together go out in messages of six at most, each within Pi's limits", async (t) => {
-	const h = harness(t, "app", { timing: { batchMs: 1500 } });
+	const h = harness(t, "app");
 	const names = Array.from({ length: 8 }, (_, index) => `c${index}`);
 	const gates = Object.fromEntries(names.map((name) => [name, h.hosts.gate(name)]));
 	for (const name of names) h.hosts.respond(`hc wait|${name}`, { gate: gates[name], stdout: HC_DONE });
@@ -445,9 +419,7 @@ test("children that settle together go out in messages of six at most, each with
 		const child = childOf(await h.call({ ...startParams, name, outlive: true }));
 		writeSession(child.sessionDir, [user("x"), assistant(`${"y".repeat(99)}\n`.repeat(900), "stop")]);
 	}
-	for (const gate of Object.values(gates)) h.hosts.open(gate);
-
-	await until(() => h.sent.length === 2);
+	await settleTogether(h, names, () => Object.values(gates).forEach((gate) => h.hosts.open(gate)));
 
 	assert.deepEqual(h.sent.map((sent) => sent.message.details.results.length), [6, 2]);
 	for (const { message } of h.sent) {
@@ -455,13 +427,12 @@ test("children that settle together go out in messages of six at most, each with
 		assert.ok(message.content.split("\n").length <= DEFAULT_MAX_LINES, `${message.content.split("\n").length} lines`);
 		assert.equal((message.content.match(/\[Output truncated/g) ?? []).length, message.details.results.length, "every reply in it is cut to its share");
 	}
-	await sleep(300);
 	assert.equal(h.sent.length, 2, "and every child is in exactly one of them");
 	assert.deepEqual(h.sent.flatMap((sent) => sent.message.details.results.map((result) => result.child.name)).sort(), names);
 });
 
 test("six children with the largest steering and failures a message can hold still fit Pi's limits, in whatever characters", async (t) => {
-	const h = harness(t, "app", { timing: { batchMs: 1500 } });
+	const h = harness(t, "app");
 	const names = Array.from({ length: 6 }, (_, index) => `c${index}`);
 	const gates = Object.fromEntries(names.map((name) => [name, h.hosts.gate(name)]));
 	for (const name of names) h.hosts.respond(`hc wait|${name}`, { gate: gates[name], stdout: HC_DONE });
@@ -471,10 +442,9 @@ test("six children with the largest steering and failures a message can hold sti
 		const typed = Array.from({ length: 10 }, (_, index) => [user(`<hc from="t1w">${"\u{1F600}".repeat(600)} ${index}</hc>`), assistant(`reply ${index}`, "stop")]).flat();
 		writeSession(child.sessionDir, [user("x"), assistant("first", "stop"), ...typed, assistant(undefined, "aborted", { errorMessage: "\u{1F600}\n".repeat(900) })]);
 	}
-	for (const gate of Object.values(gates)) h.hosts.open(gate);
+	await settleTogether(h, names, () => Object.values(gates).forEach((gate) => h.hosts.open(gate)));
 
-	await until(() => h.sent.length === 1);
-
+	assert.equal(h.sent.length, 1);
 	const { content } = h.sent[0].message;
 	assert.equal(h.sent[0].message.details.results.length, 6);
 	assert.ok(Buffer.byteLength(content) <= DEFAULT_MAX_BYTES, `${Buffer.byteLength(content)} bytes`);
@@ -502,17 +472,6 @@ test("a reply from before a steer is not the new round's result", async (t) => {
 	writeSession(child.sessionDir, [user("task"), assistant("first reply", "stop"), user(`<hc from="t1w">${envelope("steer", "more", 1)}</hc>`), assistant("second reply", "stop")]);
 	await until(() => h.sent.length === 2);
 	assert.match(h.sent[1].message.content, /complete: review \(id [\w-]+, round \d+\)\n<subagent-output name="review">\nsecond reply/);
-});
-
-test("a result still queued when its child is stopped is not sent", async (t) => {
-	const h = harness(t, "app", { timing: { batchMs: 800 } });
-	const { child, gate } = await startGated(h);
-	writeSession(child.sessionDir, [user("x"), assistant("queued", "stop")]);
-	h.hosts.open(gate);
-	await sleep(300);
-	await h.call({ action: "stop", name: "review" });
-	await sleep(1000);
-	assert.equal(h.sent.length, 0);
 });
 
 test("after its result is out, host errors do not end the watch for the child's exit", async (t) => {

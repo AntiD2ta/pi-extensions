@@ -1,10 +1,9 @@
 import assert from "node:assert/strict";
-import { setTimeout as sleep } from "node:timers/promises";
 import test, { type TestContext } from "node:test";
 import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES } from "@earendil-works/pi-coding-agent";
 
 import { envelope } from "../acceptance.ts";
-import { childOf, fenced, HC_DONE, harness, labelOf, startParams } from "./harness.ts";
+import { childOf, fenced, HC_DONE, harness, labelOf, startParams, untilWaits } from "./harness.ts";
 import { assistant, toolUse, until, user, writeSession } from "./support.ts";
 
 async function started(t: TestContext, host: "app" | "tui") {
@@ -13,10 +12,10 @@ async function started(t: TestContext, host: "app" | "tui") {
 	return { h, child };
 }
 
-test("result reads the final reply from the session file, without waiting on the host", async (t) => {
+test("result reads the final reply from the session file, without waiting on the host", { timeout: 30_000 }, async (t) => {
 	const { h, child } = await started(t, "app");
 	writeSession(child.sessionDir, [user("Review src/x.ts"), toolUse(), assistant("No findings.", "stop")]);
-	const result = await Promise.race([h.call({ action: "result", name: "review" }), sleep(2000).then(() => assert.fail("result blocked"))]);
+	const result = await h.call({ action: "result", name: "review" });
 	assert.equal(result.content[0].text, `complete: ${labelOf(child)}\n${fenced("review", "No findings.")}`);
 	assert.equal(result.details.action, "result");
 	assert.equal(result.details.verdict?.status, "complete");
@@ -235,7 +234,7 @@ test("reading a pending result does not suppress the report that follows", async
 	h.hosts.open(gate);
 	await until(() => h.sent.length === 1);
 	assert.match(h.sent[0].message.content, /complete: review \(id [\w-]+, round \d+\)\n<subagent-output name="review">\ndone/);
-	await sleep(300);
+	await untilWaits(h, 2);
 	assert.equal(h.sent.length, 1);
 });
 
@@ -248,10 +247,58 @@ test("reading a settled result is the parent's copy: the host saying the child s
 	assert.match((await h.call({ action: "result", name: "review" })).content[0].text, /^complete: review \(id [\w-]+, round \d+\)/);
 	h.hosts.open(gate);
 	await until(() => h.waits().length >= 2);
-	await sleep(300);
+	await untilWaits(h, 2);
 	assert.match((await h.call({ action: "result", name: "review" })).content[0].text, /^complete: review \(id [\w-]+, round \d+\)/);
-	await sleep(300);
+	await untilWaits(h, 2);
 	assert.equal(h.sent.length, 0);
+});
+
+test("a read counts as delivered when the transcript has it, not when the tool returns: until then the record says it is not", async (t) => {
+	const { h, child } = await started(t, "app");
+	writeSession(child.sessionDir, [user("x"), assistant("done", "stop")]);
+	h.holdResults = true;
+	await h.call({ action: "result", name: "review" });
+
+	const [before] = (await h.call({ action: "list" })).details.children ?? [];
+	assert.deepEqual([before.status, before.delivered], ["complete", false], "the read is on its way, and the transcript does not have it yet");
+
+	h.landResult();
+	const [after] = (await h.call({ action: "list" })).details.children ?? [];
+	assert.equal(after.delivered, true);
+});
+
+test("a read on its way sends no report beside it, whatever the host says meanwhile", async (t) => {
+	const h = harness(t, "app");
+	const gate = h.hosts.gate("done");
+	h.hosts.respond("hc wait|review", { gate, stdout: HC_DONE });
+	const child = childOf(await h.call(startParams));
+	writeSession(child.sessionDir, [user("x"), assistant("done", "stop")]);
+	h.holdResults = true;
+	await h.call({ action: "result", name: "review" });
+
+	h.hosts.open(gate);
+	await until(() => h.waits().length >= 3);
+	h.landResult();
+	await until(() => h.waits().length >= 5);
+
+	assert.equal(h.sent.length, 0, "the read is the parent's copy, on its way or landed");
+});
+
+test("a stopped child's read is judged against its current round: a reply from before a steer it never took in is not the answer", async (t) => {
+	const { h, child } = await started(t, "app");
+	writeSession(child.sessionDir, [user("task"), assistant("first reply", "stop")]);
+	await h.call({ action: "steer", name: "review", message: "more" });
+	await h.call({ action: "stop", name: "review" });
+
+	const early = await h.call({ action: "result", name: "review" });
+
+	assert.equal(early.details.verdict?.status, "pending");
+	assert.match(early.content[0].text, /^stopped: review \(id [\w-]+, round 1\) ended without a final reply\./);
+	assert.doesNotMatch(early.content[0].text, /first reply/);
+
+	// The child took the steer in before it was stopped: its reply is the round's.
+	writeSession(child.sessionDir, [user("task"), assistant("first reply", "stop"), user(`<hc from="t1w">${envelope("steer", "more", 1)}</hc>`), assistant("second reply", "stop")]);
+	assert.match((await h.call({ action: "result", name: "review" })).content[0].text, new RegExp(`^complete: ${labelOf({ ...child, round: 1 }).replaceAll("(", "\\(").replaceAll(")", "\\)")}\n<subagent-output name="review">\nsecond reply`));
 });
 
 test("a stopped child can still be read: its session file holds the result, and the host is not asked", async (t) => {

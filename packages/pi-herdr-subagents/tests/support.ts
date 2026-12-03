@@ -1,12 +1,12 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import type { TestContext } from "node:test";
 
-/** A temp directory that is removed when the test ends. */
+/** A temp directory that is removed when the test ends. It is named by its real path, which is how the extension names a folder. */
 export function tempDir(t: TestContext, prefix = "herdr-subagents-"): string {
-	const dir = mkdtempSync(join(tmpdir(), prefix));
+	const dir = realpathSync(mkdtempSync(join(tmpdir(), prefix)));
 	t.after(() => rmSync(dir, { recursive: true, force: true }));
 	return dir;
 }
@@ -19,6 +19,8 @@ export function touch(path: string): string {
 }
 
 const originals = new WeakMap<TestContext, Map<string, string | undefined>>();
+/** The tests whose environment is back as it was, so that a PATH with fake hosts first is gone. */
+export const restored = new WeakSet<TestContext>();
 
 function savedEnv(t: TestContext): Map<string, string | undefined> {
 	const existing = originals.get(t);
@@ -30,6 +32,7 @@ function savedEnv(t: TestContext): Map<string, string | undefined> {
 			if (value === undefined) delete process.env[key];
 			else process.env[key] = value;
 		}
+		restored.add(t);
 	});
 	return saved;
 }
@@ -119,7 +122,7 @@ if (!response) {
 	} else if (command === "herdr agent get") {
 		response.stdout = JSON.stringify({ result: { agent: { name: argv[2] } } });
 	} else if (command === "herdr tab create") {
-		const label = flag("--label");
+		const label = plain(flag("--label"));
 		response.stdout = JSON.stringify({ result: { tab: { tab_id: "w1:t-" + label }, root_pane: { pane_id: "w1:p-" + label } } });
 	} else if (command === "hc wait" || command === "herdr agent wait") {
 		response.sleepMs = 600000;

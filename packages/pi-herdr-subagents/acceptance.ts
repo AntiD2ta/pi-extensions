@@ -9,6 +9,8 @@ export interface Steering {
 	text: string;
 	/** The steering round a parent's steer was sent in, when it says so. */
 	round?: number;
+	/** In the extension's envelope, but with no round, as an earlier version sent a steer. A message that only came through hc is not. */
+	untagged?: boolean;
 }
 
 export interface Verdict {
@@ -65,14 +67,15 @@ export const envelope = (kind: "task" | "steer", text: string, round?: number) =
 	`<subagent-${kind} from="parent"${round === undefined ? "" : ` round="${round}"`}>${text}</subagent-${kind}>`;
 
 /**
- * A steer carries the envelope. In the App hc also wraps what it sends in `<hc from=...>`, so any such message is the
- * parent's too. In the TUI nothing but the envelope counts, because a person can type anything into the tab.
+ * A steer carries the envelope. In the App hc also wraps what it sends in `<hc from=...>`, so any such message is shown as
+ * the parent's too, though only the envelope says it is this extension's steer. In the TUI nothing but the envelope
+ * counts, because a person can type anything into the tab.
  */
 function classify(text: string, host: Host): Steering {
 	const wrapped = host === "app" ? /^\s*<hc\s+from=[^>]*>([\s\S]*)<\/hc>\s*$/.exec(text) : null;
 	const inner = (wrapped?.[1] ?? text).trim();
 	const steer = /^<subagent-steer from="parent"(?: round="(\d+)")?>([\s\S]*)<\/subagent-steer>$/.exec(inner);
-	if (steer) return { source: "parent", text: steer[2].trim(), ...(steer[1] === undefined ? {} : { round: Number(steer[1]) }) };
+	if (steer) return { source: "parent", text: steer[2].trim(), ...(steer[1] === undefined ? { untagged: true } : { round: Number(steer[1]) }) };
 	return wrapped ? { source: "parent", text: inner } : { source: "human", text: text.trim() };
 }
 
