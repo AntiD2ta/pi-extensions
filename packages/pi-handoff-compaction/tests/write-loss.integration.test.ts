@@ -13,12 +13,12 @@ import {
 	type AgentSession,
 	type ExtensionAPI,
 	type ExtensionFactory,
-	type ExtensionUIContext,
 } from "@earendil-works/pi-coding-agent";
 
 import handoffCompaction from "../index.ts";
 import { requiredHandoffHeadings } from "../handoff-headings.ts";
 import powerlineFooter from "../../pi-powerline-footer/index.ts";
+import { clientUi } from "./faux-session.ts";
 
 const handoffExtension: ExtensionFactory = handoffCompaction;
 const powerlineExtension: ExtensionFactory = powerlineFooter;
@@ -68,7 +68,6 @@ async function handoffSession(t: TestContext, options: {
 	agentReplies: FauxResponseStep[];
 	configure?: (pi: ExtensionAPI) => void;
 	extensions?: ExtensionFactory[];
-	mode?: "tui" | "print";
 	reserveTokens?: number;
 	summaryError?: string;
 }) {
@@ -154,14 +153,11 @@ async function handoffSession(t: TestContext, options: {
 	assert.deepEqual(session.getActiveToolNames(), ["read", "write"]);
 
 	const notifications: string[] = [];
-	const mode = options.mode ?? "tui";
-	await session.bindExtensions(mode === "tui"
-		? {
-			mode,
-			onError: (error) => { notifications.push(JSON.stringify(error)); },
-			uiContext: { notify(message: string) { notifications.push(message); } } as unknown as ExtensionUIContext,
-		}
-		: { mode });
+	await session.bindExtensions({
+		mode: "tui",
+		onError: (error) => { notifications.push(JSON.stringify(error)); },
+		uiContext: clientUi(notifications),
+	});
 	return { root, manager, session, notifications, coordination, released, reasons, summaryPrompts, unusedReplies: script.unusedReplies };
 }
 
@@ -259,8 +255,9 @@ test("the automatic trigger falls back to Pi's built-in compaction when write be
 	await assertNoOperationLeft(session, manager, notifications);
 });
 
-// Phase 1, while the original run is still going: Pi's threshold compaction was cancelled and the run continues.
-test("a native threshold falls back to Pi's built-in compaction when write becomes inactive before the run settles", async (t) => {
+// Phase 1, while the original run is still going: Pi's threshold compaction was cancelled. The extension would cut the run
+// for a handoff, but it has none without `write`, so the run goes on and Pi compacts at its next check.
+test("a native threshold leaves the run and the compaction to Pi when write becomes inactive before the run is cut", async (t) => {
 	let preflight = "";
 	const { root, manager, session, notifications, coordination, released, reasons, unusedReplies } = await handoffSession(t, {
 		agentReplies: [
@@ -277,12 +274,39 @@ test("a native threshold falls back to Pi's built-in compaction when write becom
 
 	await session.prompt("Original task");
 	await within(released, "the handoff to end");
+	await session.waitForIdle();
 
 	assert.deepEqual(session.getActiveToolNames(), ["read"], "write must be the tool that was lost");
 	assert.deepEqual(coordination, ["hold", "release"]);
 	assert.equal(unusedReplies(), 1, "the original run must finish and no handoff turn must run");
-	assert.equal(reasons[0], "threshold");
-	assert.equal(reasons.at(-1), "manual", "Pi's own compaction comes last");
+	assert.deepEqual(reasons, ["threshold", "threshold"], "the cancelled request, then Pi's own");
+	assertCompactedByPi(manager, notifications);
+	await assertNoOperationLeft(session, manager, notifications);
+});
+
+// Phase 1 after the extension cut the run: the cut run settles, and Pi compacts in place of the handoff. The run does not resume.
+test("a native threshold falls back to Pi's built-in compaction when write becomes inactive after the run was cut", async (t) => {
+	let preflight = "";
+	const { root, manager, session, notifications, coordination, released, reasons, unusedReplies } = await handoffSession(t, {
+		agentReplies: [
+			() => fauxAssistantMessage(fauxToolCall("write", { path: preflight, content: "x".repeat(28_000) }), { stopReason: "toolUse" }),
+			fauxAssistantMessage("Next task done."),
+		],
+		reserveTokens: 3_000,
+		configure: (pi) => {
+			// The cancelled threshold request makes the extension cut the run. The request the cut makes is the one that loses `write`.
+			pi.on("session_compact_failed", (event) => { if (event.reason === "manual") pi.setActiveTools(["read"]); });
+		},
+	});
+	preflight = join(root, "preflight.txt");
+
+	await session.prompt("Original task");
+	await within(released, "the handoff to end");
+
+	assert.deepEqual(session.getActiveToolNames(), ["read"], "write must be the tool that was lost");
+	assert.deepEqual(coordination, ["hold", "release"]);
+	assert.equal(unusedReplies(), 1, "the cut run must not resume and no handoff turn must run");
+	assert.deepEqual(reasons, ["threshold", "manual", "manual"], "Pi's cancelled threshold, the cut's request, then Pi's own");
 	assertCompactedByPi(manager, notifications);
 	await assertNoOperationLeft(session, manager, notifications);
 });
@@ -444,6 +468,7 @@ test("a handoff completes when write becomes inactive after the document is writ
 	await assert.rejects(session.compact(), /Compaction cancelled/);
 	await within(continuation, "the continuation prompt");
 	await within(released, "the handoff to end");
+	await session.waitForIdle();
 
 	assert.deepEqual(session.getActiveToolNames(), ["read"], "write must be the tool that was lost");
 	assert.deepEqual(coordination, ["hold", "release"]);
@@ -467,13 +492,8 @@ test("Powerline blocks held input when the fallback compaction fails", async (t)
 	const handoffStarted = new Promise<void>((resolve) => { resolveHandoffStarted = resolve; });
 	const pendingHandoff = new Promise<ReturnType<typeof fauxAssistantMessage>>((resolve) => { resolveHandoff = resolve; });
 	const deliveredPrompts: string[] = [];
-	const errors: string[] = [];
-	const originalError = console.error;
-	console.error = (message: unknown) => { errors.push(String(message)); };
-	t.after(() => { console.error = originalError; });
 
-	const { root, manager, session, released, coordination } = await handoffSession(t, {
-		mode: "print",
+	const { root, manager, session, notifications, released, coordination } = await handoffSession(t, {
 		extensions: [powerlineExtension],
 		summaryError: "summary provider down",
 		agentReplies: [
@@ -496,7 +516,7 @@ test("Powerline blocks held input when the fallback compaction fails", async (t)
 
 	await assert.rejects(session.compact(), /Compaction cancelled/);
 	await within(handoffStarted, "the handoff turn");
-	await session.prompt("FIFO ONE", { source: "rpc" });
+	await session.prompt("FIFO ONE");
 	assert.ok(resolveHandoff);
 	resolveHandoff(fauxAssistantMessage("I cannot write the handoff document without a write tool."));
 	await within(released, "the handoff to end");
@@ -507,7 +527,7 @@ test("Powerline blocks held input when the fallback compaction fails", async (t)
 	assert.deepEqual(coordination, ["hold", "acknowledged", "failure"]);
 	assert.deepEqual(deliveredPrompts, []);
 	assert.deepEqual(compactionEntries(manager), []);
-	assert.equal(errors.filter((message) => message.includes("Pi's built-in compaction failed: Summarization failed: summary provider down")).length, 1);
+	assert.equal(notifications.filter((message) => message.includes("Pi's built-in compaction failed: Summarization failed: summary provider down")).length, 1);
 });
 
 // Powerline holds input for the whole orchestration. A fallback must hand the held prompts back after Pi compacts.
@@ -527,13 +547,8 @@ test("Powerline delivers held input after the fallback compaction when write bec
 		if (last) resolveFifoDelivered?.();
 		return fauxAssistantMessage(reply);
 	};
-	const errors: string[] = [];
-	const originalError = console.error;
-	console.error = (message: unknown) => { errors.push(String(message)); };
-	t.after(() => { console.error = originalError; });
 
 	const harness = await handoffSession(t, {
-		mode: "print",
 		extensions: [powerlineExtension],
 		agentReplies: [
 			() => {
@@ -549,14 +564,14 @@ test("Powerline delivers held input after the fallback compaction when write bec
 			});
 		},
 	});
-	const { session, released, coordination } = harness;
+	const { session, notifications, released, coordination } = harness;
 	manager = harness.manager;
 	manager.appendMessage({ role: "user", content: "Latest request", timestamp: Date.now() });
 
 	await assert.rejects(session.compact(), /Compaction cancelled/);
 	await within(handoffStarted, "the handoff turn");
-	await session.prompt("FIFO ONE", { source: "rpc" });
-	await session.prompt("FIFO TWO", { source: "rpc" });
+	await session.prompt("FIFO ONE");
+	await session.prompt("FIFO TWO");
 	assert.deepEqual(deliveredPrompts, [], "Powerline must hold the prompts while the handoff turn runs");
 
 	assert.ok(resolveHandoff);
@@ -569,5 +584,6 @@ test("Powerline delivers held input after the fallback compaction when write bec
 	assert.deepEqual(deliveredPrompts, ["FIFO ONE", "FIFO TWO"]);
 	assert.deepEqual(compactionsWhenDelivered, [1, 1], "the held prompts arrive after Pi's compaction");
 	assert.deepEqual(coordination, ["hold", "acknowledged", "release"]);
-	assertCompactedByPi(manager, errors);
+	// Powerline reports what it queues and sends. The handoff reports nothing.
+	assertCompactedByPi(manager, notifications.filter((message) => !/^(?:Queued for after compaction|Sent queued item) /.test(message)));
 });

@@ -534,7 +534,7 @@ test("handoff compaction leaves compaction to Pi when the write tool is inactive
 	assert.deepEqual(await input({ source: "interactive", text: "Keep working." } as never, ctx as never), { action: "continue" });
 });
 
-test("a failed automatic attempt does not block Pi's compaction once the write tool is inactive", async () => {
+test("a failed automatic attempt leaves Pi's compaction to Pi whether or not the write tool is active", async () => {
 	const handlers = new Map<string, (event: never, ctx: never) => unknown>();
 	const messages: string[] = [];
 	let activeTools = ["write"];
@@ -544,7 +544,7 @@ test("a failed automatic attempt does not block Pi's compaction once the write t
 		sendUserMessage(message: string) { messages.push(message); },
 		appendEntry() {},
 	} as unknown as ExtensionAPI;
-	const ctx = { isIdle: () => true, hasUI: true, ui: { notify() {} } };
+	const ctx = { isIdle: () => true, hasPendingMessages: () => false, hasUI: true, ui: { notify() {} } };
 
 	handoffCompaction(pi);
 	const beforeCompact = handlers.get("session_before_compact");
@@ -558,14 +558,14 @@ test("a failed automatic attempt does not block Pi's compaction once the write t
 	await compactFailed({ reason: "threshold", aborted: true } as never, ctx as never);
 	await settled({} as never, ctx as never);
 	assert.equal(messages.length, 1);
-	assert.deepEqual(await beforeCompact({ reason: "overflow", branchEntries: [] } as never, ctx as never), { cancel: true });
+	assert.equal(await beforeCompact({ reason: "overflow", branchEntries: [] } as never, ctx as never), undefined);
 
 	activeTools = ["read"];
 	assert.equal(await beforeCompact({ reason: "threshold", branchEntries: [] } as never, ctx as never), undefined);
 	assert.equal(await beforeCompact({ reason: "overflow", branchEntries: [] } as never, ctx as never), undefined);
 
 	activeTools = ["write"];
-	assert.deepEqual(await beforeCompact({ reason: "threshold", branchEntries: [] } as never, ctx as never), { cancel: true });
+	assert.equal(await beforeCompact({ reason: "threshold", branchEntries: [] } as never, ctx as never), undefined);
 	await compactFailed({ reason: "threshold", aborted: true } as never, ctx as never);
 	assert.equal(messages.length, 1, "the failed attempt must still suppress a retry");
 });
@@ -593,6 +593,7 @@ function handoffSession(options: { idle?: boolean; compactThrows?: boolean } = {
 	} as unknown as ExtensionAPI;
 	const ctx = {
 		isIdle: () => state.idle,
+		hasPendingMessages: () => false,
 		hasUI: true,
 		ui: { notify(message: string, type?: string) { state.notifications.push({ message, type }); } },
 		compact(compaction: Compaction) {
@@ -615,6 +616,7 @@ function handoffSession(options: { idle?: boolean; compactThrows?: boolean } = {
 		toolResult: hook("tool_result"),
 		agentEnd: hook("agent_end"),
 		beforeAgentStart: hook("before_agent_start"),
+		agentStart: hook("agent_start"),
 		settled: hook("agent_settled"),
 		input: hook("input"),
 		handoffPath: () => state.messages[0]?.match(/^.*\n\n## Handoff path\n\n(.+)$/m)?.[1],
@@ -654,7 +656,8 @@ test("handoff compaction falls back to Pi's built-in compaction when the write t
 	assert.equal(await beforeCompact({ reason: "manual", branchEntries: [] }), undefined, "no operation is left behind");
 });
 
-// A native threshold or overflow request arrives mid-run. Compacting before the run settles would abort it.
+// A native threshold or overflow request arrives while Pi is busy and the extension has no run to cut, so the handoff waits for Pi to settle.
+// Compacting before then would abort the run. The write-loss integration tests cover the threshold that cuts a live run.
 for (const [label, lostBeforeCancellation] of [["before the cancellation is confirmed", true], ["while the run waits to settle", false]] as const) {
 	test(`handoff compaction waits for the original run to settle when the write tool becomes inactive ${label}`, async () => {
 		const { state, beforeCompact, compactFailed, compactionStarted, settled } = handoffSession({ idle: false });
@@ -738,7 +741,7 @@ test("an aborted handoff turn still fails when the write tool is inactive", asyn
 });
 
 test("handoff compaction completes when the write tool becomes inactive after the document is written", async (t) => {
-	const { state, beforeCompact, compactFailed, compactionStarted, toolResult, beforeAgentStart, settled, input, handoffPath } = handoffSession();
+	const { state, beforeCompact, compactFailed, compactionStarted, toolResult, beforeAgentStart, agentStart, settled, input, handoffPath } = handoffSession();
 	t.after(() => { const path = handoffPath(); if (path) rmSync(path, { force: true }); });
 
 	await beforeCompact({ reason: "manual", branchEntries: [] });
@@ -764,6 +767,7 @@ test("handoff compaction completes when the write tool becomes inactive after th
 	state.compactions[0]?.onComplete?.();
 	assert.equal(state.messages.at(-1), `Read and follow ${path}`);
 	await beforeAgentStart({ prompt: `Read and follow ${path}` });
+	await agentStart();
 	await settled();
 
 	assertReleased(state);
@@ -850,9 +854,10 @@ test("handoff compaction writes failures to stderr without a UI", async (t) => {
 		sendUserMessage() { assert.fail("must not start a handoff turn when the session shuts down first"); },
 		appendEntry() {},
 	} as unknown as ExtensionAPI;
+	// Only a TUI session hands off, and it has a UI. The fallback keeps a failure visible if that ever changes.
 	const ctx = {
+		mode: "tui",
 		hasUI: false,
-		mode: "json",
 		ui: { notify() { assert.fail("must not notify without a UI"); } },
 	};
 
@@ -880,6 +885,7 @@ test("automatic threshold starts one handoff at 90 percent of the active context
 		appendEntry() {},
 	} as unknown as ExtensionAPI;
 	const ctx = {
+		hasPendingMessages: () => false,
 		model: { contextWindow: 200_000 },
 		getContextUsage: () => ({ tokens, contextWindow: 200_000, percent: (tokens / 200_000) * 100 }),
 		compact() { compactCalls++; },
@@ -910,6 +916,7 @@ function automaticSession(tools: string[]) {
 		appendEntry() { assert.fail("must not record a failure"); },
 	} as unknown as ExtensionAPI;
 	const ctx = {
+		hasPendingMessages: () => false,
 		isIdle: () => true,
 		model: { contextWindow: 200_000 },
 		getContextUsage: () => ({ tokens: 180_000, contextWindow: 200_000, percent: 90 }),
@@ -980,6 +987,7 @@ test("automatic handoff reports a compaction setup failure once", async () => {
 		appendEntry() {},
 	} as unknown as ExtensionAPI;
 	const ctx = {
+		hasPendingMessages: () => false,
 		model: { contextWindow: 200_000 },
 		getContextUsage: () => ({ tokens: 180_000, contextWindow: 200_000, percent: 90 }),
 		hasUI: true,
@@ -999,7 +1007,7 @@ test("automatic handoff reports a compaction setup failure once", async () => {
 
 	assert.equal(compactCalls, 1);
 	assert.deepEqual(notifications, [{
-		message: "Handoff compaction failed before context replacement: the automatic compaction could not be started. The conversation was not compacted.",
+		message: "Handoff compaction failed before context replacement: the automatic compaction could not be started. The conversation was not compacted. Automatic compaction is left to Pi until a handoff succeeds.",
 		type: "error",
 	}]);
 });
@@ -1008,15 +1016,16 @@ test("stale automatic compaction errors do not fail a later attempt", async () =
 	const handlers = new Map<string, (event: never, ctx: never) => unknown>();
 	const notifications: Array<{ message: string; type?: string }> = [];
 	const onErrors: Array<(error: Error) => void> = [];
-	let tokens = 180_000;
+	let activeTools = ["write"];
 	const pi = {
 		on(event: string, handler: (event: never, ctx: never) => unknown) { handlers.set(event, handler); },
-		getActiveTools: () => ["write"],
+		getActiveTools: () => activeTools,
 		appendEntry() {},
 	} as unknown as ExtensionAPI;
 	const ctx = {
+		hasPendingMessages: () => false,
 		model: { contextWindow: 200_000 },
-		getContextUsage: () => ({ tokens, contextWindow: 200_000, percent: (tokens / 200_000) * 100 }),
+		getContextUsage: () => ({ tokens: 180_000, contextWindow: 200_000, percent: 90 }),
 		hasUI: true,
 		ui: { notify(message: string, type?: string) { notifications.push({ message, type }); } },
 		compact(options?: { onError?: (error: Error) => void }) {
@@ -1027,17 +1036,21 @@ test("stale automatic compaction errors do not fail a later attempt", async () =
 
 	handoffCompaction(pi);
 	const turnEnd = handlers.get("turn_end");
+	const beforeCompact = handlers.get("session_before_compact");
 	assert.ok(turnEnd);
+	assert.ok(beforeCompact);
 
 	await turnEnd({} as never, ctx as never);
-	onErrors[0]?.(new Error("first failure"));
-	tokens = 0;
-	await turnEnd({} as never, ctx as never);
-	tokens = 180_000;
+	// Pi compacts in place of the first attempt, so the next trigger starts a second one.
+	activeTools = ["read"];
+	assert.equal(await beforeCompact({ reason: "manual", branchEntries: [] } as never, ctx as never), undefined);
+	activeTools = ["write"];
 	await turnEnd({} as never, ctx as never);
 	onErrors[0]?.(new Error("stale first failure"));
 
 	assert.equal(onErrors.length, 2);
+	assert.deepEqual(notifications, []);
+	onErrors[1]?.(new Error("second failure"));
 	assert.equal(notifications.length, 1);
 });
 
@@ -1051,6 +1064,7 @@ test("automatic threshold uses 90 percent for small context windows", async () =
 		appendEntry() {},
 	} as unknown as ExtensionAPI;
 	const ctx = {
+		hasPendingMessages: () => false,
 		model: { contextWindow: 1_000 },
 		getContextUsage: () => ({ tokens, contextWindow: 1_000, percent: (tokens / 1_000) * 100 }),
 		compact() { compactCalls++; },
@@ -1085,6 +1099,7 @@ test("automatic handoff starts at 90 percent regardless of model", async () => {
 			appendEntry() {},
 		} as unknown as ExtensionAPI;
 		const ctx = {
+			hasPendingMessages: () => false,
 			model: { id, contextWindow },
 			getContextUsage: () => ({ tokens, contextWindow, percent: tokens / contextWindow * 100 }),
 			compact() { compactCalls++; },
@@ -1113,6 +1128,7 @@ for (const aborted of [false, true, undefined]) {
 		} as unknown as ExtensionAPI;
 		const notifications: string[] = [];
 		const ctx = {
+			hasPendingMessages: () => false,
 			isIdle: () => false,
 			hasUI: true,
 			ui: { notify(message: string) { notifications.push(message); } },
@@ -1148,6 +1164,7 @@ test("a model switch recalculates later automatic checks without restarting hand
 		appendEntry() {},
 	} as unknown as ExtensionAPI;
 	const ctx = {
+		hasPendingMessages: () => false,
 		get model() { return model; },
 		getContextUsage: () => ({ tokens: 100_000, contextWindow: model.contextWindow, percent: 50 }),
 		compact() { compactCalls++; },
@@ -1177,6 +1194,7 @@ test("automatic handoff follows the manual handoff workflow through continuation
 		appendEntry() {},
 	} as unknown as ExtensionAPI;
 	const ctx = {
+		hasPendingMessages: () => false,
 		isIdle: () => true,
 		model: { contextWindow: 200_000 },
 		getContextUsage: () => ({ tokens: 180_000, contextWindow: 200_000, percent: 90 }),
@@ -1231,6 +1249,7 @@ test("failed automatic handoff attempts are not retried by duplicate triggers", 
 		appendEntry() {},
 	} as unknown as ExtensionAPI;
 	const ctx = {
+		hasPendingMessages: () => false,
 		model: { contextWindow: 200_000 },
 		getContextUsage: () => ({ tokens: 180_000, contextWindow: 200_000, percent: 90 }),
 		compact() { compactCalls++; },
@@ -1252,9 +1271,9 @@ test("failed automatic handoff attempts are not retried by duplicate triggers", 
 	await turnEnd({} as never, ctx as never);
 	assert.equal(compactCalls, 1);
 
-	await beforeCompact({ reason: "threshold", branchEntries: [] } as never, ctx as never);
+	assert.equal(await beforeCompact({ reason: "threshold", branchEntries: [] } as never, ctx as never), undefined);
 	await compactFailed({ reason: "threshold", aborted: true } as never, ctx as never);
-	await beforeCompact({ reason: "overflow", branchEntries: [] } as never, ctx as never);
+	assert.equal(await beforeCompact({ reason: "overflow", branchEntries: [] } as never, ctx as never), undefined);
 	await compactFailed({ reason: "overflow", aborted: true } as never, ctx as never);
 	assert.equal(messages.length, 0);
 });
@@ -1269,6 +1288,7 @@ test("model switches do not reset an active automatic handoff attempt", async ()
 		appendEntry() {},
 	} as unknown as ExtensionAPI;
 	const ctx = {
+		hasPendingMessages: () => false,
 		get model() { return model; },
 		getContextUsage: () => ({ tokens: 180_000, contextWindow: model.contextWindow, percent: 90 }),
 		compact() { compactCalls++; },
@@ -1351,7 +1371,7 @@ test("provider overflow does not interrupt an existing handoff", async () => {
 	assert.deepEqual(notifications, []);
 });
 
-test("handoff holds Powerline until the continuation turn settles", async (t) => {
+test("handoff holds Powerline until the continuation run starts", async (t) => {
 	const handlers = new Map<string, (event: never, ctx: never) => unknown>();
 	const events: Array<{ channel: string; data: unknown }> = [];
 	const messages: string[] = [];
@@ -1376,11 +1396,13 @@ test("handoff holds Powerline until the continuation turn settles", async (t) =>
 	const compactFailed = handlers.get("session_compact_failed");
 	const toolResult = handlers.get("tool_result");
 	const beforeAgentStart = handlers.get("before_agent_start");
+	const agentStart = handlers.get("agent_start");
 	const settled = handlers.get("agent_settled");
 	assert.ok(beforeCompact);
 	assert.ok(compactFailed);
 	assert.ok(toolResult);
 	assert.ok(beforeAgentStart);
+	assert.ok(agentStart);
 	assert.ok(settled);
 
 	await beforeCompact({ reason: "manual", branchEntries: [] } as never, ctx as never);
@@ -1406,7 +1428,7 @@ test("handoff holds Powerline until the continuation turn settles", async (t) =>
 	assert.equal(events.length, 1);
 	await beforeAgentStart({ prompt: continuation } as never, ctx as never);
 	assert.equal(events.length, 1);
-	await settled({} as never, ctx as never);
+	await agentStart({} as never, ctx as never);
 	assert.deepEqual(events[1], {
 		channel: "pi-handoff-compaction:v1",
 		data: {
@@ -1416,52 +1438,38 @@ test("handoff holds Powerline until the continuation turn settles", async (t) =>
 			orchestrationId: holdOrchestrationId,
 		},
 	});
+	await settled({} as never, ctx as never);
+	assert.equal(events.length, 2, "the continuation's settlement releases nothing more");
 });
 
 test("handoff rejects ordinary input while allowing extension-generated prompts", async () => {
-	for (const [mode, source] of [
-		["tui", "interactive"],
-		["rpc", "rpc"],
-		["json", "rpc"],
-		["print", "interactive"],
-	] as const) {
-		const handlers = new Map<string, (event: never, ctx: never) => unknown>();
-		const notifications: Array<{ message: string; type?: string }> = [];
-		const errors: string[] = [];
-		const originalError = console.error;
-		console.error = (message: unknown) => { errors.push(String(message)); };
-		try {
-			const pi = {
-				on(event: string, handler: (event: never, ctx: never) => unknown) { handlers.set(event, handler); },
-				getActiveTools: () => ["write"],
-				appendEntry() {},
-			} as unknown as ExtensionAPI;
-			const ctx = {
-				mode,
-				hasUI: mode === "tui" || mode === "rpc",
-				ui: { notify(message: string, type?: string) { notifications.push({ message, type }); } },
-			};
+	const handlers = new Map<string, (event: never, ctx: never) => unknown>();
+	const notifications: Array<{ message: string; type?: string }> = [];
+	const pi = {
+		on(event: string, handler: (event: never, ctx: never) => unknown) { handlers.set(event, handler); },
+		getActiveTools: () => ["write"],
+		appendEntry() {},
+	} as unknown as ExtensionAPI;
+	const ctx = {
+		mode: "tui",
+		hasUI: true,
+		ui: { notify(message: string, type?: string) { notifications.push({ message, type }); } },
+	};
 
-			handoffCompaction(pi);
-			const beforeCompact = handlers.get("session_before_compact");
-			const input = handlers.get("input");
-			assert.ok(beforeCompact, mode);
-			assert.ok(input, mode);
-			await beforeCompact({ reason: "manual", branchEntries: [] } as never, ctx as never);
+	handoffCompaction(pi);
+	const beforeCompact = handlers.get("session_before_compact");
+	const input = handlers.get("input");
+	assert.ok(beforeCompact);
+	assert.ok(input);
+	await beforeCompact({ reason: "manual", branchEntries: [] } as never, ctx as never);
 
-			assert.deepEqual(await input({ source, text: "Do not interrupt the handoff." } as never, ctx as never), { action: "handled" }, mode);
-			assert.deepEqual(
-				await input({ source: "extension", text: "Read and follow /tmp/pi-handoff.md" } as never, ctx as never),
-				{ action: "continue" },
-				mode,
-			);
-			const message = "Handoff compaction is in progress. Wait for the continuation prompt to finish.";
-			if (ctx.hasUI) assert.deepEqual(notifications, [{ message, type: "error" }], mode);
-			else assert.deepEqual(errors, [message], mode);
-		} finally {
-			console.error = originalError;
-		}
-	}
+	assert.deepEqual(await input({ source: "interactive", text: "Do not interrupt the handoff." } as never, ctx as never), { action: "handled" });
+	assert.deepEqual(
+		await input({ source: "extension", text: "Read and follow /tmp/pi-handoff.md" } as never, ctx as never),
+		{ action: "continue" },
+	);
+	const message = "Handoff compaction is in progress. Wait for the continuation prompt to finish.";
+	assert.deepEqual(notifications, [{ message, type: "error" }]);
 });
 
 test("handoff reports a failed orchestration to Powerline", async () => {
