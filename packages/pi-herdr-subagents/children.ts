@@ -24,8 +24,12 @@ export interface Child extends ChildRef {
 	steerAt?: number;
 	/** Steering rounds so far. Each steer starts a new one. */
 	round: number;
-	/** Whether the parent has this round's result. */
+	/** Whether the parent has this round's latest reported reply. */
 	delivered: boolean;
+	/** When the final reply was written that this round's latest report or read carries. A reply written after it is another update of the round. */
+	repliedAt?: number;
+	/** How many later final replies of this round were reported or read after its first. Left out until there is one. */
+	updates?: number;
 	/** The notice sent for the child's current stop, until it works again. */
 	notice?: Notice;
 	/** What the host said when the child stopped working without a result yet. Not persisted. */
@@ -91,6 +95,8 @@ function parseChild(value: unknown): Child | undefined {
 		steerAt: typeof value.steerAt === "number" ? value.steerAt : undefined,
 		round,
 		delivered,
+		repliedAt: typeof value.repliedAt === "number" ? value.repliedAt : undefined,
+		updates: typeof value.updates === "number" ? value.updates : undefined,
 		notice: value.notice === "blocked" || value.notice === "error" ? value.notice : undefined,
 	};
 }

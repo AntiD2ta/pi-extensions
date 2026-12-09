@@ -230,6 +230,9 @@ export const sessionHeader: Entry = { type: "session", version: 3, id: "s1", tim
 
 export const message = (body: Entry): Entry => ({ type: "message", id: "m", parentId: null, timestamp: "2026-01-01T00:00:00.000Z", message: body });
 
+/** The entry, written `seconds` after the fixtures' common time. Replies are told apart by when they were written, so two replies of one session need two times. */
+export const written = (entry: Entry, seconds: number): Entry => ({ ...entry, timestamp: new Date(Date.parse("2026-01-01T00:00:00.000Z") + seconds * 1000).toISOString() });
+
 export const user = (text: string): Entry => message({ role: "user", content: [{ type: "text", text }] });
 
 export const assistant = (text: string | undefined, stopReason: string, extra: Entry = {}): Entry =>

@@ -26,7 +26,8 @@ interface Watch {
 	 * Run `decide` in the child's queue, after what is queued before it, with the child's session file read there and
 	 * not before: a steer or a stop that came first has changed what the file means. It does not run, and the answer is
 	 * "stale", when this watch was replaced or ended, the runtime shut down, or a steer started a new round meanwhile.
-	 * `finished` is whether the child's result is already out (queued, sent or read).
+	 * `finished` is whether the reply the file holds is already out (queued, sent or read). A final reply written after the one
+	 * that went out is not, and settles again.
 	 */
 	commit(decide: (verdict: Verdict, finished: boolean) => Next | Promise<Next>): Promise<Next | "stale">;
 	/** What the host said when it reported the child stopped, for a child with no result yet. */
@@ -35,7 +36,7 @@ interface Watch {
 	onNotice(notice: Notice, note: string | undefined, verdict: Verdict): void;
 	/** The child works again, which ends the episode. */
 	onWorking(): void;
-	/** The child has a result, or is lost to the host. Called with a complete or failed verdict. */
+	/** The child has a result, or a final reply after the one it had, or is lost to the host. Called with a complete or failed verdict. */
 	onSettled(verdict: Verdict): void;
 	/** The host says the child's program is over: it exited, or the host no longer has it. Called once like `onSettled`. */
 	onGone(verdict: Verdict): Promise<void>;
@@ -46,8 +47,9 @@ interface Watch {
  * after WAIT_SEC. A stop that settles nothing is not polled: the TUI waits for the child to work again, and the App
  * asks again after a growing pause. A child that is blocked or in error is reported once. One in error fails when
  * the host no longer shows it working after that. One that exited or is gone is over, and settles with its result,
- * or as failed when it has none. After a result, the watch goes on for the end of the child alone, and a host that
- * fails meanwhile is asked again after a growing pause, never given up on.
+ * or as failed when it has none. After a result, the watch goes on for the end of the child and for a final reply written
+ * after it, which settles again as an update. A host that fails meanwhile is asked again after a growing pause, never
+ * given up on.
  *
  * What the host says is asked outside the child's queue, so a steer or a stop never waits for a host wait. What it
  * means is decided inside it, in `commit`.

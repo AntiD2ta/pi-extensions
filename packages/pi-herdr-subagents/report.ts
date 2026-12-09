@@ -30,7 +30,7 @@ const NOTICE_BREAKS = 2;
 const NOT_IN_SESSION = "\nNote: this steer is not in the child's session, so the reply may not answer it.";
 
 /** A child, as a report names it. */
-type Subject = Pick<Child, "name" | "sessionDir" | "round">;
+type Subject = Pick<Child, "name" | "sessionDir" | "round" | "updates">;
 
 /** What one child adds to a message: its report, which is a result or a failure, or a notice that it needs attention. */
 export interface Item {
@@ -55,8 +55,8 @@ export const WHOLE: Budget = { bytes: DEFAULT_MAX_BYTES, breaks: DEFAULT_MAX_LIN
 /** The child's id: its session dir's name, which no other child has and no steer changes. */
 export const idOf = (child: Pick<Child, "sessionDir">) => basename(child.sessionDir);
 
-/** What a report calls a child: its name, and the id and round that tell it from any other child and any other round. */
-export const label = (child: Subject) => `${child.name} (id ${idOf(child)}, round ${child.round})`;
+/** What a report calls a child: its name, and the id and round that tell it from any other child and any other round, and the update number of a later reply of the round. */
+export const label = (child: Subject) => `${child.name} (id ${idOf(child)}, round ${child.round}${child.updates ? `, update ${child.updates}` : ""})`;
 
 /** Anything but a reply is shown on one line, cut to `max`. */
 export const flat = (text: string, max: number) => clip(text.replace(/\s+/g, " ").trim(), max);
