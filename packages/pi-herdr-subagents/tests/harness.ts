@@ -14,8 +14,8 @@ import { bounded, type FakeHosts, guardianPids, installFakeHosts, jsonl, restore
 /** What a report starts with: it says once that what follows is a child's output. */
 export const intro = REPORT_INTRO;
 
-/** What a report calls a child: its name, and the id and round that tell it from any other child and any other round. */
-export const labelOf = (child: Pick<Child, "name" | "sessionDir" | "round">) => `${child.name} (id ${basename(child.sessionDir)}, round ${child.round})`;
+/** What a report calls a child: its name, and the id and round that tell it from any other child and any other round, and the update of a later reply. */
+export const labelOf = (child: Pick<Child, "name" | "sessionDir" | "round" | "updates">) => `${child.name} (id ${basename(child.sessionDir)}, round ${child.round}${child.updates ? `, update ${child.updates}` : ""})`;
 
 /** A child's reply as a report shows it, in its fence. */
 export const fenced = (name: string, text: string) => `<subagent-output name="${name}">\n${text}\n</subagent-output>`;
