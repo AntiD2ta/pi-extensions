@@ -405,7 +405,7 @@ export function wideProfile(h: Pick<Harness, "agentDir">): string[] {
 	return tools;
 }
 
-/** From now until the test ends there is no node to start a guardian with: spawn gives no pid. */
+/** From now until the test ends there is no node to start a guardian with: Pi's node is gone, and the fake hosts' PATH has none. */
 export function withoutNode(t: TestContext, h: Pick<Harness, "tmp">) {
 	const real = process.execPath;
 	process.execPath = join(h.tmp, "node");
