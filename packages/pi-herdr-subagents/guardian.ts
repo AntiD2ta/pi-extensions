@@ -4,7 +4,7 @@
 // `node --experimental-strip-types guardian.ts <guard file> <poll ms> <guardian id> <give up ms>`.
 import { execFileSync, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -155,12 +155,13 @@ export function guardChild({ host, name, hostName, workspaceId, address, tabId, 
 		}
 		const id = randomBytes(6).toString("hex");
 		writeGuard(file, { ...guard, guardian: { id } });
-		const pid = spawnGuardian(file, id, timing);
+		const node = nodeBinary();
+		const pid = spawnGuardian(file, id, timing, node);
 		if (pid === undefined) {
 			// No guardian serves the file: it is put back as it was, so that nothing says one does.
 			if (held) writeGuard(file, held);
 			else rmSync(file, { force: true });
-			return "its guardian could not be started";
+			return `its guardian could not be started with ${node}`;
 		}
 		writeGuard(file, { ...guard, guardian: { id, pid, start: processStart(pid) } });
 	} catch (error) {
@@ -264,9 +265,9 @@ export async function guard(file: string, id: string, timing: Partial<GuardTimin
 	}
 }
 
-/** Pi may be a compiled binary, where execPath is not node. */
+/** Pi may be a compiled binary, where execPath is not node, or run from a node that an upgrade has since deleted. Either way the node on PATH runs the guardian. */
 export function nodeBinary(execPath: string = process.execPath): string {
-	return /^node(\.exe)?$/i.test(basename(execPath)) ? execPath : "node";
+	return /^node(\.exe)?$/i.test(basename(execPath)) && existsSync(execPath) ? execPath : "node";
 }
 
 /** Start the guardian the file names as a detached process that outlives this one. Returns its pid. */

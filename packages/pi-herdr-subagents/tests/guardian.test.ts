@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { type ChildProcess, execFileSync, spawn } from "node:child_process";
 import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { delimiter, dirname, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -529,15 +529,30 @@ test("a guardian that cannot be started is a problem, not a guarded child: nothi
 	const file = guardFile(appChild.hostName);
 	t.after(() => guardianPids(file).forEach(stop));
 	const real = process.execPath;
-	// A node that is not there: spawn gives no pid.
+	// A node that is not there, and none on PATH: spawn gives no pid.
 	process.execPath = join(tempDir(t), "node");
+	setEnv(t, { PATH: `/usr/bin${delimiter}/bin` });
 	t.after(() => {
 		process.execPath = real;
 	});
 
-	assert.match(guardChild(appChild, { guardMs: 60_000, giveUpMs: 60_000 }) ?? "", /guardian could not be started/);
+	assert.equal(guardChild(appChild, { guardMs: 60_000, giveUpMs: 60_000 }), "its guardian could not be started with node");
 
 	process.execPath = real;
+	assert.equal(guardChild(appChild, { guardMs: 60_000, giveUpMs: 60_000 }), undefined);
+	await until(() => guardianPids(file).length === 1);
+});
+
+test("a Pi whose node an upgrade removed still starts a guardian, with the node on PATH", async (t) => {
+	setEnv(t, { PI_CODING_AGENT_DIR: tempDir(t, "herdr-subagents-agent-"), PATH: `${dirname(process.execPath)}${delimiter}/usr/bin${delimiter}/bin` });
+	const file = guardFile(appChild.hostName);
+	t.after(() => guardianPids(file).forEach(stop));
+	const real = process.execPath;
+	process.execPath = join(tempDir(t), "Cellar", "node", "26.14.0", "bin", "node");
+	t.after(() => {
+		process.execPath = real;
+	});
+
 	assert.equal(guardChild(appChild, { guardMs: 60_000, giveUpMs: 60_000 }), undefined);
 	await until(() => guardianPids(file).length === 1);
 });
