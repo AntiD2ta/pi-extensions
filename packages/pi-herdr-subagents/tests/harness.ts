@@ -104,8 +104,11 @@ const hostEnv: Record<HostName, Record<string, string>> = {
 
 const allHostVariables = ["HC_TERMINAL_ID", "HERDR_ENV", "HERDR_PANE_ID", "HERDR_WORKSPACE_ID", "T3CODE_THREAD_ID"];
 
-/** Delays short enough for tests. A test that needs a wider batch window passes its own. */
-const testTiming: Timing = { batchMs: 400, cycleMs: 50, retryMs: 50, guardMs: 200, giveUpMs: GUARD_TIMING.giveUpMs };
+/**
+ * Delays short enough for tests. A test that needs a wider batch window passes its own. The look at the session file of a child whose result is
+ * out is off, so that a test in which the host says when a child stopped is not overtaken by it: the tests of that look pass a short one.
+ */
+const testTiming: Timing = { batchMs: 400, cycleMs: 50, retryMs: 50, fileMs: 60_000, guardMs: 200, giveUpMs: GUARD_TIMING.giveUpMs };
 
 const isWait = (call: string[]) => (call[0] === "hc" ? call[1] === "wait" : call[1] === "agent" && call[2] === "wait");
 const isProbe = (call: string[]) => (call[0] === "hc" ? call[1] === "get" : call[1] === "agent" && call[2] === "get");
@@ -250,12 +253,12 @@ export function harness(t: TestContext, host: HostName, options: { timing?: Part
 			const { message } = sent[index];
 			handlers.get("message_end")?.({ type: "message_end", message: { role: "custom", ...message, timestamp: Date.now() } }, ctx);
 		};
-		const land = (index = sent.length - 1) => {
+		const land = (index = sent.length - 1, told = true) => {
 			const { message } = sent[index];
 			if (landed.has(index)) return;
 			landed.add(index);
 			// Pi tells the extensions a message has ended, and writes it to the session just after.
-			endMessage(index);
+			if (told) endMessage(index);
 			append(target, { type: "custom_message", id: `message-${target.entries.length}`, customType: message.customType, content: message.content, display: message.display, details: message.details });
 		};
 		const pi = {
@@ -267,7 +270,8 @@ export function harness(t: TestContext, host: HostName, options: { timing?: Part
 			},
 			sendMessage(message: Sent["message"], sendOptions: Sent["options"]) {
 				sent.push({ message, options: sendOptions });
-				if (!state.hold) land();
+				// Pi appends a message that starts no turn at once, and tells no extension that it ended: only a message that goes through its agent loop does.
+				if (!state.hold) land(undefined, sendOptions?.triggerTurn === true);
 			},
 			appendEntry(customType: string, data: unknown) {
 				// Like Pi's session manager, keep the object itself: a later change to it shows in the entry.

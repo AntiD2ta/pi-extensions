@@ -1,3 +1,4 @@
+import { statSync } from "node:fs";
 import { setTimeout as sleep } from "node:timers/promises";
 
 import { failedWith, type Verdict } from "./acceptance.ts";
@@ -19,6 +20,8 @@ interface Watch {
 	ops: HostOps;
 	/** The shortest time between two host waits, and the first pause when a stopped child is asked about again. */
 	cycleMs: number;
+	/** The time between two looks at the session file of a child whose result is out, for a change. */
+	fileMs: number;
 	signal: AbortSignal;
 	/** The notice already sent for the child's current stop, so a reload does not send it again. */
 	notice: Notice | undefined;
@@ -42,14 +45,47 @@ interface Watch {
 	onGone(verdict: Verdict): Promise<void>;
 }
 
+/** The file's modification time and size, which a write changes whatever the clock's step, or undefined when it cannot be read. */
+function stamp(file: string): string | undefined {
+	try {
+		const { mtimeMs, size } = statSync(file);
+		return `${mtimeMs}:${size}`;
+	} catch {
+		return undefined;
+	}
+}
+
+/**
+ * Look at a session file for a change every `fileMs`, with a stat and no host call. A change is a reason to judge the child again, as
+ * a look at the host is, so that a final reply written after the result is out settles within seconds, whatever the host is doing.
+ * What is seen is taken before the file is read, so a write in between shows at the next look. The first look judges once, because
+ * nothing says what was written since the child was last judged.
+ */
+async function watchFile(watch: Watch, file: string): Promise<void> {
+	let seen: string | undefined;
+	while (!watch.signal.aborted) {
+		await sleep(watch.fileMs, undefined, { signal: watch.signal }).catch(() => {});
+		const now = stamp(file);
+		if (now === undefined || now === seen) continue;
+		seen = now;
+		const next = await watch.commit((verdict, finished) => {
+			// Only a final reply that is not out yet is news. A failure after the result is not reported, and a child at work has no reply yet.
+			if (!finished && verdict.status === "complete") watch.onSettled(verdict);
+			return "gap";
+		});
+		if (next === "stale") return;
+	}
+}
+
 /**
  * Watch one child without ever holding a tool call open. The host wait returns when the child stops working or
  * after WAIT_SEC. A stop that settles nothing is not polled: the TUI waits for the child to work again, and the App
  * asks again after a growing pause. A child that is blocked or in error is reported once. One in error fails when
  * the host no longer shows it working after that. One that exited or is gone is over, and settles with its result,
  * or as failed when it has none. After a result, the watch goes on for the end of the child and for a final reply written
- * after it, which settles again as an update. A host that fails meanwhile is asked again after a growing pause, never
- * given up on.
+ * after it, which settles again as an update. That reply is also looked for in the session file by itself, so that it settles
+ * within `fileMs` of being written whatever the host is doing. A host that fails meanwhile is asked again after a growing
+ * pause, never given up on.
  *
  * What the host says is asked outside the child's queue, so a steer or a stop never waits for a host wait. What it
  * means is decided inside it, in `commit`.
@@ -66,6 +102,13 @@ export async function watchChild(watch: Watch): Promise<void> {
 	 */
 	let forWork = notice === "error" && watch.ops.canWaitForWork;
 	const pause = (ms: number) => sleep(Math.max(0, ms), undefined, { signal: watch.signal }).catch(() => {});
+	/** Once the result is out, its session file is looked at for a later final reply too, until this watch ends. */
+	let following = false;
+	const follow = (file: string | undefined) => {
+		if (following || file === undefined) return;
+		following = true;
+		void watchFile(watch, file);
+	};
 
 	while (!watch.signal.aborted) {
 		const startedAt = Date.now();
@@ -94,6 +137,7 @@ export async function watchChild(watch: Watch): Promise<void> {
 
 		const next = await watch.commit(async (verdict, finishedAlready) => {
 			let finished = finishedAlready;
+			if (finished) follow(verdict.sessionFile);
 			if (working) {
 				if (notice) {
 					notice = undefined;
@@ -123,6 +167,7 @@ export async function watchChild(watch: Watch): Promise<void> {
 			if (!finished && verdict.status !== "pending" && !retrying) {
 				watch.onSettled(verdict);
 				finished = true;
+				follow(verdict.sessionFile);
 			}
 
 			if (hostWait.error) {
