@@ -25,6 +25,14 @@ test("the description says children are visible and steerable, and that results 
 	assert.ok(description.length < 1500, `description is ${description.length} characters`);
 });
 
+test("the description tells that a reply that starts with WAITING: does not wake the parent, and how to have a child use it", (t) => {
+	const description = harness(t, "app").tool?.description ?? "";
+	assert.match(description, /WAITING:/);
+	assert.match(description, /FINAL:/);
+	assert.match(description, /without waking you/);
+	assert.match(description, /update N/, "and the earlier text about updates is still there");
+});
+
 test("the actions are start, result, steer, stop and list, with no wait or timeout", (t) => {
 	const parameters = harness(t, "tui").tool?.parameters as { properties: { action: { enum: string[] } } } | undefined;
 	assert.deepEqual(parameters?.properties.action.enum, ["start", "result", "steer", "stop", "list"]);

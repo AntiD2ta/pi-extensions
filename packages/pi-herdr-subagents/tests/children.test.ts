@@ -38,6 +38,12 @@ test("the host name, the owning session and the time of the last steer come back
 	assert.deepEqual([restored.hostName, restored.session, restored.steerAt], ["a-1a2b3c", "s1", 1234]);
 });
 
+test("the reply a round's report carries, and how many updates of it were reported, come back, and a record with neither is still one", () => {
+	const [updated, plain] = restoreChildren([entry("report", child({ name: "a", repliedAt: 1234, updates: 2 })), entry("start", child({ name: "b" }))]);
+	assert.deepEqual([updated.repliedAt, updated.updates], [1234, 2]);
+	assert.deepEqual([plain.repliedAt, plain.updates], [undefined, undefined]);
+});
+
 // Records written before the current fields existed are not migrated, because nothing shipped with them.
 const legacy: Array<[string, Record<string, unknown>]> = [
 	["a host name", { hostName: undefined }],
