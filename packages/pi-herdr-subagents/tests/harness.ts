@@ -9,7 +9,7 @@ import { GUARD_TIMING } from "../guardian.ts";
 import extension, { type Delivered, type Details, type Timing } from "../index.ts";
 import { REPORT_INTRO } from "../report.ts";
 import { errorMessage } from "../util.ts";
-import { bounded, type FakeHosts, guardianPids, installFakeHosts, jsonl, restored, setEnv, tempDir, touch, until, useProfiles, WAIT_MS } from "./support.ts";
+import { bounded, type FakeHosts, guardianPids, installFakeHosts, jsonl, restored, setEnv, tempDir, touch, until, useFakeNode, useProfiles, WAIT_MS } from "./support.ts";
 
 /** What a report starts with: it says once that what follows is a child's output. */
 export const intro = REPORT_INTRO;
@@ -405,13 +405,17 @@ export function wideProfile(h: Pick<Harness, "agentDir">): string[] {
 	return tools;
 }
 
-/** From now until the test ends there is no node to start a guardian with: Pi's node is gone, and the fake hosts' PATH has none. */
+/**
+ * From now until the test ends no node can run a guardian: Pi's node is gone, and the node on PATH, in front of any real one, ends with
+ * status 9, as one that has no `--experimental-strip-types` does.
+ */
 export function withoutNode(t: TestContext, h: Pick<Harness, "tmp">) {
 	const real = process.execPath;
 	process.execPath = join(h.tmp, "node");
 	t.after(() => {
 		process.execPath = real;
 	});
+	useFakeNode(t, "exit 9");
 }
 
 export const startParams = {

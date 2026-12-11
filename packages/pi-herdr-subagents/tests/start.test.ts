@@ -432,7 +432,7 @@ for (const host of ["app", "tui"] as const) {
 			(failure: Error) => failure.message,
 		);
 
-		assert.match(error, /cannot guard "review" \(review-[0-9a-f]{16}\): its guardian could not be started with node\. Rolling back left something behind, and no guardian could be started to remove it \(its guardian could not be started with node\): .*server busy/);
+		assert.match(error, /cannot guard "review" \(review-[0-9a-f]{16}\): its guardian could not be started with node \(exit 9\)\. Rolling back left something behind, and no guardian could be started to remove it \(its guardian could not be started with node \(exit 9\)\): .*server busy/);
 		const commands = host === "app" ? "hc kill t-review, then hc rm t-review" : `herdr agent send-keys ${hostNameOf(h.calls())} ctrl+d, then herdr tab close w1:t-review`;
 		assert.ok(error.endsWith(`Remove it by hand: ${commands}`), error);
 		assert.doesNotMatch(error, /keeps trying/, "no guardian is promised");
@@ -450,7 +450,7 @@ test("TUI: an outlive child whose failed start could not be rolled back, when no
 		(failure: Error) => failure.message,
 	);
 
-	assert.match(error, /herdr agent start failed: .*agent_not_ready.*\. Rolling back left something behind, and no guardian could be started to remove it \(its guardian could not be started with node\): herdr tab close failed: server busy\. Remove it by hand: /);
+	assert.match(error, /herdr agent start failed: .*agent_not_ready.*\. Rolling back left something behind, and no guardian could be started to remove it \(its guardian could not be started with node \(exit 9\)\): herdr tab close failed: server busy\. Remove it by hand: /);
 	assert.ok(error.endsWith(`herdr agent send-keys ${hostNameOf(h.calls())} ctrl+d, then herdr tab close w1:t-review`), error);
 	assert.doesNotMatch(error, /keeps trying/, "no guardian is promised");
 });

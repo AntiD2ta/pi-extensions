@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
+import { symlinkSync } from "node:fs";
+import { delimiter, join } from "node:path";
 import test from "node:test";
 
-import { childOf, type Harness, harness, quitAll, type Runtime, startParams } from "./harness.ts";
-import { installFakeHosts } from "./support.ts";
+import { childOf, type Harness, harness, quitAll, type Runtime, startParams, withoutNode } from "./harness.ts";
+import { installFakeHosts, setEnv, tempDir } from "./support.ts";
 
 test("a second harness in one test is refused: it would quit after the first one's environment is restored", (t) => {
 	harness(t, "app");
@@ -28,6 +30,20 @@ test("a harness runs no host command once its environment is restored", async (t
 	await assert.rejects(late.start(), /environment was restored/);
 	await assert.rejects(late.shutdown("quit"), /environment was restored/);
 	assert.deepEqual(real.calls(), []);
+});
+
+test("a harness without a node starts no guardian, whichever node the machine has on PATH", async (t) => {
+	const h = harness(t, "app");
+	// A machine that has a node in /usr/bin: a link to the node that runs this test stands for it, behind the fake hosts.
+	const bin = tempDir(t, "herdr-subagents-bin-");
+	symlinkSync(process.execPath, join(bin, "node"));
+	setEnv(t, { PATH: `${process.env.PATH}${delimiter}${bin}` });
+	withoutNode(t, h);
+
+	await assert.rejects(h.call(startParams), /cannot guard "review" \(review-[0-9a-f]{16}\): its guardian could not be started/);
+
+	assert.deepEqual(h.calls(), [], "the host was asked nothing, so nothing was made");
+	assert.deepEqual(h.guardians(), []);
 });
 
 /** Stands for a runtime: its quit is held until `letGo`, when `held`, and `quit` lists the runtimes that were asked to quit, in order. */

@@ -2,7 +2,8 @@
 // writes a guard file for each child that must not outlive Pi, before the host makes anything for it, and spawns this
 // file detached, one process per child:
 // `node --experimental-strip-types guardian.ts <guard file> <poll ms> <guardian id> <give up ms>`.
-import { execFileSync, spawn } from "node:child_process";
+// With `--probe` in place of the guard file it only loads and ends: how a node is tried before a guardian is started with it.
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
@@ -153,9 +154,12 @@ export function guardChild({ host, name, hostName, workspaceId, address, tabId, 
 			writeGuard(file, { ...guard, guardian: held.guardian });
 			return undefined;
 		}
+		const node = nodeBinary();
+		// A node that cannot run the guardian is found out before the guard is written, so there is nothing to put back.
+		const cause = nodeProblem(node);
+		if (cause) return `its guardian could not be started with ${node} (${cause})`;
 		const id = randomBytes(6).toString("hex");
 		writeGuard(file, { ...guard, guardian: { id } });
-		const node = nodeBinary();
 		const pid = spawnGuardian(file, id, timing, node);
 		if (pid === undefined) {
 			// No guardian serves the file: it is put back as it was, so that nothing says one does.
@@ -270,9 +274,26 @@ export function nodeBinary(execPath: string = process.execPath): string {
 	return /^node(\.exe)?$/i.test(basename(execPath)) && existsSync(execPath) ? execPath : "node";
 }
 
+/** Started with this in place of the guard file, the script loads and ends at once. */
+const PROBE = "--probe";
+
+/** How a node is asked to run this file. */
+const guardianArgs = (...args: string[]) => ["--experimental-strip-types", fileURLToPath(import.meta.url), ...args];
+
+/**
+ * Why this node cannot run the guardian, or undefined when it can. A pid only says that the node was found: one that does not know the
+ * flag, or cannot load this file, gets a pid and then ends, and the child would run with no guardian. So the node loads this file first.
+ * That blocks for a node's start, about 0.1 s, at every start: an upgrade can remove a node that worked, so the answer is not kept.
+ */
+function nodeProblem(node: string): string | undefined {
+	const probe = spawnSync(node, guardianArgs(PROBE), { stdio: "ignore", timeout: 5000 });
+	if (probe.status === 0) return undefined;
+	return (probe.error as NodeJS.ErrnoException | undefined)?.code ?? probe.signal ?? `exit ${probe.status}`;
+}
+
 /** Start the guardian the file names as a detached process that outlives this one. Returns its pid. */
 export function spawnGuardian(file: string, id: string, timing: GuardTiming, node: string = nodeBinary()): number | undefined {
-	const guardian = spawn(node, ["--experimental-strip-types", fileURLToPath(import.meta.url), file, String(timing.guardMs), id, String(timing.giveUpMs)], { detached: true, stdio: "ignore" });
+	const guardian = spawn(node, guardianArgs(file, String(timing.guardMs), id, String(timing.giveUpMs)), { detached: true, stdio: "ignore" });
 	guardian.on("error", () => {});
 	guardian.unref();
 	return guardian.pid;
@@ -289,5 +310,5 @@ function isEntryPoint(): boolean {
 
 if (isEntryPoint()) {
 	const [file, guardMs, id, giveUpMs] = process.argv.slice(2);
-	void guard(file, id, { guardMs: Number(guardMs) || GUARD_TIMING.guardMs, giveUpMs: Number(giveUpMs) || GUARD_TIMING.giveUpMs });
+	if (file !== PROBE) void guard(file, id, { guardMs: Number(guardMs) || GUARD_TIMING.guardMs, giveUpMs: Number(giveUpMs) || GUARD_TIMING.giveUpMs });
 }
