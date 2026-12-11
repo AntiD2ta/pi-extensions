@@ -34,13 +34,13 @@ test("a harness runs no host command once its environment is restored", async (t
 
 test("a harness without a node starts no guardian, whichever node the machine has on PATH", async (t) => {
 	const h = harness(t, "app");
-	// A machine that has a node in /usr/bin: a link to the node that runs this test stands for it, behind the fake hosts.
+	// A machine with a working node on PATH: a link to the node that runs this test stands for it, first on PATH, so only the fake node can stop it.
 	const bin = tempDir(t, "herdr-subagents-bin-");
 	symlinkSync(process.execPath, join(bin, "node"));
-	setEnv(t, { PATH: `${process.env.PATH}${delimiter}${bin}` });
+	setEnv(t, { PATH: `${bin}${delimiter}${process.env.PATH}` });
 	withoutNode(t, h);
 
-	await assert.rejects(h.call(startParams), /cannot guard "review" \(review-[0-9a-f]{16}\): its guardian could not be started/);
+	await assert.rejects(h.call(startParams), /cannot guard "review" \(review-[0-9a-f]{16}\): its guardian could not be started with node \(exit 9\)/);
 
 	assert.deepEqual(h.calls(), [], "the host was asked nothing, so nothing was made");
 	assert.deepEqual(h.guardians(), []);
