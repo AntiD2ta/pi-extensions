@@ -284,9 +284,10 @@ const guardianArgs = (...args: string[]) => ["--experimental-strip-types", fileU
  * Why this node cannot run the guardian, or undefined when it can. A pid only says that the node was found: one that does not know the
  * flag, or cannot load this file, gets a pid and then ends, and the child would run with no guardian. So the node loads this file first.
  * That blocks for a node's start, about 0.1 s, at every start: an upgrade can remove a node that worked, so the answer is not kept.
+ * A node that hangs is killed with SIGKILL at the timeout, which a shim cannot ignore, so Pi waits 5 s at most.
  */
 function nodeProblem(node: string): string | undefined {
-	const probe = spawnSync(node, guardianArgs(PROBE), { stdio: "ignore", timeout: 5000 });
+	const probe = spawnSync(node, guardianArgs(PROBE), { stdio: "ignore", timeout: 5000, killSignal: "SIGKILL" });
 	if (probe.status === 0) return undefined;
 	return (probe.error as NodeJS.ErrnoException | undefined)?.code ?? probe.signal ?? `exit ${probe.status}`;
 }
