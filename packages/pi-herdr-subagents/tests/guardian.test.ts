@@ -1,13 +1,13 @@
 import assert from "node:assert/strict";
-import { type ChildProcess, execFileSync, spawn } from "node:child_process";
-import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { type ChildProcess, execFileSync, spawn, spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { delimiter, dirname, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { chargeOf, type Guard, type GuardTiming, guard, guardChild, guardFile, processStart, readGuard, releaseGuard, releaseStranded, writeGuard } from "../guardian.ts";
-import { anotherPi, bounded, fakeParent, goneParent, guardianPids, installFakeHosts, setEnv, tempDir, until, useFakePs, zombie } from "./support.ts";
+import { anotherPi, bounded, fakeParent, goneParent, guardianPids, installFakeHosts, setEnv, tempDir, until, useFakeNode, useFakePs, WAIT_MS, zombie } from "./support.ts";
 
 const appChild = { host: "app", name: "review", hostName: "review-1a2b3c", address: "t-review" } as const;
 const tuiChild = { host: "tui", name: "fix", hostName: "fix-4d5e6f", tabId: "w1:t-fix", paneId: "w1:p-fix" } as const;
@@ -44,6 +44,15 @@ const running = (pid: number) => {
 const run = (file: string, guardMs: number, timing: Partial<GuardTiming> = {}) => guard(file, ID, { guardMs, ...timing });
 
 const exitOf = (proc: ChildProcess) => new Promise<number | null>((resolve) => proc.once("exit", (code) => resolve(code)));
+
+/** For the rest of the test Pi runs from the node at `path`, which is not there unless the test made one: Pi's node after an upgrade removed it. */
+function pisNodeAt(t: TestContext, path: string) {
+	const real = process.execPath;
+	process.execPath = path;
+	t.after(() => {
+		process.execPath = real;
+	});
+}
 
 test("when the parent is gone the guardian cleans up its child, then removes its file", async (t) => {
 	const hosts = installFakeHosts(t);
@@ -116,6 +125,16 @@ test("the script polls on its own: a killed parent gets its child cleaned within
 	assert.equal(await bounded(exited), 0);
 	assert.deepEqual(hosts.calls(), [["hc", "kill", "t-review"], ["hc", "rm", "t-review"]]);
 	assert.equal(existsSync(file), false);
+});
+
+test("the script started with --probe loads and ends at once with status 0: it guards nothing", (t) => {
+	const hosts = installFakeHosts(t);
+	const script = fileURLToPath(new URL("../guardian.ts", import.meta.url));
+
+	const probe = spawnSync(process.execPath, ["--experimental-strip-types", script, "--probe"], { stdio: "ignore", timeout: WAIT_MS });
+
+	assert.equal(probe.status, 0);
+	assert.deepEqual(hosts.calls(), []);
 });
 
 test("a child that cannot be removed is tried again, however many times it takes, and the file stays until it is gone", async (t) => {
@@ -528,19 +547,113 @@ test("a guardian that cannot be started is a problem, not a guarded child: nothi
 	setEnv(t, { PI_CODING_AGENT_DIR: tempDir(t, "herdr-subagents-agent-") });
 	const file = guardFile(appChild.hostName);
 	t.after(() => guardianPids(file).forEach(stop));
+	// Pi's node is gone, and the node on PATH, in front of any real one, ends with status 9, as one that has no `--experimental-strip-types` does: it gets a pid, and cannot run the guardian.
+	useFakeNode(t, "exit 9");
 	const real = process.execPath;
-	// A node that is not there, and none on PATH: spawn gives no pid.
-	process.execPath = join(tempDir(t), "node");
-	setEnv(t, { PATH: `/usr/bin${delimiter}/bin` });
-	t.after(() => {
-		process.execPath = real;
-	});
+	pisNodeAt(t, join(tempDir(t), "node"));
 
-	assert.equal(guardChild(appChild, { guardMs: 60_000, giveUpMs: 60_000 }), "its guardian could not be started with node");
+	assert.equal(guardChild(appChild, { guardMs: 60_000, giveUpMs: 60_000 }), "its guardian could not be started with node (exit 9)");
 
+	assert.equal(existsSync(file), false, "nothing says a guardian serves the child");
+	assert.deepEqual(guardianPids(file), []);
 	process.execPath = real;
 	assert.equal(guardChild(appChild, { guardMs: 60_000, giveUpMs: 60_000 }), undefined);
 	await until(() => guardianPids(file).length === 1);
+});
+
+test("a guardian whose node cannot be found says why: the message holds the OS error", (t) => {
+	setEnv(t, { PI_CODING_AGENT_DIR: tempDir(t, "herdr-subagents-agent-") });
+	// PATH holds `ps`, which every guard needs, and nothing else: whatever nodes the machine has are out of reach.
+	const bin = tempDir(t, "herdr-subagents-bin-");
+	symlinkSync("/bin/ps", join(bin, "ps"));
+	setEnv(t, { PATH: bin });
+	pisNodeAt(t, join(tempDir(t), "node"));
+
+	assert.equal(guardChild(appChild, { guardMs: 60_000, giveUpMs: 60_000 }), "its guardian could not be started with node (ENOENT)");
+
+	assert.equal(existsSync(guardFile(appChild.hostName)), false, "nothing says a guardian serves the child");
+});
+
+/** Other ways a node that is found can fail to run the guardian, and what the message says of each. */
+const unfitNodes = {
+	"is killed by a signal": { body: "kill -KILL $$", reason: "SIGKILL" },
+	"does not answer in time": { body: "exec sleep 30", reason: "ETIMEDOUT" },
+};
+
+for (const [what, { body, reason }] of Object.entries(unfitNodes)) {
+	test(`a guardian whose node ${what} is no guardian: the message says ${reason}`, (t) => {
+		setEnv(t, { PI_CODING_AGENT_DIR: tempDir(t, "herdr-subagents-agent-") });
+		useFakeNode(t, body);
+		pisNodeAt(t, join(tempDir(t), "node"));
+
+		assert.equal(guardChild(appChild, { guardMs: 60_000, giveUpMs: 60_000 }), `its guardian could not be started with node (${reason})`);
+
+		assert.equal(existsSync(guardFile(appChild.hostName)), false, "nothing says a guardian serves the child");
+	});
+}
+
+test("a guardian that Pi's own node cannot run names that node by its path", (t) => {
+	setEnv(t, { PI_CODING_AGENT_DIR: tempDir(t, "herdr-subagents-agent-") });
+	const node = join(tempDir(t), "node");
+	writeFileSync(node, "#!/bin/sh\nexit 9\n", { mode: 0o755 });
+	pisNodeAt(t, node);
+
+	assert.equal(guardChild(appChild, { guardMs: 60_000, giveUpMs: 60_000 }), `its guardian could not be started with ${node} (exit 9)`);
+
+	assert.equal(existsSync(guardFile(appChild.hostName)), false, "nothing says a guardian serves the child");
+});
+
+test("a node is asked to run the guardian at every start: the node on PATH that an upgrade replaces after a start that worked is no guardian", async (t) => {
+	setEnv(t, { PI_CODING_AGENT_DIR: tempDir(t, "herdr-subagents-agent-") });
+	const file = guardFile(appChild.hostName);
+	t.after(() => guardianPids(file).forEach(stop));
+	// The node on PATH works: it hands over to the node that runs this test.
+	useFakeNode(t, `exec "${process.execPath}" "$@"`);
+	pisNodeAt(t, join(tempDir(t), "node"));
+	assert.equal(guardChild(appChild, { guardMs: 60_000, giveUpMs: 60_000 }), undefined);
+	await until(() => guardianPids(file).length === 1);
+	// The guardian is gone, and the node on PATH is now one that cannot run it.
+	guardianPids(file).forEach(stop);
+	await until(() => guardianPids(file).length === 0);
+	useFakeNode(t, "exit 9");
+
+	assert.equal(guardChild(appChild, { guardMs: 60_000, giveUpMs: 60_000 }), "its guardian could not be started with node (exit 9)");
+});
+
+test("the node is tried the way the guardian is run: with the same flag and the same script", async (t) => {
+	setEnv(t, { PI_CODING_AGENT_DIR: tempDir(t, "herdr-subagents-agent-") });
+	const file = guardFile(appChild.hostName);
+	t.after(() => guardianPids(file).forEach(stop));
+	const log = join(tempDir(t), "runs");
+	const runs = () => (existsSync(log) ? readFileSync(log, "utf8").trim().split("\n") : []);
+	// The node on PATH notes how it was asked to run, and hands over to the node that runs this test.
+	useFakeNode(t, `echo "$1 $2" >> "${log}"\nexec "${process.execPath}" "$@"`);
+	pisNodeAt(t, join(tempDir(t), "node"));
+
+	assert.equal(guardChild(appChild, { guardMs: 60_000, giveUpMs: 60_000 }), undefined);
+	await until(() => runs().length === 2);
+
+	const [probe, guardian] = runs();
+	assert.match(probe, /^--experimental-strip-types \S*guardian\.ts$/);
+	assert.equal(guardian, probe);
+});
+
+test("a guardian that runs is kept without asking the node again: the node is asked only when a guardian is started", async (t) => {
+	setEnv(t, { PI_CODING_AGENT_DIR: tempDir(t, "herdr-subagents-agent-") });
+	const file = guardFile(appChild.hostName);
+	t.after(() => guardianPids(file).forEach(stop));
+	const { address, ...unplaced } = appChild;
+	assert.equal(guardChild(unplaced, { guardMs: 60_000, giveUpMs: 60_000 }), undefined);
+	await until(() => guardianPids(file).length === 1);
+	const [guardian] = guardianPids(file);
+	// The node is gone while the guardian runs, as the host makes the child and the extension tells the guardian where it is.
+	useFakeNode(t, "exit 9");
+	pisNodeAt(t, join(tempDir(t), "node"));
+
+	assert.equal(guardChild(appChild, { guardMs: 60_000, giveUpMs: 60_000 }), undefined);
+
+	assert.equal(readGuard(file)?.address, address, "the guard knows where the host holds the child");
+	assert.deepEqual(guardianPids(file), [guardian], "the guardian that runs still serves the child");
 });
 
 test("a Pi whose node an upgrade removed still starts a guardian, with the node on PATH", async (t) => {

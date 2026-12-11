@@ -884,7 +884,7 @@ test("a Pi that cannot guard a child it resumes tells the person, and still watc
 	const next = h.load();
 	await bounded(next.start("resume"));
 
-	assert.deepEqual(next.notified, [{ message: `subagent "review" (${child.hostName}): its guardian could not be started with node`, type: "warning" }]);
+	assert.deepEqual(next.notified, [{ message: `subagent "review" (${child.hostName}): its guardian could not be started with node (exit 9)`, type: "warning" }]);
 	await until(() => h.waits().length > waits);
 	await bounded(next.call({ action: "steer", name: "review", message: "more" }));
 	assert.deepEqual(h.guardians(), []);

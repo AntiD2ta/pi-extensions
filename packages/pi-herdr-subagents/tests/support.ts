@@ -319,6 +319,13 @@ export function useFakePs(t: TestContext, body: string): void {
 	setEnv(t, { PATH: `${dir}${delimiter}${process.env.PATH}` });
 }
 
+/** Put a `node` of the test's own first on PATH for the rest of the test, as a shell script: whichever node the machine has behind it is out of reach. */
+export function useFakeNode(t: TestContext, body: string): void {
+	const dir = tempDir(t, "herdr-subagents-node-");
+	writeFileSync(join(dir, "node"), `#!/bin/sh\n${body}\n`, { mode: 0o755 });
+	setEnv(t, { PATH: `${dir}${delimiter}${process.env.PATH}` });
+}
+
 /** A process the test started: it is killed when the test ends, and what it prints is kept. `said` waits until it has printed some text. */
 function watched(t: TestContext, proc: ChildProcess) {
 	const exited = new Promise<void>((resolve) => proc.once("exit", () => resolve()));
