@@ -36,10 +36,15 @@ test("the guardian leads its own process group, frees its parent's stdout, and l
 });
 
 test("the guardian runs under node even when Pi is a compiled binary", () => {
-	assert.equal(nodeBinary("/usr/local/bin/node"), "/usr/local/bin/node");
+	assert.equal(nodeBinary(process.execPath), process.execPath);
 	assert.equal(nodeBinary("/opt/homebrew/bin/pi"), "node");
 	assert.equal(nodeBinary("/opt/bun/bin/bun"), "node");
 	assert.equal(nodeBinary("/opt/tools/not-node"), "node");
+});
+
+test("a node that an upgrade removed since Pi started is not used: the guardian runs under the node on PATH", (t) => {
+	// Homebrew deletes the old version's folder after an upgrade, while a long-running Pi still runs from it.
+	assert.equal(nodeBinary(join(tempDir(t), "Cellar", "node", "26.14.0", "bin", "node")), "node");
 });
 
 test("a guardian that cannot start does not crash the extension", async (t) => {
