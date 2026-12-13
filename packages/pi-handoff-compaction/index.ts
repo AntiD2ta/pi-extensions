@@ -14,6 +14,10 @@ const coordinationChannel = "pi-handoff-compaction:v1";
 // Pi starts a prompt in the background and only logs a rejection, such as missing credentials, so neither a throw nor an event reports it.
 // A prompt whose run has not started after this wait counts as rejected. The wait outlasts the slow `input` hooks of other extensions, such as the MCP adapter's 30 second wait for its servers.
 const promptStartWindowMs = 60_000;
+// Pi's interactive reload clears the chat after the outgoing session shut down, which erases what that session showed, so the session that starts shows it again.
+// A reload loads the extension again with fresh module state, so the notice waits in `globalThis`.
+const reloadNoticeKey = Symbol.for("pi-handoff-compaction:reload-notice");
+const reloadNotices = globalThis as typeof globalThis & { [reloadNoticeKey]?: { sessionId: string; message: string } };
 type HandoffTrigger = "manual" | "threshold" | "overflow";
 type HandoffOperation = {
 	phase: "awaiting-cancellation" | "awaiting-handoff" | "awaiting-settlement" | "awaiting-builtin-start" | "awaiting-builtin-compaction" | "awaiting-replacement" | "awaiting-continuation" | "awaiting-continuation-start";
@@ -148,6 +152,7 @@ export default function handoffCompaction(pi: ExtensionAPI) {
 			? continuationStoppedMessage(reason, failedOperation?.handoffPath)
 			: `Handoff compaction failed before context replacement: ${reason}. The conversation was not compacted.${fallback}`;
 		notifyFailure(ctx, reason, message);
+		return message;
 	}
 
 	function continuationStoppedMessage(reason: string, handoffPath: string | undefined) {
@@ -156,6 +161,10 @@ export default function handoffCompaction(pi: ExtensionAPI) {
 
 	function notifyFailure(ctx: ExtensionContext, reason: string, message: string) {
 		pi.appendEntry("handoff-compaction-failure", { reason });
+		showError(ctx, message);
+	}
+
+	function showError(ctx: ExtensionContext, message: string) {
 		if (ctx.hasUI) ctx.ui.notify(message, "error");
 		else console.error(message);
 	}
@@ -164,7 +173,10 @@ export default function handoffCompaction(pi: ExtensionAPI) {
 	function reportContinuationStopped(ctx: ExtensionContext, reason: string) {
 		const run = continuationRun;
 		continuationRun = undefined;
-		if (run) notifyFailure(ctx, reason, continuationStoppedMessage(reason, run.handoffPath));
+		if (!run) return;
+		const message = continuationStoppedMessage(reason, run.handoffPath);
+		notifyFailure(ctx, reason, message);
+		return message;
 	}
 
 	function hasActiveWriteTool() {
@@ -413,8 +425,15 @@ export default function handoffCompaction(pi: ExtensionAPI) {
 		}[event.reason];
 		// The session that follows starts with automatic handoffs on.
 		automaticHandoffFailed = false;
-		if (operation) reportHandoffFailure(ctx, reason, false);
-		else reportContinuationStopped(ctx, reason);
+		const message = operation ? reportHandoffFailure(ctx, reason, false) : reportContinuationStopped(ctx, reason);
+		const id = sessionId(ctx);
+		if (event.reason === "reload" && message && id) reloadNotices[reloadNoticeKey] = { sessionId: id, message };
+	});
+
+	pi.on("session_start", (event, ctx) => {
+		const notice = reloadNotices[reloadNoticeKey];
+		delete reloadNotices[reloadNoticeKey];
+		if (event.reason === "reload" && notice && notice.sessionId === sessionId(ctx)) showError(ctx, notice.message);
 	});
 
 	pi.on("agent_end", (event, ctx) => {
