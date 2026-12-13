@@ -610,6 +610,156 @@ test("a continuation prompt that cannot be sent is reported as a stopped continu
 	assert.deepEqual(state.coordination, ["hold", "failure"]);
 });
 
+// Pi starts a prompt in the background and only logs a rejection, such as missing credentials, so the extension is told nothing.
+// A prompt whose run has not started after this wait counts as rejected.
+const promptWindow = 60_000;
+
+test("a handoff prompt that Pi rejects fails the handoff and opens the input gate", async (t) => {
+	t.mock.timers.enable({ apis: ["setTimeout"] });
+	const { state, beforeCompact, compactFailed, input } = loadedSession({ idle: true });
+	await beforeCompact({ reason: "manual", branchEntries: [] });
+	await compactFailed({ reason: "manual", aborted: true });
+	assert.equal(state.messages.length, 1, "the handoff prompt was sent");
+	assert.deepEqual(await input({ source: "interactive", text: "Keep working." }), { action: "handled" });
+	state.notifications.length = 0;
+
+	t.mock.timers.tick(promptWindow - 1);
+	assert.deepEqual(state.coordination, ["hold"], "Pi may still start the run");
+
+	t.mock.timers.tick(1);
+	assert.deepEqual(state.notifications, [
+		"Handoff compaction failed before context replacement: the handoff turn could not be started. The conversation was not compacted.",
+	]);
+	assert.deepEqual(state.coordination, ["hold", "failure"]);
+	assert.deepEqual(await input({ source: "interactive", text: "Keep working." }), { action: "continue" });
+});
+
+test("a handoff prompt that Pi rejects counts as a failed automatic handoff when an automatic trigger started it", async (t) => {
+	t.mock.timers.enable({ apis: ["setTimeout"] });
+	const { state, beforeCompact, compactFailed } = loadedSession({ idle: true });
+	await beforeCompact({ reason: "threshold", branchEntries: [] });
+	await compactFailed({ reason: "threshold", aborted: true });
+
+	t.mock.timers.tick(promptWindow);
+
+	assert.deepEqual(state.notifications, [
+		"Handoff compaction failed before context replacement: the handoff turn could not be started. The conversation was not compacted. Automatic compaction is left to Pi until a handoff succeeds.",
+	]);
+	assert.deepEqual(state.coordination, ["hold", "failure"]);
+	assert.equal(await beforeCompact({ reason: "threshold", branchEntries: [] }), undefined, "Pi compacts instead");
+});
+
+test("a handoff prompt that Pi rejects after a manual compaction does not stop automatic handoffs", async (t) => {
+	t.mock.timers.enable({ apis: ["setTimeout"] });
+	const { state, beforeCompact, compactFailed } = loadedSession({ idle: true });
+	await beforeCompact({ reason: "manual", branchEntries: [] });
+	await compactFailed({ reason: "manual", aborted: true });
+
+	t.mock.timers.tick(promptWindow);
+
+	assert.deepEqual(state.coordination, ["hold", "failure"]);
+	assert.deepEqual(await beforeCompact({ reason: "threshold", branchEntries: [] }), { cancel: true });
+	assert.deepEqual(state.coordination, ["hold", "failure", "hold"]);
+});
+
+test("a handoff prompt whose run starts is not failed by the wait", async (t) => {
+	t.mock.timers.enable({ apis: ["setTimeout"] });
+	const { state, beforeCompact, compactFailed, agentStart } = loadedSession({ idle: true });
+	await beforeCompact({ reason: "manual", branchEntries: [] });
+	await compactFailed({ reason: "manual", aborted: true });
+
+	await agentStart({});
+	t.mock.timers.tick(10 * promptWindow);
+
+	assert.deepEqual(state.coordination, ["hold"]);
+	assert.deepEqual(state.notifications, []);
+});
+
+test("a handoff prompt that cannot be sent fails the handoff at once", async (t) => {
+	t.mock.timers.enable({ apis: ["setTimeout"] });
+	const { state, beforeCompact, compactFailed } = loadedSession({ idle: true });
+	state.sendThrows = true;
+	await beforeCompact({ reason: "manual", branchEntries: [] });
+	await compactFailed({ reason: "manual", aborted: true });
+
+	assert.deepEqual(state.notifications, [
+		"Handoff compaction failed before context replacement: the handoff turn could not be started. The conversation was not compacted.",
+	]);
+	assert.deepEqual(state.coordination, ["hold", "failure"]);
+	t.mock.timers.tick(promptWindow);
+	assert.equal(state.notifications.length, 1, "reported once");
+});
+
+test("a shutdown before the wait ends reports the handoff once", async (t) => {
+	t.mock.timers.enable({ apis: ["setTimeout"] });
+	const { state, beforeCompact, compactFailed, shutdown } = loadedSession({ idle: true });
+	await beforeCompact({ reason: "manual", branchEntries: [] });
+	await compactFailed({ reason: "manual", aborted: true });
+	await shutdown({ reason: "quit" });
+
+	t.mock.timers.tick(promptWindow);
+
+	assert.deepEqual(state.notifications, [
+		"Handoff compaction failed before context replacement: the session was shut down. The conversation was not compacted.",
+	]);
+	assert.deepEqual(state.coordination, ["hold", "failure"]);
+});
+
+test("a continuation prompt that Pi rejects is reported as a stopped continuation", async (t) => {
+	t.mock.timers.enable({ apis: ["setTimeout"] });
+	const session = loadedSession({ idle: true });
+	const { state, beforeCompact, compactFailed, agentStart, input } = session;
+	await beforeCompact({ reason: "threshold", branchEntries: [] });
+	await compactFailed({ reason: "threshold", aborted: true });
+	await agentStart({});
+	await settleHandoff(t, session);
+	state.compactions.at(-1)?.onComplete?.();
+	assert.equal(state.messages.length, 2, "the continuation prompt was sent");
+
+	t.mock.timers.tick(promptWindow - 1);
+	assert.deepEqual(state.coordination, ["hold"], "Pi may still start the run");
+
+	t.mock.timers.tick(1);
+	assert.deepEqual(state.notifications, [continuationStoppedNotice(session, "the continuation prompt could not be started")]);
+	assert.deepEqual(state.coordination, ["hold", "failure"]);
+	assert.deepEqual(await input({ source: "interactive", text: "Keep working." }), { action: "continue" });
+	// The context was replaced, so the handoff itself worked.
+	assert.deepEqual(await beforeCompact({ reason: "threshold", branchEntries: [] }), { cancel: true });
+});
+
+// The rejected prompt started no run, so a run that another prompt starts meanwhile does not stand in for it.
+test("a continuation prompt that Pi rejects while another prompt's run starts is still reported", async (t) => {
+	t.mock.timers.enable({ apis: ["setTimeout"] });
+	const session = loadedSession({ idle: true });
+	const { state, beforeCompact, compactFailed, agentStart, beforeAgentStart } = session;
+	await beforeCompact({ reason: "manual", branchEntries: [] });
+	await compactFailed({ reason: "manual", aborted: true });
+	await agentStart({});
+	await settleHandoff(t, session);
+	state.compactions.at(-1)?.onComplete?.();
+
+	await beforeAgentStart({ prompt: "Another prompt" });
+	await agentStart({});
+	t.mock.timers.tick(promptWindow);
+
+	assert.deepEqual(state.notifications, [continuationStoppedNotice(session, "the continuation prompt could not be started")]);
+	assert.deepEqual(state.coordination, ["hold", "failure"]);
+});
+
+test("a continuation prompt whose run starts is not failed by the wait", async (t) => {
+	t.mock.timers.enable({ apis: ["setTimeout"] });
+	const session = loadedSession({ idle: true });
+	const { state, beforeCompact, compactFailed } = session;
+	await beforeCompact({ reason: "manual", branchEntries: [] });
+	await compactFailed({ reason: "manual", aborted: true });
+	await startContinuation(t, session);
+
+	t.mock.timers.tick(10 * promptWindow);
+
+	assert.deepEqual(state.coordination, ["hold", "release"]);
+	assert.deepEqual(state.notifications, []);
+});
+
 test("a shutdown during the continuation says that compaction succeeded", async (t) => {
 	const session = loadedSession({ idle: true });
 	const { state, beforeCompact, compactFailed, shutdown } = session;
