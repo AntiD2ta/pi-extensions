@@ -15,7 +15,10 @@ if (!agentDir || !configPath || !projectDir || !adapterPath || !probePath) {
 }
 
 process.argv.push("--mcp-config", configPath);
-const settingsManager = SettingsManager.inMemory();
+// The child inherits the developer's HOME. Pi's loader reads $HOME/.agents/skills and the adapter
+// reads $HOME/.config/mcp/mcp.json.
+process.env.HOME = projectDir;
+const settingsManager = SettingsManager.inMemory({}, { projectTrusted: false });
 const loader = new DefaultResourceLoader({
   cwd: projectDir,
   agentDir,

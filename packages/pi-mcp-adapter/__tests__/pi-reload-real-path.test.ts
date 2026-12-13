@@ -11,10 +11,13 @@ import {
 
 const roots: string[] = [];
 const originalAgentDir = process.env.PI_CODING_AGENT_DIR;
+const originalHome = process.env.HOME;
 afterEach(async () => {
   await Promise.all(roots.splice(0).map(root => rm(root, { recursive: true, force: true })));
   if (originalAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
   else process.env.PI_CODING_AGENT_DIR = originalAgentDir;
+  if (originalHome === undefined) delete process.env.HOME;
+  else process.env.HOME = originalHome;
 });
 
 async function waitFor(predicate: () => boolean | Promise<boolean>, timeoutMs = 5000): Promise<void> {
@@ -60,6 +63,8 @@ async function createReloadHarness() {
   roots.push(root);
   const agentDir = join(root, "agent");
   process.env.PI_CODING_AGENT_DIR = agentDir;
+  // Pi's loader reads $HOME/.agents/skills and the adapter reads $HOME/.config/mcp/mcp.json.
+  process.env.HOME = root;
   const cwd = join(root, "project");
   await writeFile(join(root, "placeholder"), "ok");
   await Promise.all([
@@ -83,7 +88,7 @@ async function createReloadHarness() {
   }));
   process.argv.push("--mcp-config", configPath);
 
-  const settingsManager = SettingsManager.inMemory();
+  const settingsManager = SettingsManager.inMemory({}, { projectTrusted: false });
   const loader = new DefaultResourceLoader({
     cwd,
     agentDir,

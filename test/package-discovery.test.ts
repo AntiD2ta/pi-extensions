@@ -2,9 +2,9 @@ import assert from "node:assert/strict";
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import test from "node:test";
+import test, { after, before } from "node:test";
 import { fileURLToPath } from "node:url";
-import { DefaultResourceLoader } from "@earendil-works/pi-coding-agent";
+import { DefaultResourceLoader, SettingsManager } from "@earendil-works/pi-coding-agent";
 
 const repositoryRoot = dirname(dirname(fileURLToPath(import.meta.url)));
 const rootManifest = JSON.parse(readFileSync(join(repositoryRoot, "package.json"), "utf8"));
@@ -17,6 +17,22 @@ const handoffManifest = JSON.parse(
 const powerlineManifest = JSON.parse(
 	readFileSync(join(repositoryRoot, "packages", "pi-powerline-footer", "package.json"), "utf8"),
 );
+
+// The loader and the extensions it loads read $HOME and PI_CODING_AGENT_DIR, so the file runs with
+// HOME in an empty directory and no agent dir.
+const home = mkdtempSync(join(tmpdir(), "pi-extensions-home-"));
+const originalEnv = { HOME: process.env.HOME, PI_CODING_AGENT_DIR: process.env.PI_CODING_AGENT_DIR };
+before(() => {
+	process.env.HOME = home;
+	delete process.env.PI_CODING_AGENT_DIR;
+});
+after(() => {
+	for (const [name, value] of Object.entries(originalEnv)) {
+		if (value === undefined) delete process.env[name];
+		else process.env[name] = value;
+	}
+	rmSync(home, { recursive: true, force: true });
+});
 
 function createPackageFixture() {
 	const tempDir = mkdtempSync(join(tmpdir(), "pi-extensions-test-"));
@@ -36,8 +52,17 @@ function createPackageFixture() {
 	return { agentDir, packageDir, tempDir };
 }
 
+// An untrusted project keeps the loader out of the .agents/skills directories above the temp dir.
+function createResourceLoader(packageDir: string, agentDir: string) {
+	return new DefaultResourceLoader({
+		cwd: packageDir,
+		agentDir,
+		settingsManager: SettingsManager.create(packageDir, agentDir, { projectTrusted: false }),
+	});
+}
+
 async function loadExtensionPaths(packageDir: string, agentDir: string) {
-	const resourceLoader = new DefaultResourceLoader({ cwd: packageDir, agentDir });
+	const resourceLoader = createResourceLoader(packageDir, agentDir);
 	await resourceLoader.reload();
 	return resourceLoader.getExtensions().extensions.map((extension) => extension.path).sort();
 }
@@ -86,7 +111,7 @@ test("visual-profile package contributes one entry and its themes", async (t) =>
 	t.after(() => rmSync(fixture.tempDir, { recursive: true, force: true }));
 	writeFileSync(join(fixture.agentDir, "settings.json"), JSON.stringify({ packages: [repositoryRoot] }));
 
-	const resourceLoader = new DefaultResourceLoader({ cwd: fixture.packageDir, agentDir: fixture.agentDir });
+	const resourceLoader = createResourceLoader(fixture.packageDir, fixture.agentDir);
 	await resourceLoader.reload();
 
 	assert.deepEqual(
@@ -108,7 +133,7 @@ test("root manifest discovers pi-tool-display exactly once", async (t) => {
 	t.after(() => rmSync(fixture.tempDir, { recursive: true, force: true }));
 	writeFileSync(join(fixture.agentDir, "settings.json"), JSON.stringify({ packages: [repositoryRoot] }));
 
-	const resourceLoader = new DefaultResourceLoader({ cwd: fixture.packageDir, agentDir: fixture.agentDir });
+	const resourceLoader = createResourceLoader(fixture.packageDir, fixture.agentDir);
 	await resourceLoader.reload();
 
 	assert.deepEqual(
