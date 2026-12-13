@@ -10,7 +10,7 @@ const liveSignal = () => new AbortController().signal;
 const abortedSignal = () => AbortSignal.abort();
 
 // A loaded extension in a session the test drives event by event.
-function loadedSession(options: { signal?: AbortSignal; idle?: boolean; mode?: ExtensionContext["mode"] } = {}) {
+function loadedSession(options: { signal?: AbortSignal; idle?: boolean; mode?: ExtensionContext["mode"]; sessionId?: string } = {}) {
 	const handlers = new Map<string, (event: never, ctx: never) => unknown>();
 	const state = {
 		signal: options.signal,
@@ -50,7 +50,7 @@ function loadedSession(options: { signal?: AbortSignal; idle?: boolean; mode?: E
 			if (state.compactThrows) throw new Error("stale context");
 			state.compactions.push(options);
 		},
-		sessionManager: { getLeafId: () => "handoff-boundary", getSessionId: () => "session-1" },
+		sessionManager: { getLeafId: () => "handoff-boundary", getSessionId: () => options.sessionId ?? "session-1" },
 	};
 
 	handoffCompaction(pi);
@@ -61,6 +61,11 @@ function loadedSession(options: { signal?: AbortSignal; idle?: boolean; mode?: E
 	};
 	return {
 		state,
+		start: async (event: object) => {
+			const handler = handlers.get("session_start");
+			assert.ok(handler, "session_start");
+			return handler(event as never, ctx as never);
+		},
 		beforeCompact: hook("session_before_compact"),
 		compactFailed: hook("session_compact_failed"),
 		agentStart: hook("agent_start"),
@@ -1061,4 +1066,123 @@ test("replacing the session during a manual handoff announces no takeover after 
 		state.notifications.at(-1),
 		"Handoff compaction failed before context replacement: the session was resumed. The conversation was not compacted.",
 	);
+});
+
+// Pi's interactive reload clears the chat and draws it again before the extensions start, so what the outgoing session showed is gone.
+// Pi runs the extension factory again after a reload, so these tests load a second extension for the session that follows.
+const reloadFailure = "Handoff compaction failed before context replacement: the session was reloaded. The conversation was not compacted.";
+
+test("a reload that ends a handoff shows the failure again when the session starts", async () => {
+	const outgoing = loadedSession({ idle: true, sessionId: "reload-handoff" });
+	await outgoing.beforeCompact({ reason: "manual", branchEntries: [] });
+	await outgoing.compactFailed({ reason: "manual", aborted: true });
+	await outgoing.shutdown({ reason: "reload" });
+	assert.deepEqual(outgoing.state.notifications, [reloadFailure]);
+
+	const incoming = loadedSession({ sessionId: "reload-handoff" });
+	await incoming.start({ reason: "reload" });
+
+	assert.deepEqual(incoming.state.notifications, [reloadFailure]);
+});
+
+test("a reload that stops the continuation shows the notice that names the handoff document again", async (t) => {
+	const outgoing = loadedSession({ idle: true, sessionId: "reload-continuation" });
+	await outgoing.beforeCompact({ reason: "threshold", branchEntries: [] });
+	await outgoing.compactFailed({ reason: "threshold", aborted: true });
+	await settleHandoff(t, outgoing);
+	outgoing.state.compactions.at(-1)?.onComplete?.();
+	await outgoing.shutdown({ reason: "reload" });
+	const notice = continuationStoppedNotice(outgoing, "the session was reloaded");
+	assert.deepEqual(outgoing.state.notifications, [notice]);
+
+	const incoming = loadedSession({ sessionId: "reload-continuation" });
+	await incoming.start({ reason: "reload" });
+
+	assert.deepEqual(incoming.state.notifications, [notice]);
+});
+
+test("a reload during the continuation run shows the notice that names the handoff document again", async (t) => {
+	const outgoing = loadedSession({ idle: true, sessionId: "reload-continuation-run" });
+	await outgoing.beforeCompact({ reason: "threshold", branchEntries: [] });
+	await outgoing.compactFailed({ reason: "threshold", aborted: true });
+	await startContinuation(t, outgoing);
+	await outgoing.shutdown({ reason: "reload" });
+	const notice = continuationStoppedNotice(outgoing, "the session was reloaded");
+
+	const incoming = loadedSession({ sessionId: "reload-continuation-run" });
+	await incoming.start({ reason: "reload" });
+
+	assert.deepEqual(incoming.state.notifications, [notice]);
+});
+
+test("a reload shows the failure once, however often the session reloads after it", async () => {
+	const outgoing = loadedSession({ idle: true, sessionId: "reload-twice" });
+	await outgoing.beforeCompact({ reason: "manual", branchEntries: [] });
+	await outgoing.compactFailed({ reason: "manual", aborted: true });
+	await outgoing.shutdown({ reason: "reload" });
+	const first = loadedSession({ sessionId: "reload-twice" });
+	await first.start({ reason: "reload" });
+	assert.deepEqual(first.state.notifications, [reloadFailure]);
+
+	await first.shutdown({ reason: "reload" });
+	const second = loadedSession({ sessionId: "reload-twice" });
+	await second.start({ reason: "reload" });
+
+	assert.deepEqual(second.state.notifications, []);
+});
+
+test("a reload with no handoff in progress shows nothing when the session starts", async () => {
+	const outgoing = loadedSession({ sessionId: "reload-idle" });
+	await outgoing.shutdown({ reason: "reload" });
+
+	const incoming = loadedSession({ sessionId: "reload-idle" });
+	await incoming.start({ reason: "reload" });
+
+	assert.deepEqual(incoming.state.notifications, []);
+});
+
+// The user chose these, and the session that follows is another conversation or ends the process.
+for (const reason of ["quit", "new", "resume", "fork"] as const) {
+	test(`ending a handoff with a ${reason} shows nothing in the session that follows`, async () => {
+		const outgoing = loadedSession({ idle: true, sessionId: `reload-${reason}` });
+		await outgoing.beforeCompact({ reason: "manual", branchEntries: [] });
+		await outgoing.compactFailed({ reason: "manual", aborted: true });
+		await outgoing.shutdown({ reason });
+		assert.equal(outgoing.state.notifications.length, 1);
+
+		const incoming = loadedSession({ sessionId: `reload-${reason}` });
+		await incoming.start({ reason: "reload" });
+
+		assert.deepEqual(incoming.state.notifications, []);
+	});
+}
+
+test("the failure a reload left is shown to the session that reload starts and to no other", async () => {
+	const outgoing = loadedSession({ idle: true, sessionId: "reload-owner" });
+	await outgoing.beforeCompact({ reason: "manual", branchEntries: [] });
+	await outgoing.compactFailed({ reason: "manual", aborted: true });
+	await outgoing.shutdown({ reason: "reload" });
+
+	const otherSession = loadedSession({ sessionId: "reload-other" });
+	await otherSession.start({ reason: "reload" });
+	const ownSession = loadedSession({ sessionId: "reload-owner" });
+	await ownSession.start({ reason: "reload" });
+
+	assert.deepEqual(otherSession.state.notifications, []);
+	assert.deepEqual(ownSession.state.notifications, [], "the first session to start took the notice");
+});
+
+test("a session that starts for another reason does not show the failure a reload left", async () => {
+	const outgoing = loadedSession({ idle: true, sessionId: "reload-reason" });
+	await outgoing.beforeCompact({ reason: "manual", branchEntries: [] });
+	await outgoing.compactFailed({ reason: "manual", aborted: true });
+	await outgoing.shutdown({ reason: "reload" });
+
+	const resumed = loadedSession({ sessionId: "reload-reason" });
+	await resumed.start({ reason: "resume" });
+	const reloaded = loadedSession({ sessionId: "reload-reason" });
+	await reloaded.start({ reason: "reload" });
+
+	assert.deepEqual(resumed.state.notifications, []);
+	assert.deepEqual(reloaded.state.notifications, [], "the notice does not wait for a later reload");
 });

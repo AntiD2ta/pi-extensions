@@ -8,20 +8,13 @@ import {
 	handoffPathInPrompt,
 	reserveTokens,
 	thresholdCrossingWrite,
+	untilPiLogsRejection,
 	writeHandoff,
 } from "./faux-session.ts";
 
 // Pi starts a prompt in the background and only logs a rejection, which it does for a model without credentials.
 // The handoff is told nothing, so a prompt whose run has not started after this wait counts as rejected.
 const promptWindow = 60_000;
-
-// Pi's log of the rejection is the only sign of it. Waiting on event loop turns and the real clock cannot be skipped by the fake one.
-async function untilPiLogsRejection(notifications: string[]) {
-	const start = Date.now();
-	while (notifications.length === 0 && Date.now() - start < 2_000) await new Promise((resolve) => setImmediate(resolve));
-	assert.equal(notifications.length, 1, "Pi logged the rejection");
-	assert.match(notifications[0] ?? "", /"event":"send_user_message".*No API key found/);
-}
 
 test("a handoff prompt that Pi rejects fails the handoff and opens the input gate", async (t) => {
 	const { session, notifications, coordination, requests, setCredentials, handoffEnded, unusedReplies } = await fauxSession(t, {

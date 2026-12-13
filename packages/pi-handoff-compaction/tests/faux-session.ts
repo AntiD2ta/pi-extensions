@@ -247,6 +247,14 @@ export async function fauxSession(t: TestContext, options: {
 	};
 }
 
+// Pi logs a prompt it rejected in the background, and the log is the only sign of it. Waiting on event loop turns and the real clock cannot be skipped by a fake one.
+export async function untilPiLogsRejection(notifications: string[]) {
+	const start = Date.now();
+	while (notifications.length === 0 && Date.now() - start < 2_000) await new Promise((resolve) => setImmediate(resolve));
+	assert.equal(notifications.length, 1, "Pi logged the rejection");
+	assert.match(notifications[0] ?? "", /"event":"send_user_message".*No API key found/);
+}
+
 export function compactionEntries(manager: SessionManager) {
 	return manager.getEntries().flatMap((entry) => entry.type === "compaction" ? [entry] : []);
 }
