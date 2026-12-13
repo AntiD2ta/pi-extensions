@@ -54,6 +54,24 @@ function pisNodeAt(t: TestContext, path: string) {
 	});
 }
 
+/**
+ * For the rest of the test a `node` is first on PATH that notes each run on a line of a file, then does `body`. Returns how many runs
+ * there have been. The first run of a new script can take seconds to start, as on macOS, which would use up a short limit before the
+ * script ran. So it is run once here, without a note, before the test counts.
+ */
+function useCountedNode(t: TestContext, body: string): () => number {
+	const log = join(tempDir(t), "runs");
+	const node = useFakeNode(t, `[ "$1" = "--warm-up" ] && exit 0\necho run >> "${log}"\n${body}`);
+	spawnSync(node, ["--warm-up"], { stdio: "ignore", timeout: WAIT_MS });
+	return () => (existsSync(log) ? readFileSync(log, "utf8").trim().split("\n").length : 0);
+}
+
+/** Like `useCountedNode`, but the first run hangs, as a node does that is slow to start on a busy machine, and every later run does `body`. */
+function useNodeSlowOnce(t: TestContext, body: string): () => number {
+	const marker = join(tempDir(t), "slow-once");
+	return useCountedNode(t, `if [ ! -e "${marker}" ]; then : > "${marker}"; exec sleep 30; fi\n${body}`);
+}
+
 test("when the parent is gone the guardian cleans up its child, then removes its file", async (t) => {
 	const hosts = installFakeHosts(t);
 	const parent = fakeParent(t);
@@ -574,23 +592,73 @@ test("a guardian whose node cannot be found says why: the message holds the OS e
 	assert.equal(existsSync(guardFile(appChild.hostName)), false, "nothing says a guardian serves the child");
 });
 
-/** Other ways a node that is found can fail to run the guardian, and what the message says of each. */
+/** Other ways a node that is found can fail to run the guardian, and what the message says of each. Each is a definite answer, so the node is run once. */
 const unfitNodes = {
+	"ends with status 9": { body: "exit 9", reason: "exit 9" },
 	"is killed by a signal": { body: "kill -KILL $$", reason: "SIGKILL" },
-	"does not answer in time": { body: "exec sleep 30", reason: "ETIMEDOUT" },
 };
 
 for (const [what, { body, reason }] of Object.entries(unfitNodes)) {
-	test(`a guardian whose node ${what} is no guardian: the message says ${reason}`, (t) => {
+	test(`a guardian whose node ${what} is no guardian: the message says ${reason}, and the node is run once`, (t) => {
 		setEnv(t, { PI_CODING_AGENT_DIR: tempDir(t, "herdr-subagents-agent-") });
-		useFakeNode(t, body);
+		const runs = useCountedNode(t, body);
 		pisNodeAt(t, join(tempDir(t), "node"));
 
 		assert.equal(guardChild(appChild, { guardMs: 60_000, giveUpMs: 60_000 }), `its guardian could not be started with node (${reason})`);
 
+		assert.equal(runs(), 1, "a definite answer is not asked for again");
 		assert.equal(existsSync(guardFile(appChild.hostName)), false, "nothing says a guardian serves the child");
 	});
 }
+
+test("a node that does not answer in time is run again for each limit it is given, and then fails the start with ETIMEDOUT", (t) => {
+	setEnv(t, { PI_CODING_AGENT_DIR: tempDir(t, "herdr-subagents-agent-") });
+	const runs = useCountedNode(t, "exec sleep 30");
+	pisNodeAt(t, join(tempDir(t), "node"));
+
+	assert.equal(guardChild(appChild, { guardMs: 60_000, giveUpMs: 60_000, probeMs: [500, 600, 700] }), "its guardian could not be started with node (ETIMEDOUT)");
+
+	assert.equal(runs(), 3, "one run for each limit, and no more");
+	assert.equal(existsSync(guardFile(appChild.hostName)), false, "nothing says a guardian serves the child");
+});
+
+test("a node that does not answer in time once is run again, and starts the guardian", async (t) => {
+	setEnv(t, { PI_CODING_AGENT_DIR: tempDir(t, "herdr-subagents-agent-") });
+	const file = guardFile(appChild.hostName);
+	t.after(() => guardianPids(file).forEach(stop));
+	// The first run does not answer within the first limit. Every later run hands over to the node that runs this test.
+	useNodeSlowOnce(t, `exec "${process.execPath}" "$@"`);
+	pisNodeAt(t, join(tempDir(t), "node"));
+
+	assert.equal(guardChild(appChild, { guardMs: 60_000, giveUpMs: 60_000, probeMs: [1000, 20_000] }), undefined);
+
+	await until(() => guardianPids(file).length === 1);
+});
+
+test("a node that needs more time than the first limit gives is run again with a longer one, and starts the guardian", async (t) => {
+	setEnv(t, { PI_CODING_AGENT_DIR: tempDir(t, "herdr-subagents-agent-") });
+	const file = guardFile(appChild.hostName);
+	t.after(() => guardianPids(file).forEach(stop));
+	// Every probe takes 1.5 s to start, as one can on a busy machine, then hands over to the node that runs this test.
+	const runs = useCountedNode(t, `if [ "$3" = "--probe" ]; then sleep 1.5; fi\nexec "${process.execPath}" "$@"`);
+	pisNodeAt(t, join(tempDir(t), "node"));
+
+	assert.equal(guardChild(appChild, { guardMs: 60_000, giveUpMs: 60_000, probeMs: [500, 20_000] }), undefined);
+
+	await until(() => guardianPids(file).length === 1);
+	assert.equal(runs(), 3, "the probe that ran out of its first limit, the probe that was given more, and the guardian");
+});
+
+test("a node that does not answer in time and then fails for good is not run again, and the message names its last answer", (t) => {
+	setEnv(t, { PI_CODING_AGENT_DIR: tempDir(t, "herdr-subagents-agent-") });
+	const runs = useNodeSlowOnce(t, "exit 9");
+	pisNodeAt(t, join(tempDir(t), "node"));
+
+	assert.equal(guardChild(appChild, { guardMs: 60_000, giveUpMs: 60_000, probeMs: [1000, 20_000, 20_000] }), "its guardian could not be started with node (exit 9)");
+
+	assert.equal(runs(), 2, "the run that timed out, and the one that ended the tries");
+	assert.equal(existsSync(guardFile(appChild.hostName)), false, "nothing says a guardian serves the child");
+});
 
 test("a guardian that Pi's own node cannot run names that node by its path", (t) => {
 	setEnv(t, { PI_CODING_AGENT_DIR: tempDir(t, "herdr-subagents-agent-") });

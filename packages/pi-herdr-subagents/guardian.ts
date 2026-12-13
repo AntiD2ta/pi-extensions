@@ -18,6 +18,8 @@ import { clip, errorMessage, isRecord, isStringArray } from "./util.ts";
 export interface GuardTiming {
 	guardMs: number;
 	giveUpMs: number;
+	/** For the start of a guardian: how long each try at running its node may take, in order. Tests pass shorter ones. `PROBE_MS` when left out. */
+	probeMs?: readonly number[];
 }
 
 export const GUARD_TIMING: GuardTiming = { guardMs: 2000, giveUpMs: 24 * 60 * 60 * 1000 };
@@ -156,7 +158,7 @@ export function guardChild({ host, name, hostName, workspaceId, address, tabId, 
 		}
 		const node = nodeBinary();
 		// A node that cannot run the guardian is found out before the guard is written, so there is nothing to put back.
-		const cause = nodeProblem(node);
+		const cause = nodeProblem(node, timing.probeMs ?? PROBE_MS);
 		if (cause) return `its guardian could not be started with ${node} (${cause})`;
 		const id = randomBytes(6).toString("hex");
 		writeGuard(file, { ...guard, guardian: { id } });
@@ -280,16 +282,28 @@ const PROBE = "--probe";
 /** How a node is asked to run this file. */
 const guardianArgs = (...args: string[]) => ["--experimental-strip-types", fileURLToPath(import.meta.url), ...args];
 
+/** How long each try at running a node on this file may take, in order. The first is the limit there was before, and the tries add up to 35 s: the longest Pi waits for a node. */
+const PROBE_MS = [5000, 10_000, 20_000];
+
 /**
  * Why this node cannot run the guardian, or undefined when it can. A pid only says that the node was found: one that does not know the
  * flag, or cannot load this file, gets a pid and then ends, and the child would run with no guardian. So the node loads this file first.
  * That blocks for a node's start, about 0.1 s, at every start: an upgrade can remove a node that worked, so the answer is not kept.
- * A node that hangs is killed with SIGKILL at the timeout, which a shim cannot ignore, so Pi waits 5 s at most.
+ * A node that does not answer within a limit is killed with SIGKILL, which a shim cannot ignore. A start can be slow, as the first run
+ * of a new file is on macOS, so only that failure is tried again, with the next limit, which is longer: a start that needs more time
+ * fails again at the same limit, and a pause would block Pi as well. Any other failure is definite and ends the tries. `spawnSync`
+ * blocks Pi's event loop, so the limits are the bound on the wait. The message names the last failure.
  */
-function nodeProblem(node: string): string | undefined {
-	const probe = spawnSync(node, guardianArgs(PROBE), { stdio: "ignore", timeout: 5000, killSignal: "SIGKILL" });
-	if (probe.status === 0) return undefined;
-	return (probe.error as NodeJS.ErrnoException | undefined)?.code ?? probe.signal ?? `exit ${probe.status}`;
+function nodeProblem(node: string, limits: readonly number[]): string | undefined {
+	let cause: string | undefined;
+	for (const timeout of limits) {
+		const probe = spawnSync(node, guardianArgs(PROBE), { stdio: "ignore", timeout, killSignal: "SIGKILL" });
+		if (probe.status === 0) return undefined;
+		const code = (probe.error as NodeJS.ErrnoException | undefined)?.code;
+		cause = code ?? probe.signal ?? `exit ${probe.status}`;
+		if (code !== "ETIMEDOUT") break;
+	}
+	return cause;
 }
 
 /** Start the guardian the file names as a detached process that outlives this one. Returns its pid. */
