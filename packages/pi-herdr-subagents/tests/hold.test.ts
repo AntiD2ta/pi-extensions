@@ -147,7 +147,7 @@ test("a report of an earlier round that lands after a steer says which round it 
 	const steered = await h.call({ action: "steer", name: "review", message: "more" });
 	assert.equal(
 		steered.content[0].text,
-		`Sent to "review" (id ${basename(child.sessionDir)}, round 1). Its next result will arrive as a subagent-result message; do not poll. A report of an earlier round may still arrive, and is superseded by this round's.`,
+		`Sent to "review" (id ${basename(child.sessionDir)}, round 1). Harness: Herdr App. Model: provider/model. Its next result will arrive as a subagent-result message; do not poll. A report of an earlier round may still arrive, and is superseded by this round's.`,
 	);
 	h.land(0);
 

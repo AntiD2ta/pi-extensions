@@ -1,5 +1,6 @@
 import type { Verdict } from "./acceptance.ts";
 import type { ChildRef } from "./host.ts";
+import { type Metrics, readMetrics } from "./metrics.ts";
 import { isRecord, isStringArray } from "./util.ts";
 
 /** Session entries of this type hold a snapshot of a child after each change. */
@@ -16,6 +17,10 @@ export interface Child extends ChildRef {
 	session: string;
 	outlive: boolean;
 	tools: string[];
+	/** The model the parent asked for, cut to what a reply shows. Left out of a record written before it was kept. */
+	model?: string;
+	/** When the child was launched, in milliseconds: the start of round 0. Left out of a record written before it was kept. */
+	startedAt?: number;
 	/** The last status seen: pending until a result says otherwise. */
 	status: "pending" | "complete" | "failed" | "stopped";
 	/** Messages this session sent with steer. */
@@ -45,6 +50,8 @@ export interface Report {
 	/** How many messages the child was sent after its task. `verdict.steering` holds the last few. */
 	steered: number;
 	verdict: Verdict;
+	/** The round's duration, what the session had cost and the model, as of the reply the report carries. Left out of a report kept by an earlier version. */
+	metrics?: Metrics;
 }
 
 export interface ChildEntry {
@@ -90,6 +97,8 @@ function parseChild(value: unknown): Child | undefined {
 		sessionDir,
 		outlive,
 		tools,
+		model: text(value.model),
+		startedAt: typeof value.startedAt === "number" ? value.startedAt : undefined,
 		status,
 		steers,
 		steerAt: typeof value.steerAt === "number" ? value.steerAt : undefined,
@@ -127,7 +136,8 @@ export function restoreReports(entries: readonly unknown[]): Map<string, Report>
 		if (typeof dir !== "string" || report === undefined) continue;
 		if (report === null) reports.delete(dir);
 		else if (isRecord(report) && typeof report.round === "number" && typeof report.steered === "number" && isVerdict(report.verdict)) {
-			reports.set(dir, { round: report.round, steered: report.steered, verdict: report.verdict });
+			const metrics = readMetrics(report.metrics);
+			reports.set(dir, { round: report.round, steered: report.steered, verdict: report.verdict, ...(metrics ? { metrics } : {}) });
 		}
 	}
 	return reports;

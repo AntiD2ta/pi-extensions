@@ -29,8 +29,8 @@ const NOTICE_BYTES = 160;
 const NOTICE_BREAKS = 2;
 const NOT_IN_SESSION = "\nNote: this steer is not in the child's session, so the reply may not answer it.";
 
-/** A child, as a report names it. */
-type Subject = Pick<Child, "name" | "sessionDir" | "round" | "updates">;
+/** A child, as a report names it, with what it takes to tell how long its round ran and which model it asked for. */
+type Subject = Pick<Child, "name" | "sessionDir" | "round" | "updates" | "model" | "startedAt" | "steerAt">;
 
 /** What one child adds to a message: its report, which is a result or a failure, or a notice that it needs attention. */
 export interface Item {
@@ -145,20 +145,60 @@ export function renderMessage(items: readonly Item[]): string {
 	return within(`${intro}${items.map((item) => renderItem(item, share)).join(SEPARATOR)}`, WHOLE);
 }
 
+/** A stretch of the text of a message: what the report says, or a reply, which the child wrote and which is Markdown. */
+export interface Piece {
+	text: string;
+	reply?: true;
+}
+
+/** A complete child's first line, and the opening of the fence on the line under it, which is where its reply starts. */
+const REPLY = /^(complete: .*)\n<subagent-output name="[^"\n]*">\n/m;
+const undefuse = (text: string) => text.replaceAll("<\\/subagent-output", "</subagent-output");
+
+/**
+ * The text of a message cut where a reader draws a reply apart from the rest: each complete child's reply, without its fence,
+ * and around the replies what the report says, in whole lines and as written. A reply ends at the first closing tag after its
+ * opening, so nothing in it ends it early: a closing tag in it was defused, and any other tag is its text. A reply that held
+ * `<\/subagent-output` itself comes back as `</subagent-output`, which the message cannot tell apart.
+ */
+export function pieces(content: string): Piece[] {
+	const found: Piece[] = [];
+	let rest = content;
+	for (let at = REPLY.exec(rest); at; at = REPLY.exec(rest)) {
+		const start = at.index + at[0].length;
+		const end = rest.indexOf(CLOSE, start);
+		found.push({ text: rest.slice(0, at.index + at[1].length) }, { text: undefuse(rest.slice(start, end < 0 ? undefined : end)), reply: true });
+		// The closing tag ends its line, so what comes after it starts on the next one.
+		rest = end < 0 ? "" : rest.slice(end + CLOSE.length).replace(/^\n/, "");
+	}
+	return rest === "" ? found : [...found, { text: rest }];
+}
+
 /**
  * What the session keeps of a child's verdict until the parent has it: all that any message can show of it, and no
  * more. The reply is cut to what a message holding the child alone could show. Messages that hold more children cut it
  * further, and the notice at its end then goes with the cut.
  */
-export function makeReport(child: Subject, verdict: Verdict): Report {
+export function makeReport(child: Subject, verdict: Verdict, now = Date.now()): Report {
 	const steering = verdict.steering.slice(-MAX_STEERING).map((message) => ({ ...message, text: flat(message.text, MAX_REASON) }));
+	// What the read of the session found is a report's metrics, and the verdict keeps no second copy.
+	const { metrics: read, ...kept } = verdict;
 	const bounded: Verdict = {
-		...verdict,
+		...kept,
 		steering,
 		reason: verdict.reason === undefined ? undefined : flat(verdict.reason, MAX_REASON),
 		detail: verdict.detail === undefined ? undefined : flat(verdict.detail, MAX_REASON),
 	};
-	const report: Report = { round: child.round, steered: verdict.steering.length, verdict: bounded };
+	// The round ran from its steer, or from the launch for the first one, to its reply, or to now when it has none.
+	const began = child.round === 0 ? child.startedAt : child.steerAt;
+	const ran = began === undefined ? undefined : (verdict.repliedAt ?? now) - began;
+	const model = read?.model ?? child.model;
+	const report: Report = {
+		round: child.round,
+		steered: verdict.steering.length,
+		verdict: bounded,
+		metrics: { ...(ran !== undefined && ran >= 0 ? { durationMs: ran } : {}), ...(read?.cost !== undefined ? { cost: read.cost } : {}), ...(model ? { model } : {}) },
+	};
 	if (verdict.text !== undefined) {
 		const intro = weigh(`${REPORT_INTRO}\n\n`);
 		const { head, tail } = frame({ child, report });

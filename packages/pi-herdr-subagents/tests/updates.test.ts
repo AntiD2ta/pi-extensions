@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
-import { utimesSync } from "node:fs";
+import { appendFileSync, utimesSync } from "node:fs";
 import { setTimeout as sleep } from "node:timers/promises";
 import test from "node:test";
 
 import { envelope } from "../acceptance.ts";
 import { CHILD_ENTRY } from "../children.ts";
 import { childOf, fenced, HC_DONE, harness, hcExited, intro, labelOf, startParams, untilSettled, untilWaits } from "./harness.ts";
-import { assistant, toolResult, toolUse, until, user, writeSession, written } from "./support.ts";
+import { assistant, jsonl, spent, toolResult, toolUse, until, usage, user, writeSession, written } from "./support.ts";
 
 /** What `herdr agent wait` answers: the status is at result.agent.agent_status. */
 const tuiAnswer = (status: string) => JSON.stringify({ result: { agent: { name: "review", agent_status: status } } });
@@ -99,9 +99,12 @@ test("an update that never landed is sent again once after a reload, with the fi
 	h.hosts.open(first);
 	await until(() => h.sent.length === 1);
 	h.land(0);
-	writeSession(child.sessionDir, [user("task"), interim, ...worked, final]);
+	const withUsage = written(assistant("FINAL: no findings", "stop", spent("anthropic", "claude-a", usage(100, 10, 0.25))), 2);
+	const file = writeSession(child.sessionDir, [user("task"), interim, ...worked, withUsage]);
 	h.hosts.open(second);
 	await until(() => h.sent.length === 2);
+	// The child's session grows once the update was made, with a cost that is not the update's.
+	appendFileSync(file, jsonl([{ type: "usage", id: "u", kind: "cache_warm", provider: "anthropic", model: "claude-a", usage: usage(1000, 0, 0.5) }]));
 	// Escape clears Pi's queue: the update never becomes part of the transcript.
 	await h.shutdown("reload");
 
@@ -110,6 +113,9 @@ test("an update that never landed is sent again once after a reload, with the fi
 	await until(() => next.sent.length === 1);
 	assert.equal(next.sent[0].message.content, h.sent[1].message.content);
 	assert.match(next.sent[0].message.content, /round 0, update 1\)/);
+	const [made] = h.sent[1].message.details.results;
+	assert.equal(made.metrics?.cost, 0.25, "the update was made with this");
+	assert.deepEqual(next.sent[0].message.details.results[0].metrics, made.metrics, "and it is sent again with the same numbers, not the session's now");
 
 	// This time it lands, so a later reload leaves both alone.
 	await next.shutdown("reload");

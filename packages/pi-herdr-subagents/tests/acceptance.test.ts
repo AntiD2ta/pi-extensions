@@ -3,8 +3,9 @@ import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 
-import { checkSession, envelope } from "../acceptance.ts";
-import { assistant, type Entry, jsonl, message, sessionHeader as header, tempDir, toolResult, toolUse, user } from "./support.ts";
+import { checkSession, envelope, failedWith } from "../acceptance.ts";
+import { MAX_MODEL } from "../metrics.ts";
+import { assistant, type Entry, jsonl, message, sessionHeader as header, spent, tempDir, toolResult, toolUse, usage, user } from "./support.ts";
 
 function session(t: TestContext, content: string): string {
 	const dir = tempDir(t);
@@ -262,4 +263,73 @@ test("with several session files the newest by name is used, and its path is rep
 	const verdict = checkSession(dir, "app");
 	assert.equal(verdict.status, "complete");
 	assert.equal(verdict.sessionFile, newest);
+});
+
+// What the file says the child's session cost. Pi's footer adds up the usage of replies, tool results, standalone usage entries, compactions and branch summaries.
+const standalone = (used: Entry): Entry => ({ type: "usage", id: "u", kind: "cache_warm", provider: "anthropic", model: "claude-a", usage: used });
+const compaction = (used: Entry): Entry => ({ type: "compaction", id: "c", summary: "s", firstKeptEntryId: "x", tokensBefore: 1, usage: used });
+const branchSummary = (used: Entry): Entry => ({ type: "branch_summary", id: "b", fromId: "x", summary: "s", usage: used });
+const toolResultUsing = (used: Entry): Entry =>
+	message({ role: "toolResult", toolCallId: "c1", toolName: "subagent", content: [{ type: "text", text: "ok" }], isError: false, usage: used });
+
+test("the child's cost is the total of its whole session, counted as Pi's footer counts it, and the tokens are not kept", (t) => {
+	// The costs are powers of two, so that their sum is exact.
+	const verdict = check(t, [
+		user("do it"),
+		assistant(undefined, "toolUse", spent("anthropic", "claude-a", usage(100, 20, 0.5, 1000, 50))),
+		toolResultUsing(usage(5, 6, 0.25)),
+		standalone(usage(0, 0, 0.125, 50_000, 0)),
+		compaction(usage(300, 40, 0.0625, 0, 25)),
+		branchSummary(usage(7, 8, 0.03125)),
+		message({ role: "user", content: "a message of a person", usage: usage(9999, 9999, 99) }),
+		assistant("done", "stop", spent("anthropic", "claude-a", usage(10, 10, 0.015625))),
+	]);
+	assert.equal(verdict.status, "complete", "the entries between the messages do not change the verdict");
+	assert.deepEqual(verdict.metrics, { cost: 0.984375, model: "anthropic/claude-a" }, "what a person's message holds is not counted");
+});
+
+test("a cost the file does not hold is unknown, not zero, and a record that lacks a cost total is not counted", (t) => {
+	const none = check(t, [user("do it"), assistant("done", "stop")]);
+	assert.equal(none.metrics, undefined, "no cost and no model: nothing to say");
+
+	const noTotal = check(t, [user("do it"), assistant("done", "stop", { usage: { ...usage(5, 1, 0), cost: { input: 1 } } })]);
+	assert.equal(noTotal.metrics, undefined, "a cost with no total is not one");
+
+	const partial = check(t, [user("do it"), assistant("done", "stop", { provider: "p", model: "m", usage: { input: 5, output: 1 } })]);
+	assert.equal(partial.metrics?.cost, undefined);
+	assert.equal("cost" in (partial.metrics ?? {}), false, "unknown is left out, so it cannot read as zero");
+
+	const mixed = check(t, [user("do it"), assistant("x", "toolUse", spent("p", "m", usage(3, 4, 0.5))), assistant("done", "stop", { usage: { input: 5, output: 1 } })]);
+	assert.equal(mixed.metrics?.cost, 0.5);
+
+	const costOnly = check(t, [user("do it"), assistant("done", "stop", { usage: { cost: { total: 0.25 } } })]);
+	assert.deepEqual(costOnly.metrics, { cost: 0.25 }, "the token counts are not read, so a record without them still has its cost");
+});
+
+test("the model is the one that wrote the last reply that names one, as provider/id", (t) => {
+	const entries = [user("do it"), assistant("x", "toolUse", spent("anthropic", "claude-a", usage(1, 1, 0))), toolResult()];
+	assert.equal(check(t, [...entries, assistant("done", "stop", spent("openrouter", "moonshotai/kimi-k3.1-pro", usage(1, 1, 0)))]).metrics?.model, "openrouter/moonshotai/kimi-k3.1-pro");
+	assert.equal(check(t, [...entries, assistant("done", "stop")]).metrics?.model, "anthropic/claude-a", "a last reply that names none leaves the one before it");
+	assert.equal(check(t, [user("do it"), assistant("done", "stop")]).metrics?.model, undefined);
+});
+
+test("a session whose replies name no model has a cost and no model, and a message that is not a reply never names one", (t) => {
+	assert.deepEqual(check(t, [user("do it"), assistant("done", "stop", { usage: usage(3, 4, 0.5) })]).metrics, { cost: 0.5 });
+	assert.deepEqual(check(t, [user("do it"), assistant("done", "stop", { usage: usage(3, 4, 0) })]).metrics, { cost: 0 }, "a cost of zero is a cost, and is not left out");
+	const verdict = check(t, [user("do it"), assistant("x", "toolUse", spent("anthropic", "claude-a", usage(1, 1, 0))), message({ role: "toolResult", toolCallId: "c1", toolName: "read", content: [], isError: false, provider: "other", model: "m" })]);
+	assert.equal(verdict.metrics?.model, "anthropic/claude-a");
+	assert.equal(check(t, [user("do it"), assistant("done", "stop", { model: "m" })]).metrics, undefined, "a model with no provider is no name to give");
+});
+
+test("a model name is cut to a size, whatever the file says", (t) => {
+	const model = check(t, [user("do it"), assistant("done", "stop", spent("p", "m".repeat(5000), usage(1, 1, 0)))]).metrics?.model ?? "";
+	assert.ok(Buffer.byteLength(model) <= MAX_MODEL + Buffer.byteLength("…"), `${Buffer.byteLength(model)} bytes`);
+	assert.ok(model.startsWith("p/mmm"), "the start is kept");
+});
+
+test("a verdict that is rebuilt as a failure keeps what the session said the child cost", (t) => {
+	const verdict = check(t, [user("do it"), assistant("x", "toolUse", spent("anthropic", "claude-a", usage(3, 4, 0.5)))]);
+	assert.equal(verdict.status, "pending");
+	assert.deepEqual(failedWith(verdict, "gone").metrics, verdict.metrics);
+	assert.equal(failedWith(verdict, "gone").metrics?.cost, 0.5);
 });

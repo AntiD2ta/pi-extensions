@@ -28,8 +28,14 @@ test("App: steer sends the text with hc send and records it", async (t) => {
 	assert.deepEqual(childOf(result).steers, ["also check src/y.ts"]);
 	assert.equal(
 		result.content[0].text,
-		`Sent to "review" (id ${basename(child.sessionDir)}, round 1). Its next result will arrive as a subagent-result message; do not poll. A report of an earlier round may still arrive, and is superseded by this round's.`,
+		`Sent to "review" (id ${basename(child.sessionDir)}, round 1). Harness: Herdr App. Model: provider/model. Its next result will arrive as a subagent-result message; do not poll. A report of an earlier round may still arrive, and is superseded by this round's.`,
 	);
+});
+
+test("TUI: the reply to steer names the harness and the model too", async (t) => {
+	const { h } = await started(t, "tui");
+	const result = await h.call({ action: "steer", name: "review", message: "more" });
+	assert.match(result.content[0].text, /^Sent to "review" \(id [\w-]+, round 1\)\. Harness: Herdr TUI\. Model: provider\/model\. Its next result/);
 });
 
 test("TUI: steer prompts the agent", async (t) => {

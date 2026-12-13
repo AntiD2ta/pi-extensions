@@ -5,9 +5,11 @@ import { defineTool, type ExtensionAPI, type ExtensionContext } from "@earendil-
 import { type Static, Type } from "typebox";
 
 import { checkSession, envelope, failedWith, type Verdict } from "./acceptance.ts";
+import { resultCard } from "./card.ts";
 import { CHILD_ENTRY, type Child, type ChildEntry, type Notice, type Report, restoreChildren, restoreReports } from "./children.ts";
 import { type Charge, chargeOf, GUARD_TIMING, type Guard, type GuardTiming, guardChild, guardFile, incidentOf, ownGuards, readGuard, releaseGuard, releaseStranded, strandedGuards } from "./guardian.ts";
 import { detectHost, hostOps, killEnding, RollbackFailed } from "./host.ts";
+import { MAX_MODEL, type Metrics } from "./metrics.ts";
 import { watchChild } from "./monitor.ts";
 import { agentDir, buildPiArgs, loadProfileFile, resolvePaths, resolveProfiles, trustedFolder } from "./profiles.ts";
 import { flat, idOf, type Item, label, MAX_BATCH, makeReport, renderItem, renderMessage, renderStranded, steeringText, WHOLE } from "./report.ts";
@@ -28,6 +30,8 @@ const PAGE = 20;
 const MAX_PLACE = 100;
 /** Longest list of tool names that a reply or the details of `list` show, in bytes. */
 const MAX_TOOLS = 300;
+/** What a reply and a row call the harness a child runs in. */
+const HARNESS = { app: "Herdr App", tui: "Herdr TUI" } as const;
 
 /** Delays in milliseconds. Pi passes none, so these are the defaults. Tests pass shorter ones. A guardian's are `guardMs` and `giveUpMs`. */
 export interface Timing extends GuardTiming {
@@ -69,8 +73,8 @@ const parameters = Type.Object({
 
 type Params = Static<typeof parameters>;
 
-/** A verdict without what the child wrote: the reply and the error text stay in the session file. */
-type Recorded = Omit<Verdict, "text" | "detail">;
+/** A verdict without what the child wrote: the reply and the error text stay in the session file. What the session cost is the report's `metrics`. */
+type Recorded = Omit<Verdict, "text" | "detail" | "metrics">;
 
 /**
  * A child as the details of `list` hold it: the record, with how many messages it was sent in place of their text, which is
@@ -92,10 +96,12 @@ export interface Details {
 
 /**
  * The details of a subagent-result message: one entry per child in it. A notice is a child that needs attention but has no
- * result yet. A message about stranded children has no results, and names their incidents instead, so that a transcript tells which it holds.
+ * result yet. `metrics` are what the child's session said when its verdict was made, so that a report sent again later says the
+ * same: a message of an earlier version has none. A message about stranded children has no results, and names their incidents
+ * instead, so that a transcript tells which it holds.
  */
 export interface Delivered {
-	results: Array<{ child: Child; verdict: Recorded; notice?: Notice }>;
+	results: Array<{ child: Child; verdict: Recorded; notice?: Notice; metrics?: Metrics }>;
 	stranded?: string[];
 }
 
@@ -125,7 +131,7 @@ function toolList(tools: readonly string[]): string[] {
 const toolText = (tools: readonly string[]) => toolList(tools).join(",") || "none";
 
 function withoutReply(verdict: Verdict): Recorded {
-	const { text: _reply, detail: _detail, ...rest } = verdict;
+	const { text: _reply, detail: _detail, metrics: _metrics, ...rest } = verdict;
 	return rest;
 }
 
@@ -297,6 +303,9 @@ export default function (pi: ExtensionAPI, { queued, ...delays }: Partial<Timing
 	const where = (child: Child) =>
 		child.host === "app" ? `App terminal ${child.address}` : `Herdr tab ${child.tabId}, pane ${child.paneId}`;
 
+	/** What a reply says of what the child runs on: its harness, and its model when its record has one. */
+	const runsOn = (child: Child) => `Harness: ${HARNESS[child.host]}.${child.model ? ` Model: ${child.model}.` : ""}`;
+
 	/**
 	 * A steer sent before steers carried their round is told by its words: it is in the file when exactly one message in the
 	 * extension's envelope there has them, and the child was sent them once. A message that only came through hc, from any
@@ -316,7 +325,7 @@ export default function (pi: ExtensionAPI, { queued, ...delays }: Partial<Timing
 		// The child has not taken the last steer in, so the reply in its file is an older round's. A reply written after
 		// the steer was sent is the answer all the same, though the steer was never recorded.
 		if (verdict.repliedAt !== undefined && child.steerAt !== undefined && verdict.repliedAt > child.steerAt) return { ...verdict, unconfirmed: true };
-		return { status: "pending", steering: verdict.steering, sessionFile: verdict.sessionFile };
+		return { status: "pending", steering: verdict.steering, sessionFile: verdict.sessionFile, ...(verdict.metrics ? { metrics: verdict.metrics } : {}) };
 	};
 
 	/** The parent has no use for a report of this child's current round: it is dropped, whether waiting or on its way. */
@@ -356,7 +365,14 @@ export default function (pi: ExtensionAPI, { queued, ...delays }: Partial<Timing
 			for (const { child } of batch) outbox.delete(child.sessionDir);
 			// The parent is woken unless every child in the batch has an interim reply. A failure and a notice have no reply, so they wake it.
 			const wake = batch.some(({ report }) => !WAITING.test(report.verdict.text ?? ""));
-			const details: Delivered = { results: batch.map(({ child, report, notice }) => ({ child, verdict: withoutReply(report.verdict), ...(notice ? { notice } : {}) })) };
+			const details: Delivered = {
+				results: batch.map(({ child, report, notice }) => ({
+					child,
+					verdict: withoutReply(report.verdict),
+					...(notice ? { notice } : {}),
+					...(report.metrics ? { metrics: report.metrics } : {}),
+				})),
+			};
 			pi.sendMessage<Delivered>(
 				{
 					customType: RESULT_MESSAGE,
@@ -607,6 +623,8 @@ export default function (pi: ExtensionAPI, { queued, ...delays }: Partial<Timing
 			sessionDir,
 			outlive: params.outlive ?? false,
 			tools,
+			model: clip(model, MAX_MODEL),
+			startedAt: Date.now(),
 			status: "pending",
 			steers: [],
 			round: 0,
@@ -659,7 +677,7 @@ export default function (pi: ExtensionAPI, { queued, ...delays }: Partial<Timing
 			persist("start", child);
 			arm(child);
 			return reply(
-				`Started "${name}" on ${where(child)}. Tools: ${toolText(tools)}. Session dir: ${sessionDir}. Its result will arrive as a subagent-result message; do not poll.${warnings.map((warning) => `\nNote: ${clip(warning, 300)}`).join("")}`,
+				`Started "${name}" on ${where(child)}. ${runsOn(child)} Tools: ${toolText(tools)}. Session dir: ${sessionDir}. Its result will arrive as a subagent-result message; do not poll.${warnings.map((warning) => `\nNote: ${clip(warning, 300)}`).join("")}`,
 				{ action: "start", child },
 			);
 		});
@@ -739,7 +757,7 @@ export default function (pi: ExtensionAPI, { queued, ...delays }: Partial<Timing
 			// A steer starts a new round, so the monitor starts over: no pause carried over, no episode, nothing reported yet.
 			arm(child);
 			return reply(
-				`Sent to "${child.name}" (id ${idOf(child)}, round ${child.round}). Its next result will arrive as a subagent-result message; do not poll. A report of an earlier round may still arrive, and is superseded by this round's.`,
+				`Sent to "${child.name}" (id ${idOf(child)}, round ${child.round}). ${runsOn(child)} Its next result will arrive as a subagent-result message; do not poll. A report of an earlier round may still arrive, and is superseded by this round's.`,
 				{ action: "steer", child },
 			);
 		});
@@ -805,7 +823,8 @@ export default function (pi: ExtensionAPI, { queued, ...delays }: Partial<Timing
 			const note = child.status === "pending" && child.hostNote ? `, host said: ${flat(child.hostNote, 300)}` : "";
 			const left = elsewhere.get(child.sessionDir);
 			// The place is cut to a size, and the note comes after the tools, so that what the row's size cuts is the end of the row, and never the names the details show.
-			const row = `- ${child.name}: ${child.status}, ${clip(where(child), MAX_PLACE)}, tools: ${toolText(child.tools)}${left ? ` [${left.why}]` : ""}, outlive: ${child.outlive}, session dir: ${child.sessionDir}${note}`;
+			// The harness and the model come after the outlive flag for the same reason, and the model is cut to a size in the record.
+			const row = `- ${child.name}: ${child.status}, ${clip(where(child), MAX_PLACE)}, tools: ${toolText(child.tools)}${left ? ` [${left.why}]` : ""}, outlive: ${child.outlive}, harness: ${HARNESS[child.host]}${child.model ? `, model: ${child.model}` : ""}, session dir: ${child.sessionDir}${note}`;
 			return Buffer.byteLength(row) <= MAX_ROW ? row : clip(row, MAX_ROW - Buffer.byteLength("…"));
 		});
 		const last = offset + page.length;
@@ -842,6 +861,9 @@ export default function (pi: ExtensionAPI, { queued, ...delays }: Partial<Timing
 			},
 		}),
 	);
+
+	// A report is drawn as a tool row is: a header and a line for each child, and the whole report once the person expands tool output.
+	pi.registerMessageRenderer(RESULT_MESSAGE, resultCard);
 
 	// A report held here waits for the parent to be between runs. Pi emits `agent_settled` after every run, and a message
 	// sent from its handler starts the next one.

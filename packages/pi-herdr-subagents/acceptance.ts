@@ -2,6 +2,7 @@ import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
 import type { Host } from "./host.ts";
+import { type Metrics, modelOf, withCostOf } from "./metrics.ts";
 import { errorMessage, isRecord } from "./util.ts";
 
 export interface Steering {
@@ -32,6 +33,8 @@ export interface Verdict {
 	/** User messages after the first, in order. */
 	steering: Steering[];
 	sessionFile?: string;
+	/** What the session file says the child's session cost and which model wrote its last reply, as of this read. Left out when it says neither. */
+	metrics?: Metrics;
 }
 
 interface Message {
@@ -50,6 +53,7 @@ export const failedWith = (verdict: Verdict, reason: string): Verdict => ({
 	reason,
 	steering: verdict.steering,
 	sessionFile: verdict.sessionFile,
+	...(verdict.metrics ? { metrics: verdict.metrics } : {}),
 });
 
 function textOf(content: unknown): string {
@@ -91,6 +95,8 @@ function evaluateSession(jsonl: string, host: Host): Verdict {
 	// A complete append always ends in a newline, so a last line without one is still being written.
 	const lines = jsonl.slice(0, jsonl.lastIndexOf("\n") + 1).split("\n");
 	const messages: Message[] = [];
+	let cost: number | undefined;
+	let model: string | undefined;
 	for (const [index, line] of lines.entries()) {
 		if (line.trim() === "") continue;
 		let entry: unknown;
@@ -99,8 +105,11 @@ function evaluateSession(jsonl: string, host: Host): Verdict {
 		} catch {
 			return failed(`session file is malformed (line ${index + 1} is not JSON)`);
 		}
-		if (!isRecord(entry) || entry.type !== "message" || !isRecord(entry.message) || typeof entry.message.role !== "string") continue;
+		if (!isRecord(entry)) continue;
+		cost = withCostOf(cost, entry);
+		if (entry.type !== "message" || !isRecord(entry.message) || typeof entry.message.role !== "string") continue;
 		const { role, content, stopReason, errorMessage: error } = entry.message;
+		if (role === "assistant") model = modelOf(entry.message) ?? model;
 		messages.push({
 			role,
 			text: textOf(content),
@@ -110,6 +119,11 @@ function evaluateSession(jsonl: string, host: Host): Verdict {
 		});
 	}
 
+	return { ...judgeMessages(messages, host), ...(cost !== undefined || model ? { metrics: { ...(cost !== undefined ? { cost } : {}), ...(model ? { model } : {}) } } : {}) };
+}
+
+/** What the messages of a session say of the child, judged as `evaluateSession` reads them. Pure. */
+function judgeMessages(messages: readonly Message[], host: Host): Verdict {
 	const userAt = messages.flatMap((message, index) => (message.role === "user" ? [index] : []));
 	// Pi writes the file a line at a time, so one with no user message yet is a child that has just begun.
 	if (userAt.length === 0) return { status: "pending", steering: [] };

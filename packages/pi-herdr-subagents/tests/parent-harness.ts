@@ -28,6 +28,7 @@ function load(entries: Entries, id: string) {
 		registerTool(tool: { execute: Execute }) {
 			execute = tool.execute;
 		},
+		registerMessageRenderer() {},
 		on(event: string, handler: Handler) {
 			handlers.set(event, handler);
 		},
