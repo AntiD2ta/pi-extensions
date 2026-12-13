@@ -2,7 +2,7 @@ import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, writeF
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import type { TestContext } from "node:test";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, MessageRenderer } from "@earendil-works/pi-coding-agent";
 
 import { CHILD_ENTRY, type Child } from "../children.ts";
 import { GUARD_TIMING } from "../guardian.ts";
@@ -120,6 +120,8 @@ export interface Runtime {
 	sent: Sent[];
 	/** What this runtime told the person through the interface, as `ctx.ui.notify` does. */
 	notified: Array<{ message: string; type?: string }>;
+	/** The renderers this runtime registered for custom messages, by type, as Pi keeps them. */
+	renderers: ReadonlyMap<string, MessageRenderer>;
 	/** Hold messages as Pi's queue does while the parent is busy: they land only when `land` says so. */
 	hold: boolean;
 	/** Land a sent message in the parent's transcript, as Pi does when it takes the message from its queue. */
@@ -237,6 +239,7 @@ export function harness(t: TestContext, host: HostName, options: { timing?: Part
 		const handlers = new Map<string, (event: unknown, ctx: unknown) => Promise<void> | void>();
 		const sent: Sent[] = [];
 		const notified: Runtime["notified"] = [];
+		const renderers = new Map<string, MessageRenderer>();
 		const landed = new Set<number>();
 		const state = { hold: false, holdResults: false, queued: 0 };
 		const heldResults: Array<() => void> = [];
@@ -265,6 +268,9 @@ export function harness(t: TestContext, host: HostName, options: { timing?: Part
 			registerTool(registered: RegisteredTool) {
 				tool = registered;
 			},
+			registerMessageRenderer(customType: string, renderer: MessageRenderer) {
+				renderers.set(customType, renderer);
+			},
 			on(event: string, handler: (event: unknown, ctx: unknown) => Promise<void> | void) {
 				handlers.set(event, handler);
 			},
@@ -292,6 +298,7 @@ export function harness(t: TestContext, host: HostName, options: { timing?: Part
 			},
 			sent,
 			notified,
+			renderers,
 			get hold() {
 				return state.hold;
 			},
@@ -360,6 +367,7 @@ export function harness(t: TestContext, host: HostName, options: { timing?: Part
 		},
 		sent: first.sent,
 		notified: first.notified,
+		renderers: first.renderers,
 		get hold() {
 			return first.hold;
 		},

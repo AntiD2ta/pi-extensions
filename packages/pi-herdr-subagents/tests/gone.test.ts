@@ -337,7 +337,7 @@ test("list hides stopped children unless asked for all of them", async (t) => {
 	await h.call({ action: "stop", name: "review" });
 
 	const shown = await h.call({ action: "list" });
-	assert.equal(shown.content[0].text, `- other: pending, App terminal t-other, tools: read,grep,find,ls, outlive: false, session dir: ${other.sessionDir}`);
+	assert.equal(shown.content[0].text, `- other: pending, App terminal t-other, tools: read,grep,find,ls, outlive: false, harness: Herdr App, model: provider/model, session dir: ${other.sessionDir}`);
 	assert.deepEqual(shown.details.children?.map((child) => child.name), ["other"]);
 	const all = await h.call({ action: "list", all: true });
 	assert.deepEqual(all.details.children?.map((child) => [child.name, child.status]), [["other", "pending"], ["review", "stopped"]], "the running ones first");

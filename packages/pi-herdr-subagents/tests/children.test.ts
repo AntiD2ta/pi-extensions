@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { CHILD_ENTRY, type Child, restoreChildren } from "../children.ts";
+import { CHILD_ENTRY, type Child, restoreChildren, restoreReports } from "../children.ts";
 
 const child = (overrides: Partial<Child> & { name: string }): Child => ({
 	host: "app",
@@ -42,6 +42,17 @@ test("the reply a round's report carries, and how many updates of it were report
 	const [updated, plain] = restoreChildren([entry("report", child({ name: "a", repliedAt: 1234, updates: 2 })), entry("start", child({ name: "b" }))]);
 	assert.deepEqual([updated.repliedAt, updated.updates], [1234, 2]);
 	assert.deepEqual([plain.repliedAt, plain.updates], [undefined, undefined]);
+});
+
+test("the model the child was asked for and when it was launched come back, and a record with neither is still one", () => {
+	const [launched, plain, odd] = restoreChildren([
+		entry("start", child({ name: "a", model: "provider/model", startedAt: 1234 })),
+		entry("start", child({ name: "b" })),
+		entry("start", { ...child({ name: "c" }), model: 7, startedAt: "soon" }),
+	]);
+	assert.deepEqual([launched.model, launched.startedAt], ["provider/model", 1234]);
+	assert.deepEqual([plain.model, plain.startedAt], [undefined, undefined]);
+	assert.deepEqual([odd.name, odd.model, odd.startedAt], ["c", undefined, undefined], "a field of the wrong type is left out, and the record is kept");
 });
 
 // Records written before the current fields existed are not migrated, because nothing shipped with them.
@@ -124,4 +135,24 @@ test("a notice is restored when it is one the monitor can send, and ignored othe
 		entry("start", child({ name: "d" })),
 	]).map((record) => [record.name, record.notice]);
 	assert.deepEqual(kinds, [["a", "blocked"], ["b", "error"], ["c", undefined], ["d", undefined]]);
+});
+
+const kept = (report: unknown) => ({ type: "custom", customType: CHILD_ENTRY, data: { event: "report", child: child({ name: "a" }), report } });
+const verdict = { status: "complete", steering: [] };
+
+test("the metrics a report was made with come back with it, and a report kept by an earlier version has none", () => {
+	const metrics = { durationMs: 60_000, cost: 0.25, model: "anthropic/claude-a" };
+	assert.deepEqual(restoreReports([kept({ round: 1, steered: 1, verdict, metrics })]).get("/agent/subagents/s1/a-AbCdEf")?.metrics, metrics);
+	const zeros = { durationMs: 0, cost: 0 };
+	assert.deepEqual(restoreReports([kept({ round: 1, steered: 1, verdict, metrics: zeros })]).get("/agent/subagents/s1/a-AbCdEf")?.metrics, zeros, "a zero is a number, and is not left out");
+	const before = restoreReports([kept({ round: 1, steered: 1, verdict })]).get("/agent/subagents/s1/a-AbCdEf");
+	assert.equal(before?.round, 1, "it is still a report");
+	assert.ok(before && !("metrics" in before));
+});
+
+test("what is wrong in the metrics of a kept report is left out, not taken as zero, and the report is kept", () => {
+	const wrong = { durationMs: "soon", cost: "free", model: 7 };
+	assert.deepEqual(restoreReports([kept({ round: 1, steered: 0, verdict, metrics: wrong })]).get("/agent/subagents/s1/a-AbCdEf")?.metrics, {});
+	assert.deepEqual(restoreReports([kept({ round: 1, steered: 0, verdict, metrics: { ...wrong, cost: 0.25 } })]).get("/agent/subagents/s1/a-AbCdEf")?.metrics, { cost: 0.25 }, "each field stands on its own");
+	assert.ok(!("metrics" in (restoreReports([kept({ round: 1, steered: 0, verdict, metrics: "many" })]).get("/agent/subagents/s1/a-AbCdEf") ?? {})));
 });

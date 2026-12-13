@@ -3,6 +3,7 @@ import { existsSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 
+import { CHILD_ENTRY } from "../children.ts";
 import { childOf, type Harness, harness, hostNameOf, startParams, untilGuarded, untilUnguarded, wideProfile } from "./harness.ts";
 import { assistant, bounded, until, user, writeSession } from "./support.ts";
 
@@ -167,7 +168,7 @@ test("a stopped child cannot be steered", async (t) => {
 	await assert.rejects(h.call({ action: "steer", name: "review", message: "more" }), /"review" is stopped/);
 });
 
-test("list shows each child's host, place, session dir, outlive flag and last known status", async (t) => {
+test("list shows each child's host, place, model, session dir, outlive flag and last known status", async (t) => {
 	const h = harness(t, "app");
 	const first = childOf(await h.call(startParams));
 	const second = childOf(await h.call({ ...startParams, name: "other", outlive: true, profiles: [] }));
@@ -180,8 +181,8 @@ test("list shows each child's host, place, session dir, outlive flag and last kn
 	assert.equal(
 		result.content[0].text,
 		[
-			`- review: complete, App terminal t-review, tools: read,grep,find,ls, outlive: false, session dir: ${first.sessionDir}`,
-			`- other: stopped, App terminal t-other, tools: none, outlive: true, session dir: ${second.sessionDir}`,
+			`- review: complete, App terminal t-review, tools: read,grep,find,ls, outlive: false, harness: Herdr App, model: provider/model, session dir: ${first.sessionDir}`,
+			`- other: stopped, App terminal t-other, tools: none, outlive: true, harness: Herdr App, model: provider/model, session dir: ${second.sessionDir}`,
 		].join("\n"),
 	);
 	assert.deepEqual(result.details.children?.map((child) => [child.name, child.status]), [["review", "complete"], ["other", "stopped"]]);
@@ -192,7 +193,7 @@ test("list names the TUI tab and pane", async (t) => {
 	const child = childOf(await h.call(startParams));
 	assert.equal(
 		(await h.call({ action: "list" })).content[0].text,
-		`- review: pending, Herdr tab w1:t-review, pane w1:p-review, tools: read,grep,find,ls, outlive: false, session dir: ${child.sessionDir}`,
+		`- review: pending, Herdr tab w1:t-review, pane w1:p-review, tools: read,grep,find,ls, outlive: false, harness: Herdr TUI, model: provider/model, session dir: ${child.sessionDir}`,
 	);
 });
 
@@ -338,6 +339,42 @@ test("the tools of a child, and its paths, are cut to a size in a reply that sta
 	assert.ok(deep.length > 600);
 	assert.equal(Buffer.byteLength(listed.cwd), 500 + ellipsis, "a path is cut at the size of a row");
 	assert.ok(JSON.stringify(listed).length < 2_000, `${JSON.stringify(listed).length} bytes for one child`);
+});
+
+test("a long model name is cut in the record, in the reply to start, in a row and in the details of list, the row still shows every tool, and the child gets the whole name", async (t) => {
+	const h = harness(t, "app");
+	const tools = wideProfile(h);
+	const model = `provider/${"m".repeat(5000)}`;
+	const started = await h.call({ ...startParams, profiles: ["wide"], model });
+
+	const shown = childOf(started).model ?? "";
+	assert.ok(shown.startsWith("provider/mmm") && Buffer.byteLength(shown) <= 100 + Buffer.byteLength("…"), `${Buffer.byteLength(shown)} bytes`);
+	assert.ok(started.content[0].text.includes(`Model: ${shown}.`));
+	assert.ok(h.calls()[0].includes(model), "the launch has the model as it was asked for");
+	const listing = await h.call({ action: "list" });
+	const [row] = listing.content[0].text.split("\n");
+	const [listed] = listing.details.children ?? [];
+	assert.equal(listed.model, shown);
+	assert.ok(Buffer.byteLength(row) <= 500, `${Buffer.byteLength(row)} bytes`);
+	assert.ok(row.includes(`, tools: ${listed.tools.join(",")}, outlive: false, harness: Herdr App, model: provider/mmm`), "every tool the details show, then the harness and the start of the model");
+	assert.ok(tools.length > listed.tools.length - 1, "the tools were cut as before");
+});
+
+test("a record from before the model was kept has none to show, and a row and the reply to steer leave it out", async (t) => {
+	const h = harness(t, "app");
+	await h.start();
+	await h.call(startParams);
+	await h.shutdown("reload");
+	for (const entry of h.session.entries) {
+		if (entry.customType === CHILD_ENTRY) delete (entry.data as { child: Record<string, unknown> }).child.model;
+	}
+
+	const next = h.load();
+	await next.start("reload");
+	const row = (await next.call({ action: "list" })).content[0].text;
+	assert.ok(row.includes(", outlive: false, harness: Herdr App, session dir: "), row);
+	assert.ok(!row.includes("model"));
+	assert.match((await next.call({ action: "steer", name: "review", message: "more" })).content[0].text, /^Sent to "review" \(id [\w-]+, round 1\)\. Harness: Herdr App\. Its next result/);
 });
 
 test("a child with no tools shows none, in a reply and in the details", async (t) => {

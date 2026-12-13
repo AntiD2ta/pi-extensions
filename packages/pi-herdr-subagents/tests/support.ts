@@ -238,11 +238,37 @@ export const user = (text: string): Entry => message({ role: "user", content: [{
 export const assistant = (text: string | undefined, stopReason: string, extra: Entry = {}): Entry =>
 	message({ role: "assistant", content: text === undefined ? [] : [{ type: "text", text }], stopReason, ...extra });
 
+/** A message's usage as Pi writes it: its tokens, cache tokens included, and what they cost. */
+export const usage = (input: number, output: number, cost: number, cacheRead = 0, cacheWrite = 0): Entry => ({
+	input,
+	output,
+	cacheRead,
+	cacheWrite,
+	totalTokens: input + output + cacheRead + cacheWrite,
+	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: cost },
+});
+
+/** The fields Pi writes on an assistant message that name its model and what it used. */
+export const spent = (provider: string, model: string, used: Entry): Entry => ({ provider, model, usage: used });
+
+/** The entry, as written at the time `ms`. A report tells how long a round ran from these, so a test sets them from the child's own start. */
+export const at = (entry: Entry, ms: number): Entry => ({ ...entry, timestamp: new Date(ms).toISOString() });
+
 export const toolUse = (): Entry =>
 	message({ role: "assistant", content: [{ type: "toolCall", id: "c1", name: "read", arguments: {} }], stopReason: "toolUse" });
 
 export const toolResult = (): Entry =>
 	message({ role: "toolResult", toolCallId: "c1", toolName: "read", content: [{ type: "text", text: "file" }], isError: false });
+
+/** What a child's session holds when it works through a tool and then answers, 20 and 90 seconds after `started`, with the usage of both replies. */
+export const metered = (started: number): Entry[] => [
+	user("task"),
+	at(assistant(undefined, "toolUse", spent("anthropic", "claude-a", usage(100, 20, 0.5, 1000, 50))), started + 20_000),
+	toolResult(),
+	at(assistant("no findings at all", "stop", spent("anthropic", "claude-b", usage(10, 10, 0.25))), started + 90_000),
+];
+/** What `metered` cost in all. The costs are powers of two, so that their sum is exact. */
+export const meteredCost = 0.75;
 
 export const jsonl = (entries: Entry[]): string => entries.map((entry) => `${JSON.stringify(entry)}\n`).join("");
 

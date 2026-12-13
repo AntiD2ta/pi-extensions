@@ -44,6 +44,14 @@ test("App: start runs a background child under the caller and records its addres
 	assert.match(result.content[0].text, /Its result will arrive as a subagent-result message; do not poll\./);
 });
 
+for (const [host, harnessName] of [["app", "Herdr App"], ["tui", "Herdr TUI"]] as const) {
+	test(`${host}: the reply to start names the harness and the model the child runs on`, async (t) => {
+		const h = harness(t, host);
+		const { text } = (await h.call(startParams)).content[0];
+		assert.match(text, new RegExp(`^Started "review" on [^\\n]*?\\. Harness: ${harnessName}\\. Model: provider/model\\. Tools: read,grep,find,ls\\. Session dir: `));
+	});
+}
+
 test("a tool result keeps the child as it was, not as it becomes", async (t) => {
 	const h = harness(t, "app");
 	const started = await h.call(startParams);
