@@ -7,7 +7,7 @@
 - **Subscription usage segment** — Added the opt-in `usage` segment, which shows one finite subscription usage window (`powerline.usage.windowHours`, default 5) as spent percentage plus an hourglass and the time left until it resets. It reads Pi's provider-normalized usage reports, never credentials, and hides itself on ineligible accounts and on Pi builds that cannot report usage.
 
 ### Changed
-- **Pi peer range.** Capped the three Pi peers at `<1.8.0`, the newest Pi the workspace tests and typecheck run on (PI-90). Requested by [@AntiD2ta](https://github.com/AntiD2ta).
+- **Pi peer range.** Capped the three Pi peers at `<1.10.0`. The workspace tests and typecheck run on Pi 1.9.1 (PI-90, PI-93). Requested by [@AntiD2ta](https://github.com/AntiD2ta).
 - **Editor stash shortcut.** Changed the stash shortcut from `Alt+S` to `Cmd+B` and removed the retired sharp-S compatibility setting.
 - **Upstream sync.** Updated the source copy to `v0.17.1`.
 

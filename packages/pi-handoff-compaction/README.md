@@ -88,7 +88,7 @@ Add `packages/pi-powerline-footer/index.ts` to load both. Use an empty `extensio
 
 ## Supported Pi versions
 
-The peer range is `>=0.87.0 <1.8.0`. The workspace tests run on Pi 1.7.0, which the root devDependencies pin. The package suite and typecheck also pass on every published release from 0.87.0 through 1.7.0, except that Pi 1.0.1 through 1.1.0 pass only when Pi's internal `@earendil-works/*` packages are pinned to the same release. Those Pi releases declare them with caret ranges, so a plain install pulls newer internal releases and Pi fails to load.
+The peer range is `>=0.87.0 <1.10.0`. The workspace tests run on Pi 1.9.1, which the root devDependencies pin. The package suite and typecheck also pass on every published release from 0.87.0 through 1.9.0, except that Pi 1.0.1 through 1.1.0 pass only when Pi's internal `@earendil-works/*` packages are pinned to the same release. Those Pi releases declare them with caret ranges, so a plain install pulls newer internal releases and Pi fails to load.
 
 Releases 0.84.3 through 0.86.1 fail the suite. The failure that remains through 0.86.1 is in Pi's own overflow recovery, which keeps the overflowed attempt in the session context until 0.87.0.
 
