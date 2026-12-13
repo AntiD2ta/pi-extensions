@@ -11,6 +11,9 @@ import { createHandoffPrompt } from "./handoff-prompt.ts";
 const handoffBoundaryEntryType = "handoff-compaction-boundary";
 const neutralCompactionSummary = "The prior task state was externalized. Follow the next user message.";
 const coordinationChannel = "pi-handoff-compaction:v1";
+// Pi starts a prompt in the background and only logs a rejection, such as missing credentials, so neither a throw nor an event reports it.
+// A prompt whose run has not started after this wait counts as rejected. The wait outlasts the slow `input` hooks of other extensions, such as the MCP adapter's 30 second wait for its servers.
+const promptStartWindowMs = 60_000;
 type HandoffTrigger = "manual" | "threshold" | "overflow";
 type HandoffOperation = {
 	phase: "awaiting-cancellation" | "awaiting-handoff" | "awaiting-settlement" | "awaiting-builtin-start" | "awaiting-builtin-compaction" | "awaiting-replacement" | "awaiting-continuation" | "awaiting-continuation-start";
@@ -105,6 +108,8 @@ export default function handoffCompaction(pi: ExtensionAPI) {
 	let automaticAttemptId = 0;
 	// The continuation run is an ordinary run, so the operation ends when it starts. This is what is left to say that the run stopped.
 	let continuationRun: { handoffPath: string; stopped: boolean } | undefined;
+	// Fails the operation when the run of the prompt it sent does not start.
+	let promptWatch: ReturnType<typeof setTimeout> | undefined;
 
 	pi.events?.on?.(coordinationChannel, (event) => {
 		if (typeof event !== "object" || event === null
@@ -278,10 +283,21 @@ export default function handoffCompaction(pi: ExtensionAPI) {
 			return;
 		}
 		handoff.phase = "awaiting-settlement";
+		sendPrompt(ctx, handoff, createHandoffPrompt(handoff), "the handoff turn could not be started");
+	}
+
+	// `pi.sendUserMessage` throws when the extension context is stale. Pi rejects a prompt later and only logs it, so the operation also fails when no run starts in time.
+	function sendPrompt(ctx: ExtensionContext, handoff: HandoffOperation, prompt: string, failure: string) {
+		promptWatch = setTimeout(() => {
+			// The continuation's run ends its operation when it starts, which leaves nothing to fail.
+			if (operation === handoff) reportHandoffFailure(ctx, failure);
+		}, promptStartWindowMs);
+		// The wait must not keep the process alive.
+		promptWatch.unref();
 		try {
-			pi.sendUserMessage(createHandoffPrompt(handoff));
+			pi.sendUserMessage(prompt);
 		} catch {
-			reportHandoffFailure(ctx, "the handoff turn could not be started");
+			reportHandoffFailure(ctx, failure);
 		}
 	}
 
@@ -322,6 +338,8 @@ export default function handoffCompaction(pi: ExtensionAPI) {
 	});
 
 	pi.on("agent_start", (_event, ctx) => {
+		// The handoff turn started, so Pi did not reject its prompt.
+		if (operation?.phase === "awaiting-settlement") clearTimeout(promptWatch);
 		// The continuation is an ordinary run from here: Pi's threshold checks, the mid-run cut, the queue check and the 90 percent trigger apply to it. The operation that cancelled them ends.
 		if (operation?.phase === "awaiting-continuation-start") {
 			continuationRun = { handoffPath: operation.handoffPath, stopped: false };
@@ -474,11 +492,7 @@ export default function handoffCompaction(pi: ExtensionAPI) {
 					const continuationPrompt = `Read and follow ${completedOperation.handoffPath}`;
 					operation.phase = "awaiting-continuation";
 					operation.continuationPrompt = continuationPrompt;
-					try {
-						pi.sendUserMessage(continuationPrompt);
-					} catch {
-						reportHandoffFailure(ctx, "the continuation prompt could not be started");
-					}
+					sendPrompt(ctx, operation, continuationPrompt, "the continuation prompt could not be started");
 				},
 				onError: () => {
 					if (operation === completedOperation) reportHandoffFailure(ctx, "the replacement compaction failed");
