@@ -153,8 +153,9 @@ test("cd command uses session replacement instead of private cwd mutation", () =
 });
 
 // Runs `/cd` on a real Pi runtime, so Pi's own session switch decides which session directory the new session uses.
-// The explicit session directory is what `pi --session-dir <dir>` sets up. Returns what `/resume` offers afterwards.
-async function cdThroughPi(t: TestContext, options: { explicitSessionDir: boolean }) {
+// The session directory is what `pi --session-dir <dir>` sets up. Pi keeps a relative one as typed, so that case
+// first changes into the project folder, where the flag would be typed. Returns what `/resume` offers afterwards.
+async function cdThroughPi(t: TestContext, options: { sessionDir: "absolute" | "relative" | "default" }) {
   const root = mkdtempSync(join(tmpdir(), "powerline-cd-resume-"));
   const agentDir = join(root, "agent");
   const project = join(root, "project");
@@ -189,7 +190,9 @@ async function cdThroughPi(t: TestContext, options: { explicitSessionDir: boolea
     return { ...(await createAgentSessionFromServices({ services, sessionManager, sessionStartEvent })), services, diagnostics: services.diagnostics };
   };
 
-  const original = SessionManager.create(project, options.explicitSessionDir ? join(root, "sessions") : undefined);
+  if (options.sessionDir === "relative") process.chdir(project);
+  const sessionDir = { absolute: join(root, "sessions"), relative: "sessions", default: undefined }[options.sessionDir];
+  const original = SessionManager.create(project, sessionDir);
   original.appendMessage({ role: "user", content: "hello", timestamp: Date.now() });
   original.appendMessage(fauxAssistantMessage("hi"));
   const originalSessionId = original.getSessionId();
@@ -227,20 +230,23 @@ async function cdThroughPi(t: TestContext, options: { explicitSessionDir: boolea
     originalSessionId,
     sessionId: resumed.getSessionId(),
     cwd: resumed.getCwd(),
+    processCwd: process.cwd(),
     currentFolder: await SessionManager.list(resumed.getCwd(), resumed.getCustomSessionDir()),
     allProjects: await SessionManager.listAll(resumed.getCustomSessionDir()),
   };
 }
 
-for (const { storage, explicitSessionDir } of [
-  { storage: "an explicit session directory", explicitSessionDir: true },
-  { storage: "the default session folders", explicitSessionDir: false },
-]) {
+for (const { storage, sessionDir } of [
+  { storage: "an explicit session directory", sessionDir: "absolute" },
+  { storage: "a relative session directory", sessionDir: "relative" },
+  { storage: "the default session folders", sessionDir: "default" },
+] as const) {
   test(`a session forked by /cd shows in /resume with ${storage}`, async (t) => {
-    const found = await cdThroughPi(t, { explicitSessionDir });
+    const found = await cdThroughPi(t, { sessionDir });
 
     assert.notEqual(found.sessionId, found.originalSessionId, `/cd did not switch sessions: ${found.reports.join("; ")}`);
     assert.equal(realpathSync(found.cwd), realpathSync(found.target));
+    assert.equal(realpathSync(found.processCwd), realpathSync(found.target), "the lookups run after /cd changed the process directory");
     assert.ok(found.currentFolder.some((session) => session.id === found.sessionId), "the current-folder view lists the forked session");
     assert.ok(found.allProjects.some((session) => session.id === found.sessionId), "the all-projects view lists the forked session");
   });
