@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Keep the standard OSC 133 prompt markers on the boxed user message where Pi drops them before the terminal (Pi 1.5.0 and later), so Ctrl+Up and Ctrl+Down in Pi's fullscreen view jump to it. Earlier releases pass the markers to the terminal in regular mode, where Rex and iTerm2 stop showing the working status, so the box leaves them out there. The fork-only `P;pi-user` mark is still added only when Pi has the `tui.altScreen.userPrompt` binding. Local change.
 - Redraw boxed user messages when Pi invalidates its chat, for example after a Mermaid rendering mode or theme change in `/settings`. They kept their old drawing while the width stayed the same. Local change.
 - Render the boxed user message with the Markdown options Pi gives its own user message: ordered-list markers, backslash escapes, Markdown transformers, and code fence chrome. Local change.
+- Keep Pi's prompt snippet and guidelines on the `read`, `edit`, `write`, `grep`, `find` and `ls` overrides. They registered without them, so Pi left these tools out of the system prompt's tool list and dropped guidelines such as "Use read to examine files instead of cat or sed." The overrides now take them from Pi's `create*ToolDefinition` factories, because the tools from `createReadTool` and its siblings carry none. `bash` already kept its own. Local change.
 
 ## [0.5.0] - 2026-07-03
 
