@@ -294,7 +294,7 @@ const guardianArgs = (...args: string[]) => ["--experimental-strip-types", fileU
 /** How long each try at running a node on this file may take, in order. The first is the limit there was before, and the tries add up to 35 s: the longest Pi waits for a node, once in each `PROBE_REUSE_MS`. */
 const PROBE_MS = [5000, 10_000, 20_000];
 
-/** How long what a node answered is reused for the next child, whichever the answer was. Short, because an upgrade can remove a node that worked. */
+/** How long a success or a timeout of a node is reused for the next child. Short, because an upgrade can remove a node that worked. */
 const PROBE_REUSE_MS = 30_000;
 
 /** What each node last answered and when, by the node and the PATH that finds it: a bare `node` is the first one on the PATH. The time is monotonic, so a clock set back cannot stretch an answer. */
@@ -302,16 +302,17 @@ const probed = new Map<string, { at: number; cause: string | undefined }>();
 
 /**
  * Why this node cannot run the guardian, or undefined when it can. A resume guards its children one after the other, and a node that
- * never answers would block Pi for all of `PROBE_MS` for each of them. So the answer, a failure too, is reused for `reuseMs`, and only
- * the first child waits. It is reused no longer, because an upgrade can remove a node that worked: one that is gone by the next start
- * is found out then, and one that goes within `reuseMs` gives no pid when the guardian is spawned.
+ * never answers would block Pi for all of `PROBE_MS` for each of them. So a success and a timeout are reused for `reuseMs`, and only
+ * the first child waits. Any other failure returns at once, so it is not kept and the next child runs the node again: one that was
+ * only being replaced works as soon as it is back. A success is reused no longer, because an upgrade can remove a node that worked: one
+ * that is gone by the next start is found out then, and one that goes within `reuseMs` gives no pid when the guardian is spawned.
  */
 function nodeProblem(node: string, limits: readonly number[], reuseMs: number): string | undefined {
 	const key = `${node}\n${process.env.PATH ?? ""}`;
 	const last = probed.get(key);
 	if (last && performance.now() - last.at < reuseMs) return last.cause;
 	const cause = probeNode(node, limits);
-	probed.set(key, { at: performance.now(), cause });
+	if (cause === undefined || cause === "ETIMEDOUT") probed.set(key, { at: performance.now(), cause });
 	return cause;
 }
 
