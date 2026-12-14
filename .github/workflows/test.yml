@@ -5,6 +5,10 @@ on:
     branches: [main]
   pull_request:
 
+env:
+  # Runs Powerline's real-SDK compaction test against the installed devDependency; unset, it is skipped.
+  PI_COMPACTION_SDK: ${{ github.workspace }}/node_modules/@earendil-works/pi-coding-agent/dist/index.js
+
 jobs:
   test:
     name: test (${{ matrix.os }})
