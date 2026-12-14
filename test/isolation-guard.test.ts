@@ -53,6 +53,14 @@ for (const call of [
 	"fs.readFileSync(new URL('file://' + dir + '/settings.json'))",
 	"fs.writeFileSync(dir + '/vibes.txt', 'x')",
 	"fs.renameSync(scratch, dir + '/moved.json')",
+	"fs.promises.readFile(new URL('file://' + dir + '/settings.json'))",
+	"fs.statSync({ href: 'file://' + dir + '/settings.json', protocol: 'file:', pathname: dir + '/settings.json', hostname: '' })",
+	"fs.readFileSync(Buffer.from(dir + '/settings.json'))",
+	"fs.readFileSync(new Uint8Array(Buffer.from(dir + '/settings.json')))",
+	"fs.promises.readFile(Buffer.from(dir + '/settings.json'))",
+	"fs.renameSync(scratch, Buffer.from(dir + '/moved.json'))",
+	"fs.realpathSync.native(dir)",
+	"fs.realpath.native(dir, () => {})",
 ]) {
 	test(`${call} in the agent dir fails the suite while a test file loads`, () => {
 		const { status, output } = guarded([touch], { FIXTURE_CALL: call });
@@ -61,6 +69,12 @@ for (const call of [
 		assert.match(output, /^PI_CODING_AGENT_DIR \(/m);
 	});
 }
+
+test("a path that fs rejects is passed through, so existsSync still answers false", () => {
+	const { status, output } = guarded([touch], { FIXTURE_CALL: "fs.existsSync(new URL('file://remote-host/x')) === false || process.exit(7)" });
+
+	assert.equal(status, 0, output);
+});
 
 test("a sibling of a seeded directory is not a seeded location", () => {
 	const { status, output } = guarded([touch], { FIXTURE_CALL: "fs.existsSync(dir + '-sibling/settings.json')" });

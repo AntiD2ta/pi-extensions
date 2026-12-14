@@ -19,9 +19,16 @@ function install({ log, checkout, roots }) {
 	// Functions whose second argument is also a path.
 	const twoPaths = /^(rename|copyFile|cp|link|symlink)(Sync)?$/;
 
+	// fs takes a string, any Uint8Array such as a Buffer, and any object shaped like a file URL,
+	// whichever realm made it.
 	function pathOf(arg) {
-		if (typeof arg === "string") return arg;
-		if (arg instanceof URL) return arg.protocol === "file:" ? fileURLToPath(arg) : undefined;
+		try {
+			if (typeof arg === "string") return arg;
+			if (ArrayBuffer.isView(arg)) return Buffer.from(arg.buffer, arg.byteOffset, arg.byteLength).toString();
+			if (arg && typeof arg === "object" && typeof arg.href === "string" && arg.protocol === "file:") return fileURLToPath(arg);
+		} catch {
+			// fs rejects it too, and some calls, such as existsSync, answer false instead of throwing. The guard must not change what the suite sees.
+		}
 		return undefined;
 	}
 
@@ -55,16 +62,21 @@ function install({ log, checkout, roots }) {
 		}
 	}
 
+	function wrap(op, name, original) {
+		const wrapped = function (...args) {
+			record(op, name, args);
+			return Reflect.apply(original, this, args);
+		};
+		Object.defineProperties(wrapped, Object.getOwnPropertyDescriptors(original));
+		// realpath and realpathSync carry a `native` variant, which the copy above would hand out unwrapped.
+		if (typeof original.native === "function") wrapped.native = wrap(`${op}.native`, name, original.native);
+		return wrapped;
+	}
+
 	for (const [target, label] of [[fs, "fs"], [fsPromises, "fs/promises"]]) {
 		for (const name of Object.keys(target)) {
-			const original = target[name];
-			if (typeof original !== "function" || !/^[a-z]/.test(name)) continue;
-			const wrapped = function (...args) {
-				record(`${label}.${name}`, name, args);
-				return Reflect.apply(original, this, args);
-			};
-			Object.defineProperties(wrapped, Object.getOwnPropertyDescriptors(original));
-			target[name] = wrapped;
+			if (typeof target[name] !== "function" || !/^[a-z]/.test(name)) continue;
+			target[name] = wrap(`${label}.${name}`, name, target[name]);
 		}
 	}
 	syncBuiltinESMExports();
