@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const guardDir = join(dirname(fileURLToPath(import.meta.url)), "isolation-guard");
 const fixtures = join(guardDir, "fixtures");
@@ -127,13 +127,24 @@ test("an access made only by code outside the checkout is not the suite's, as wi
 	assert.equal(status, 0, output);
 });
 
-test("the outer world is removed afterwards and the caller's NODE_OPTIONS survive", () => {
-	const { status, output } = guarded(["-e", "console.log(process.env.HOME, process.env.NODE_OPTIONS)"], { NODE_OPTIONS: "--max-old-space-size=512" });
-	const [home, options] = output.split("\n")[0].split(" ", 2);
+test("the seeded world sits under the caller's TMPDIR, spaces included, and is removed afterwards", (t) => {
+	const parent = mkdtempSync(join(tmpdir(), "guard tmp with spaces-"));
+	t.after(() => rmSync(parent, { recursive: true, force: true }));
+	const script = [
+		"const fs = require('node:fs'), path = require('node:path');",
+		"console.log(JSON.stringify({ home: process.env.HOME, options: process.env.NODE_OPTIONS,",
+		"  seeded: fs.existsSync(path.join(process.env.HOME, '.agents', 'skills', 'outer-home', 'SKILL.md')) }));",
+	].join("\n");
+	const { status, output } = guarded(["-e", script], { NODE_OPTIONS: "--max-old-space-size=512", TMPDIR: parent });
+	const seen = JSON.parse(output.split("\n")[0]) as { home: string; options: string; seeded: boolean };
+	const world = dirname(seen.home);
 
 	assert.equal(status, 0, output);
-	assert.equal(existsSync(home), false);
-	assert.equal(options, "--max-old-space-size=512");
+	assert.equal(dirname(world), realpathSync(parent));
+	assert.match(basename(world), /^pi-guard-/);
+	assert.equal(seen.seeded, true);
+	assert.equal(seen.options, `--max-old-space-size=512 --import=${pathToFileURL(join(guardDir, "recorder.mjs")).href}`);
+	assert.equal(existsSync(world), false);
 });
 
 test("a failing suite keeps its own exit status", () => {
