@@ -69,6 +69,15 @@ test("a trusted project makes the reload read an ancestor .agents/skills and fai
 	assert.match(output, /^ancestor \.agents\/skills \(/m);
 });
 
+test("an untrusted project still reads the ancestor AGENTS.md while context discovery is on, and fails the suite", () => {
+	const { status, output } = guarded(["--test", reload], { FIXTURE_HOME: "temp", FIXTURE_TRUST: "untrusted", FIXTURE_CONTEXT: "on" });
+
+	assert.notEqual(status, 0, output);
+	assert.match(output, /^ancestor AGENTS\.md \(/m);
+	assert.match(output, /reload\.ts/);
+	assert.match(output, /CONTEXT_FILES=\["[^"]*pi-guard-[^"]*\/AGENTS\.md"\]/);
+});
+
 for (const call of [
 	"fs.readFileSync(dir + '/settings.json')",
 	"fs.readdirSync(dir)",

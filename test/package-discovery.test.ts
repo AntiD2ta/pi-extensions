@@ -53,11 +53,13 @@ function createPackageFixture() {
 }
 
 // An untrusted project keeps the loader out of the .agents/skills directories above the temp dir.
+// Context files are read from every ancestor directory whatever the trust, so discovery is off.
 function createResourceLoader(packageDir: string, agentDir: string) {
 	return new DefaultResourceLoader({
 		cwd: packageDir,
 		agentDir,
 		settingsManager: SettingsManager.create(packageDir, agentDir, { projectTrusted: false }),
+		noContextFiles: true,
 	});
 }
 

@@ -70,13 +70,15 @@ When asked to "Pick PI-X":
 
 ## Tests
 
-- Tests must never read the real `~/.pi/agent`, `$HOME`, or an `.agents/skills` above the temp dir.
-  Pi's resource loader reads `$HOME/.agents/skills`, and for a trusted project every ancestor
-  `.agents/skills`, whatever `noSkills` says. `PI_CODING_AGENT_DIR` outranks `HOME` for the agent dir.
-  A test that builds a resource loader or settings manager sets `HOME` to a temp directory, clears
-  `PI_CODING_AGENT_DIR` or points it at one, and passes `{ projectTrusted: false }`. Theme, icon, and
-  settings lookups all go through `HOME`, so a real agent dir outranks the preset colors and icons a
-  test passes in, and the test then fails on that machine only.
+- Tests must never read the real `~/.pi/agent`, `$HOME`, or an `.agents/skills` or `AGENTS.md` above
+  the temp dir. Pi's resource loader reads `$HOME/.agents/skills`, and for a trusted project every
+  ancestor `.agents/skills`, whatever `noSkills` says. It reads the `AGENTS.md` or `CLAUDE.md` of every
+  ancestor directory whatever the trust, unless it gets `noContextFiles: true`. `PI_CODING_AGENT_DIR`
+  outranks `HOME` for the agent dir. A test that builds a resource loader or settings manager sets
+  `HOME` to a temp directory, clears `PI_CODING_AGENT_DIR` or points it at one, passes
+  `{ projectTrusted: false }` to the settings manager and `noContextFiles: true` to the loader. Theme,
+  icon, and settings lookups all go through `HOME`, so a real agent dir outranks the preset colors and
+  icons a test passes in, and the test then fails on that machine only.
 - Preloads live in each package, not in one shared file. A package whose suite reads the agent dir
   before a test body runs, or after it ends, keeps a `tests/setup.ts` that points `HOME` at an empty
   temp directory and clears `PI_CODING_AGENT_DIR`, and its `test` script loads it with `--import`. Keep
@@ -90,9 +92,9 @@ When asked to "Pick PI-X":
   for one shared `PI_CODING_AGENT_DIR`. Extension state written to the agent dir survives into the next
   test in the file.
 - `test/isolation-guard/guard.ts` checks all of it. It runs a suite command against a seeded outer
-  `HOME`, `PI_CODING_AGENT_DIR` and ancestor `.agents/skills`, records every fs access to them from
-  before the first test file loads, and fails on any hit, naming the test file and the call. Run it
-  after you add a test that builds a loader or edit a setup file:
+  `HOME`, `PI_CODING_AGENT_DIR`, and ancestor `.agents/skills` and `AGENTS.md`, records every fs
+  access to them from before the first test file loads, and fails on any hit, naming the test file and
+  the call. Run it after you add a test that builds a loader or edit a setup file:
   `node --experimental-strip-types test/isolation-guard/guard.ts npm test --workspace pi-agent-status`.
   `npm run test:guard` does the same for the whole `npm test`.
 - Reach Pi internals through `packages/pi-powerline-footer/tests/pi-modules.ts`. Never symlink into

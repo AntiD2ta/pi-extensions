@@ -94,6 +94,7 @@ async function createReloadHarness() {
     agentDir,
     settingsManager,
     additionalExtensionPaths: [resolve("index.ts")],
+    noContextFiles: true,
   });
   await loader.reload();
   const errors: Array<{ error: string; stack?: string }> = [];
