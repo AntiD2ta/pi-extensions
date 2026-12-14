@@ -2,6 +2,8 @@
 
 Adds an explicit `request_user_input` tool for Pi agents. The tool records a question, context, a recommended answer, and rationale in the transcript, then ends the current run without opening a modal. Reply through Pi's normal editor with unrestricted free text to continue work.
 
+Supported Pi: `>=0.81.0 <1.10.0`. The tests and the typecheck pass on Pi 1.9.1.
+
 The transcript card uses two columns when the terminal is wide enough and the content fits both columns without a large height imbalance. Narrow or context-heavy requests use one ordered column. Recommended answer and rationale have a tinted background in both layouts.
 
 An unanswered request survives session resume. The first nonblank interactive response records its resolution before Pi stores the user message.
