@@ -101,7 +101,9 @@ When asked to "Pick PI-X":
   empty fixture directory: `process.chdir` in the test, `cwd` for the child. Run the guard after you add
   a test that builds a loader or edit a setup file:
   `node --experimental-strip-types test/isolation-guard/guard.ts npm test --workspace pi-agent-status`.
-  `npm run test:guard` does the same for the whole `npm test`.
+  `npm run test:guard` does the same for the whole `npm test`. The guard supports macOS and Linux. It
+  sets `HOME` and `TMPDIR`, which Windows' `os.homedir()` and `os.tmpdir()` ignore, and CI runs it on
+  Ubuntu only.
 - Reach Pi internals through `packages/pi-powerline-footer/tests/pi-modules.ts`. Never symlink into
   `node_modules`, and never hardcode an install path. `pi-coding-agent` hides its dist layout behind
   `exports`, and its shrinkwrap can nest a second copy of `pi-tui`.
