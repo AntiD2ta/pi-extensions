@@ -10,9 +10,10 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 //
 // The outer world stands in for the developer's machine: a HOME with a ~/.pi/agent and a
 // ~/.agents/skills, a PI_CODING_AGENT_DIR, an MCP_OAUTH_DIR, and an .agents/skills and an AGENTS.md
-// above the temp dir that tests build their directories in. recorder.mjs is preloaded into every
-// Node process the command starts, ahead of any package preload and test file, and logs each fs
-// call that touches the seeded locations. A suite that isolates itself never touches them.
+// above the temp dir that tests build their directories in. It also watches the project MCP config
+// files in the checkout. recorder.mjs is preloaded into every Node process the command starts,
+// ahead of any package preload and test file, and logs each fs call that touches those locations.
+// A suite that isolates itself never touches them.
 //
 // It sees only Node processes that inherit NODE_OPTIONS, and it ignores calls made by code outside
 // the checkout, such as npm reading ~/.npmrc. It does not run on Windows.
@@ -57,12 +58,21 @@ seed(outer, { "AGENTS.md": "Seeded by the isolation guard.\n" });
 seed(temp);
 writeFileSync(log, "");
 
-const roots = [
+// A root is a path, or a path with suffixes: only paths below it that end in one of them count.
+interface Root {
+	name: string;
+	path: string;
+	suffixes?: string[];
+	where?: string;
+}
+const roots: Root[] = [
 	{ name: "outer HOME", path: home },
 	{ name: "PI_CODING_AGENT_DIR", path: agentDir },
 	{ name: "ancestor .agents/skills", path: ancestor },
 	{ name: "ancestor AGENTS.md", path: join(outer, "AGENTS.md") },
 	{ name: "MCP_OAUTH_DIR", path: oauthDir },
+	// The adapter merges <cwd>/.mcp.json and <cwd>/.pi/mcp.json and starts the eager servers they declare.
+	{ name: "checkout project MCP config", path: checkout, suffixes: ["/.mcp.json", "/.pi/mcp.json"], where: ".mcp.json and .pi/mcp.json anywhere in the checkout" },
 ];
 const checkouts = [checkout, pathToFileURL(checkout).href];
 let status = 1;
@@ -100,7 +110,7 @@ function report(hits: Hit[]) {
 	for (const root of roots) {
 		const rootHits = hits.filter((hit) => hit.root === root.name);
 		if (rootHits.length === 0) continue;
-		lines.push(`${root.name} (${shorten(root.path)}): ${rootHits.length}`);
+		lines.push(`${root.name} (${root.where ?? shorten(root.path)}): ${rootHits.length}`);
 		// Group by the file of the suite's own code that made the call, so each leak shows once with an example.
 		const callers = new Map<string, Hit[]>();
 		for (const hit of rootHits) {

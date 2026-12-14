@@ -95,7 +95,11 @@ When asked to "Pick PI-X":
 - `test/isolation-guard/guard.ts` checks all of it. It runs a suite command against a seeded outer
   `HOME`, `PI_CODING_AGENT_DIR`, `MCP_OAUTH_DIR`, and ancestor `.agents/skills` and `AGENTS.md`,
   records every fs access to them from before the first test file loads, and fails on any hit, naming
-  the test file and the call. Run it after you add a test that builds a loader or edit a setup file:
+  the test file and the call. It also watches every `.mcp.json` and `.pi/mcp.json` inside the checkout.
+  pi-mcp-adapter merges the cwd's copies when it loads and starts the eager servers they declare,
+  whatever the project trust, so a test that loads the adapter, or runs a child that does, runs from an
+  empty fixture directory: `process.chdir` in the test, `cwd` for the child. Run the guard after you add
+  a test that builds a loader or edit a setup file:
   `node --experimental-strip-types test/isolation-guard/guard.ts npm test --workspace pi-agent-status`.
   `npm run test:guard` does the same for the whole `npm test`.
 - Reach Pi internals through `packages/pi-powerline-footer/tests/pi-modules.ts`. Never symlink into

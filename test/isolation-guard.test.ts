@@ -26,7 +26,8 @@ const guarded = (nodeArgs: string[], env?: NodeJS.ProcessEnv) =>
 	runGuard([process.execPath, "--experimental-strip-types", ...nodeArgs], env);
 
 // A fixture that leaks on purpose must not run against the machine it is on. The stand-in HOME and
-// agent dir keep even a fixture that fails to refuse away from the real ones.
+// agent dir keep even a fixture that fails to refuse away from the real ones. NODE_OPTIONS is dropped
+// so that running this file under the guard does not preload the recorder into them.
 for (const fixture of [reload, touch]) {
 	for (const [situation, guardEnv] of [
 		["without the guard's environment", undefined],
@@ -37,7 +38,7 @@ for (const fixture of [reload, touch]) {
 			t.after(() => rmSync(standIn, { recursive: true, force: true }));
 			const result = spawnSync(process.execPath, ["--experimental-strip-types", ...(fixture === reload ? ["--test"] : []), fixture], {
 				encoding: "utf8",
-				env: { ...process.env, NODE_TEST_CONTEXT: undefined, PI_ISOLATION_GUARD: guardEnv, HOME: standIn, PI_CODING_AGENT_DIR: join(standIn, "agent"), FIXTURE_CALL: "fs.existsSync(dir)" },
+				env: { ...process.env, NODE_TEST_CONTEXT: undefined, NODE_OPTIONS: undefined, PI_ISOLATION_GUARD: guardEnv, HOME: standIn, PI_CODING_AGENT_DIR: join(standIn, "agent"), FIXTURE_CALL: "fs.existsSync(dir)" },
 				timeout: 120_000,
 			});
 
@@ -75,7 +76,8 @@ test("an untrusted project still reads the ancestor AGENTS.md while context disc
 	assert.notEqual(status, 0, output);
 	assert.match(output, /^ancestor AGENTS\.md \(/m);
 	assert.match(output, /reload\.ts/);
-	assert.match(output, /CONTEXT_FILES=\["[^"]*pi-guard-[^"]*\/AGENTS\.md"\]/);
+	// The nearest ancestor comes last. Under an outer guard the outer world's file comes first.
+	assert.match(output, /CONTEXT_FILES=\[[^\]]*"[^"]*\/pi-guard-[^"/]+\/AGENTS\.md"\]/);
 });
 
 for (const call of [
@@ -119,6 +121,29 @@ for (const call of [
 		assert.match(output, /^MCP_OAUTH_DIR \(/m);
 	});
 }
+
+// The adapter merges <cwd>/.mcp.json and <cwd>/.pi/mcp.json into its config and starts the eager servers
+// they declare, whatever the project trust. A suite whose cwd is inside the checkout must not look there.
+for (const call of [
+	"fs.existsSync(checkout + '/.mcp.json')",
+	"fs.existsSync(checkout + '/.pi/mcp.json')",
+	"fs.existsSync(checkout + '/packages/some-package/.mcp.json')",
+	"fs.readFileSync(checkout + '/packages/some-package/.pi/mcp.json', 'utf8')",
+]) {
+	test(`${call} fails the suite, as a project MCP config read from the checkout does`, () => {
+		const { status, output } = guarded([touch], { FIXTURE_CALL: call });
+
+		assert.notEqual(status, 0, output);
+		assert.match(output, /^checkout project MCP config \(/m);
+	});
+}
+
+test("a file that only ends in .mcp.json, and a project config outside the checkout, are not watched", () => {
+	const call = "[fs.existsSync(checkout + '/not.mcp.json'), fs.existsSync(checkout + '/.pi/mcp.json.bak'), fs.existsSync(scratch.replace('scratch.json', '.mcp.json')), fs.existsSync(scratch.replace('scratch.json', '.pi/mcp.json'))]";
+	const { status, output } = guarded([touch], { FIXTURE_CALL: call });
+
+	assert.equal(status, 0, output);
+});
 
 test("a sibling of a seeded directory is not a seeded location", () => {
 	const { status, output } = guarded([touch], { FIXTURE_CALL: "fs.existsSync(dir + '-sibling/settings.json')" });

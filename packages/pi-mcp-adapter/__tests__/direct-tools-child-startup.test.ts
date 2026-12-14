@@ -1,12 +1,16 @@
 import { execFile } from "node:child_process";
 import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { afterEach, describe, expect, it } from "vitest";
 
 const execFileAsync = promisify(execFile);
 const roots: string[] = [];
+// A bare --import resolves from the child's cwd, which is a temp project dir below.
+const tsxLoader = pathToFileURL(createRequire(import.meta.url).resolve("tsx")).href;
 
 afterEach(async () => {
   await Promise.all(roots.splice(0).map(root => rm(root, { recursive: true, force: true })));
@@ -32,9 +36,11 @@ describe("direct tools in child Pi processes", () => {
 
     const { stdout, stderr } = await execFileAsync(
       process.execPath,
-      ["--import", "tsx", resolve("__tests__/fixtures/direct-tools-child-harness.ts")],
+      ["--import", tsxLoader, resolve("__tests__/fixtures/direct-tools-child-harness.ts")],
       {
-        cwd: process.cwd(),
+        // The adapter merges the cwd's .mcp.json and .pi/mcp.json and starts the eager servers they declare
+        // before the session binds, whatever Pi's project trust says. Run from the empty project, not the package.
+        cwd: projectDir,
         env: {
           ...process.env,
           PI_CODING_AGENT_DIR: agentDir,

@@ -48,7 +48,11 @@ function install({ log, checkout, roots }) {
 			const given = pathOf(arg);
 			if (given === undefined) continue;
 			const path = resolve(given);
-			const root = roots.find((candidate) => path === candidate.path || path.startsWith(candidate.path + sep));
+			const root = roots.find(
+				(candidate) =>
+					(path === candidate.path || path.startsWith(candidate.path + sep)) &&
+					(!candidate.suffixes || candidate.suffixes.some((suffix) => path.endsWith(suffix))),
+			);
 			if (!root) continue;
 			const inside = framesInCheckout();
 			if (inside.length === 0) continue;
