@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { basename, dirname, join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
@@ -23,6 +24,28 @@ function runGuard(command: string[], env: NodeJS.ProcessEnv = {}) {
 // Runs `node --experimental-strip-types <nodeArgs>` under the guard.
 const guarded = (nodeArgs: string[], env?: NodeJS.ProcessEnv) =>
 	runGuard([process.execPath, "--experimental-strip-types", ...nodeArgs], env);
+
+// A fixture that leaks on purpose must not run against the machine it is on. The stand-in HOME and
+// agent dir keep even a fixture that fails to refuse away from the real ones.
+for (const fixture of [reload, touch]) {
+	for (const [situation, guardEnv] of [
+		["without the guard's environment", undefined],
+		["with HOME outside the seeded world", JSON.stringify({ outer: join(tmpdir(), "pi-guard-elsewhere") })],
+	]) {
+		test(`${basename(fixture)} refuses to run ${situation}`, (t) => {
+			const standIn = mkdtempSync(join(tmpdir(), "guard-stand-in-"));
+			t.after(() => rmSync(standIn, { recursive: true, force: true }));
+			const result = spawnSync(process.execPath, ["--experimental-strip-types", ...(fixture === reload ? ["--test"] : []), fixture], {
+				encoding: "utf8",
+				env: { ...process.env, NODE_TEST_CONTEXT: undefined, PI_ISOLATION_GUARD: guardEnv, HOME: standIn, PI_CODING_AGENT_DIR: join(standIn, "agent"), FIXTURE_CALL: "fs.existsSync(dir)" },
+				timeout: 120_000,
+			});
+
+			assert.notEqual(result.status, 0, `${result.stdout}${result.stderr}`);
+			assert.match(`${result.stdout}${result.stderr}`, /only through the isolation guard/);
+		});
+	}
+}
 
 test("a suite that isolates HOME and project trust passes", () => {
 	const { status, output } = guarded(["--test", reload], { FIXTURE_HOME: "temp", FIXTURE_TRUST: "untrusted" });

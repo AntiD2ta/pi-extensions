@@ -3,6 +3,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { DefaultResourceLoader, SettingsManager } from "@earendil-works/pi-coding-agent";
+import { requireSeededWorld } from "./seeded.ts";
+
+requireSeededWorld("reload.ts", process.env.HOME ?? "", tmpdir());
 
 // FIXTURE_HOME=temp points HOME at the test's directory and FIXTURE_TRUST=untrusted passes
 // { projectTrusted: false }, as the isolated suites do. Without either, the reload leaks.

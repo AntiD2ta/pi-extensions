@@ -71,7 +71,7 @@ try {
 			PI_CODING_AGENT_DIR: agentDir,
 			TMPDIR: temp,
 			NODE_OPTIONS: [process.env.NODE_OPTIONS, `--import=${pathToFileURL(join(here, "recorder.mjs")).href}`].filter(Boolean).join(" "),
-			PI_ISOLATION_GUARD: JSON.stringify({ log, checkout: checkouts, roots }),
+			PI_ISOLATION_GUARD: JSON.stringify({ log, checkout: checkouts, roots, outer }),
 		},
 	});
 	if (result.error) console.error(`isolation guard: cannot run ${command}: ${result.error.message}`);
