@@ -24,6 +24,19 @@ jobs:
       - run: npm run typecheck
       - run: npm test
 
+  isolation-guard:
+    name: isolation guard
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - run: npm run prepare:mcp-tests
+      - run: npm run test:guard
+
   pi-tool-display:
     name: pi-tool-display
     runs-on: ubuntu-latest

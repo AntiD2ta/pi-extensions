@@ -61,6 +61,9 @@ When asked to "Pick PI-X":
   lifecycle scripts unless the user asks for them.
 - `npm run typecheck` covers the root and every workspace.
 - `npm test` runs the root tests and every workspace. Run it before you commit code.
+- `npm run test:guard` runs the same `npm test` under the isolation guard (see Tests), and CI runs it
+  in the `isolation guard` job. Like `npm test`, it needs `npm run prepare:mcp-tests` after a clean
+  install, and it takes as long again.
 - One workspace test file, from the package root:
   `node --experimental-strip-types --import ./tests/setup.ts --test tests/<name>.test.ts`
 - To try an extension in Pi, install the checkout with `pi install /absolute/path/to/pi-extensions`.
@@ -79,9 +82,10 @@ When asked to "Pick PI-X":
   temp directory and clears `PI_CODING_AGENT_DIR`, and its `test` script loads it with `--import`. Keep
   both. Importing Powerline reads at load time, and a session's credential checks finish after the test
   that started them, so a per-test `HOME` covers neither. pi-agent-status, pi-handoff-compaction,
-  pi-herdr-subagents and pi-powerline-footer have one. A shared preload would need an option for each
-  variable only one package clears (`HERDR_*`, `T3CODE_*`) and would tie Powerline's release line to
-  this repo's layout.
+  pi-herdr-subagents and pi-powerline-footer have one. pi-mcp-adapter's is `__tests__/setup.ts`, listed
+  in `setupFiles` in its `vitest.config.ts`, which runs it before each test file. A shared preload
+  would need an option for each variable only one package clears (`HERDR_*`, `T3CODE_*`) and would
+  tie Powerline's release line to this repo's layout.
 - Tests that need their own `HOME` set and restore it themselves. Do not swap that per-test isolation
   for one shared `PI_CODING_AGENT_DIR`. Extension state written to the agent dir survives into the next
   test in the file.
@@ -90,6 +94,7 @@ When asked to "Pick PI-X":
   before the first test file loads, and fails on any hit, naming the test file and the call. Run it
   after you add a test that builds a loader or edit a setup file:
   `node --experimental-strip-types test/isolation-guard/guard.ts npm test --workspace pi-agent-status`.
+  `npm run test:guard` does the same for the whole `npm test`.
 - Reach Pi internals through `packages/pi-powerline-footer/tests/pi-modules.ts`. Never symlink into
   `node_modules`, and never hardcode an install path. `pi-coding-agent` hides its dist layout behind
   `exports`, and its shrinkwrap can nest a second copy of `pi-tui`.
