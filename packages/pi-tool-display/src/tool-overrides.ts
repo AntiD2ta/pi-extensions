@@ -375,14 +375,6 @@ const BUILT_IN_TOOL_DEFINITION_FACTORIES: Record<keyof BuiltInTools, (cwd: strin
   write: createWriteToolDefinition,
 };
 
-function createLazyPromptMetadata(cwd: string): Record<keyof BuiltInTools, ReturnType<typeof extractPromptMetadata>> {
-  return createLazyToolRecord((name) => extractPromptMetadata(BUILT_IN_TOOL_DEFINITION_FACTORIES[name](cwd)));
-}
-
-function createLazyClonedParameters(bootstrapTools: BuiltInTools): Record<keyof BuiltInTools, unknown> {
-  return createLazyToolRecord((name) => cloneToolParameters(bootstrapTools[name].parameters));
-}
-
 function captureExistingWriteContent(
   cwd: string,
   rawPath: unknown,
@@ -1606,9 +1598,12 @@ export function registerToolDisplayOverrides(
       delete globalWithApi[TOOL_DISPLAY_API_KEY];
     }
   });
-  const bootstrapTools = getBuiltInTools(process.cwd());
-  const builtInPromptMetadata = createLazyPromptMetadata(process.cwd());
-  const clonedParameters = createLazyClonedParameters(bootstrapTools);
+  const bootstrapCwd = process.cwd();
+  const bootstrapTools = getBuiltInTools(bootstrapCwd);
+  const builtInPromptMetadata = createLazyToolRecord((name) =>
+    extractPromptMetadata(BUILT_IN_TOOL_DEFINITION_FACTORIES[name](bootstrapCwd)),
+  );
+  const clonedParameters = createLazyToolRecord((name) => cloneToolParameters(bootstrapTools[name].parameters));
   const writeExecutionMetaByToolCallId = new Map<string, WriteExecutionMeta>();
   const registeredBuiltInToolOverrides = new Set<BuiltInToolOverrideName>();
 

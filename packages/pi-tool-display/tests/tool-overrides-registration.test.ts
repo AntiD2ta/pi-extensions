@@ -109,7 +109,6 @@ test("registerToolDisplayOverrides copies built-in prompt metadata onto overridd
 
 	const byName = new Map(registeredTools.map((tool) => [tool.name, tool]));
 	const cwd = process.cwd();
-	// Pi's wrapped tools (createReadTool and the like) drop promptSnippet and promptGuidelines, except bash. The definitions keep them.
 	const builtInDefinitions = {
 		read: createReadToolDefinition(cwd),
 		grep: createGrepToolDefinition(cwd),
@@ -122,20 +121,16 @@ test("registerToolDisplayOverrides copies built-in prompt metadata onto overridd
 
 	for (const [name, definition] of Object.entries(builtInDefinitions)) {
 		const registeredTool = byName.get(name);
-		const builtInMetadata = definition as unknown as RegisteredToolLike;
 		assert.ok(registeredTool, `expected '${name}' to be registered`);
-		assert.ok(builtInMetadata.promptSnippet, `expected Pi's '${name}' definition to have a prompt snippet`);
+		assert.ok(definition.promptSnippet, `expected Pi's '${name}' definition to have a prompt snippet`);
 		assert.equal(
 			registeredTool.promptSnippet,
-			builtInMetadata.promptSnippet,
+			definition.promptSnippet,
 			`expected '${name}' to preserve the built-in prompt snippet`,
 		);
-	}
-
-	for (const [name, definition] of Object.entries(builtInDefinitions)) {
 		assert.deepEqual(
-			byName.get(name)?.promptGuidelines,
-			(definition as unknown as RegisteredToolLike).promptGuidelines,
+			registeredTool.promptGuidelines,
+			definition.promptGuidelines,
 			`expected '${name}' to preserve built-in prompt guidelines`,
 		);
 	}
