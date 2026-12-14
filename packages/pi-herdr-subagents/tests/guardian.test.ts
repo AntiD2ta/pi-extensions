@@ -40,6 +40,9 @@ const running = (pid: number) => {
 	}
 };
 
+/** The children of one resume: `guardChild` guards them one after the other. */
+const resumed = [appChild, tuiChild, { ...appChild, name: "docs", hostName: "docs-7a8b9c", address: "t-docs" }];
+
 /** The guardian `ID`, polling every `guardMs`. */
 const run = (file: string, guardMs: number, timing: Partial<GuardTiming> = {}) => guard(file, ID, { guardMs, ...timing });
 
@@ -62,7 +65,8 @@ function pisNodeAt(t: TestContext, path: string) {
 function useCountedNode(t: TestContext, body: string): () => number {
 	const log = join(tempDir(t), "runs");
 	const node = useFakeNode(t, `[ "$1" = "--warm-up" ] && exit 0\necho run >> "${log}"\n${body}`);
-	spawnSync(node, ["--warm-up"], { stdio: "ignore", timeout: WAIT_MS });
+	const warmUp = spawnSync(node, ["--warm-up"], { stdio: "ignore", timeout: WAIT_MS });
+	assert.equal(warmUp.status, 0, `the node did not run its warm-up (${warmUp.error?.message ?? warmUp.signal})`);
 	return () => (existsSync(log) ? readFileSync(log, "utf8").trim().split("\n").length : 0);
 }
 
@@ -529,6 +533,22 @@ test("a child whose guard another Pi that lives owns is left to it: nothing is t
 	await until(() => guardianPids(file).length === 0);
 });
 
+test("a guard that another Pi writes while the node is tried is left as it is: the child is that Pi's, and no guardian of this Pi is started", async (t) => {
+	setEnv(t, { PI_CODING_AGENT_DIR: tempDir(t, "herdr-subagents-agent-") });
+	const file = guardFile(appChild.hostName);
+	t.after(() => guardianPids(file).forEach(stop));
+	const other = fakeParent(t);
+	const theirs = guardFor(t, appChild, { pid: other.pid, start: processStart(other.pid) });
+	// Another Pi guards the child as the node is tried, which can take long: the node on PATH puts its guard in place, then hands over to the node that runs this test.
+	useFakeNode(t, `if [ "$3" = "--probe" ]; then mkdir -p "${dirname(file)}" && cp "${theirs}" "${file}"; fi\nexec "${process.execPath}" "$@"`);
+	pisNodeAt(t, join(tempDir(t), "node"));
+
+	assert.equal(guardChild(appChild, { guardMs: 60_000, giveUpMs: 60_000 }), `its guard names another Pi as its owner (pid ${other.pid}), which keeps the child`);
+
+	assert.deepEqual(readGuard(file), readGuard(theirs), "the guard of the other Pi is as it was");
+	assert.deepEqual(guardianPids(file), [], "no guardian of this Pi was started");
+});
+
 test("letting a child's guard go leaves the guard of a child that another Pi owns: its guardian still ends the child once that Pi is gone", async (t) => {
 	const hosts = installFakeHosts(t);
 	setEnv(t, { PI_CODING_AGENT_DIR: tempDir(t, "herdr-subagents-agent-") });
@@ -645,7 +665,8 @@ test("a node that needs more time than the first limit gives is run again with a
 
 	assert.equal(guardChild(appChild, { guardMs: 60_000, giveUpMs: 60_000, probeMs: [500, 20_000] }), undefined);
 
-	await until(() => guardianPids(file).length === 1);
+	// The guardian shows in `ps` as its node starts, which can be before the node notes its run.
+	await until(() => guardianPids(file).length === 1 && runs() >= 3);
 	assert.equal(runs(), 3, "the probe that ran out of its first limit, the probe that was given more, and the guardian");
 });
 
@@ -660,6 +681,61 @@ test("a node that does not answer in time and then fails for good is not run aga
 	assert.equal(existsSync(guardFile(appChild.hostName)), false, "nothing says a guardian serves the child");
 });
 
+test("the children of one resume wait once for a node that does not answer: its tries run for the first child, and the others are told what they found", (t) => {
+	setEnv(t, { PI_CODING_AGENT_DIR: tempDir(t, "herdr-subagents-agent-") });
+	const runs = useCountedNode(t, "exec sleep 30");
+	pisNodeAt(t, join(tempDir(t), "node"));
+
+	const told = resumed.map((child) => guardChild(child, { guardMs: 60_000, giveUpMs: 60_000, probeMs: [500, 600] }));
+
+	assert.deepEqual(told, resumed.map(() => "its guardian could not be started with node (ETIMEDOUT)"));
+	assert.equal(runs(), 2, "one run for each limit, for the first child only");
+	for (const child of resumed) assert.equal(existsSync(guardFile(child.hostName)), false, "nothing says a guardian serves the child");
+});
+
+test("the children of one resume are told alike of a node that fails for good, and it is run for the first child only", (t) => {
+	setEnv(t, { PI_CODING_AGENT_DIR: tempDir(t, "herdr-subagents-agent-") });
+	const runs = useCountedNode(t, "exit 9");
+	pisNodeAt(t, join(tempDir(t), "node"));
+
+	const told = resumed.map((child) => guardChild(child, { guardMs: 60_000, giveUpMs: 60_000 }));
+
+	assert.deepEqual(told, resumed.map(() => "its guardian could not be started with node (exit 9)"));
+	assert.equal(runs(), 1, "one run, for the first child only");
+});
+
+test("the children of one resume wait once for a node that answers: it is run for the first child, and the others are guarded on its answer", async (t) => {
+	setEnv(t, { PI_CODING_AGENT_DIR: tempDir(t, "herdr-subagents-agent-") });
+	const files = resumed.map((child) => guardFile(child.hostName));
+	t.after(() => files.forEach((file) => guardianPids(file).forEach(stop)));
+	const log = join(tempDir(t), "probes");
+	// The node on PATH notes each probe, and hands over to the node that runs this test.
+	useFakeNode(t, `if [ "$3" = "--probe" ]; then echo probe >> "${log}"; fi\nexec "${process.execPath}" "$@"`);
+	pisNodeAt(t, join(tempDir(t), "node"));
+
+	const told = resumed.map((child) => guardChild(child, { guardMs: 60_000, giveUpMs: 60_000 }));
+
+	assert.deepEqual(told, resumed.map(() => undefined));
+	assert.equal(readFileSync(log, "utf8").trim().split("\n").length, 1, "one probe, not one for each child");
+	await until(() => files.every((file) => guardianPids(file).length === 1));
+});
+
+test("what a node answered belongs to the PATH that found it: the node another PATH finds is run", async (t) => {
+	setEnv(t, { PI_CODING_AGENT_DIR: tempDir(t, "herdr-subagents-agent-") });
+	const file = guardFile(appChild.hostName);
+	t.after(() => guardianPids(file).forEach(stop));
+	const real = process.execPath;
+	pisNodeAt(t, join(tempDir(t), "node"));
+	useFakeNode(t, "exit 9");
+	assert.equal(guardChild(appChild, { guardMs: 60_000, giveUpMs: 60_000 }), "its guardian could not be started with node (exit 9)");
+	// Another node is first on PATH now. It hands over to the node that runs this test.
+	useFakeNode(t, `exec "${real}" "$@"`);
+
+	assert.equal(guardChild(appChild, { guardMs: 60_000, giveUpMs: 60_000 }), undefined);
+
+	await until(() => guardianPids(file).length === 1);
+});
+
 test("a guardian that Pi's own node cannot run names that node by its path", (t) => {
 	setEnv(t, { PI_CODING_AGENT_DIR: tempDir(t, "herdr-subagents-agent-") });
 	const node = join(tempDir(t), "node");
@@ -671,21 +747,23 @@ test("a guardian that Pi's own node cannot run names that node by its path", (t)
 	assert.equal(existsSync(guardFile(appChild.hostName)), false, "nothing says a guardian serves the child");
 });
 
-test("a node is asked to run the guardian at every start: the node on PATH that an upgrade replaces after a start that worked is no guardian", async (t) => {
+test("a node is asked again once its answer is no longer reused: the node on PATH that an upgrade replaces after a start that worked is no guardian", async (t) => {
 	setEnv(t, { PI_CODING_AGENT_DIR: tempDir(t, "herdr-subagents-agent-") });
 	const file = guardFile(appChild.hostName);
 	t.after(() => guardianPids(file).forEach(stop));
+	const timing = { guardMs: 60_000, giveUpMs: 60_000, probeReuseMs: 200 };
 	// The node on PATH works: it hands over to the node that runs this test.
-	useFakeNode(t, `exec "${process.execPath}" "$@"`);
+	const node = useFakeNode(t, `exec "${process.execPath}" "$@"`);
 	pisNodeAt(t, join(tempDir(t), "node"));
-	assert.equal(guardChild(appChild, { guardMs: 60_000, giveUpMs: 60_000 }), undefined);
+	assert.equal(guardChild(appChild, timing), undefined);
 	await until(() => guardianPids(file).length === 1);
-	// The guardian is gone, and the node on PATH is now one that cannot run it.
+	// The guardian is gone, and the node on PATH is replaced, in place, with one that cannot run it.
 	guardianPids(file).forEach(stop);
 	await until(() => guardianPids(file).length === 0);
-	useFakeNode(t, "exit 9");
+	writeFileSync(node, "#!/bin/sh\nexit 9\n", { mode: 0o755 });
+	await sleep(timing.probeReuseMs + 100);
 
-	assert.equal(guardChild(appChild, { guardMs: 60_000, giveUpMs: 60_000 }), "its guardian could not be started with node (exit 9)");
+	assert.equal(guardChild(appChild, timing), "its guardian could not be started with node (exit 9)");
 });
 
 test("the node is tried the way the guardian is run: with the same flag and the same script", async (t) => {

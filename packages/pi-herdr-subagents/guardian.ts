@@ -20,6 +20,8 @@ export interface GuardTiming {
 	giveUpMs: number;
 	/** For the start of a guardian: how long each try at running its node may take, in order. Tests pass shorter ones. `PROBE_MS` when left out. */
 	probeMs?: readonly number[];
+	/** For the start of a guardian: how long what its node answered is reused for the next one. Tests pass shorter ones. `PROBE_REUSE_MS` when left out. */
+	probeReuseMs?: number;
 }
 
 export const GUARD_TIMING: GuardTiming = { guardMs: 2000, giveUpMs: 24 * 60 * 60 * 1000 };
@@ -139,6 +141,9 @@ function lifeOf({ pid, start }: { pid?: number; start?: string }): "running" | "
 /** Whether the owner is alive and is still the process the guard was written for. One that cannot be told counts as alive. */
 const ownerAlive = (owner: Owner) => lifeOf(owner) !== "gone";
 
+/** Why this Pi may not guard the child, when its guard names another Pi as the owner: that Pi keeps it. */
+const keptByAnother = (held: Guard | undefined) => (held && !isMine(held.owner) ? `its guard names another Pi as its owner (pid ${held.owner.pid}), which keeps the child` : undefined);
+
 /**
  * Make sure a guardian serves the child, and knows where the host holds it. This runs before the host makes anything,
  * with the name alone, and again as the host's ids become known. A guardian of this Pi that runs, or that cannot be told from
@@ -149,7 +154,8 @@ const ownerAlive = (owner: Owner) => lifeOf(owner) !== "gone";
 export function guardChild({ host, name, hostName, workspaceId, address, tabId, paneId }: ChildRef, timing: GuardTiming, abandoned = false): string | undefined {
 	const file = guardFile(hostName);
 	const held = readGuard(file);
-	if (held && !isMine(held.owner)) return `its guard names another Pi as its owner (pid ${held.owner.pid}), which keeps the child`;
+	const refused = keptByAnother(held);
+	if (refused) return refused;
 	const guard: Guard = { host, name, hostName, workspaceId, address, tabId, paneId, owner: me(), abandoned: abandoned || held?.abandoned, gaveUp: held?.gaveUp };
 	try {
 		if (held?.guardian && lifeOf(held.guardian) !== "gone") {
@@ -158,8 +164,11 @@ export function guardChild({ host, name, hostName, workspaceId, address, tabId, 
 		}
 		const node = nodeBinary();
 		// A node that cannot run the guardian is found out before the guard is written, so there is nothing to put back.
-		const cause = nodeProblem(node, timing.probeMs ?? PROBE_MS);
+		const cause = nodeProblem(node, timing.probeMs ?? PROBE_MS, timing.probeReuseMs ?? PROBE_REUSE_MS);
 		if (cause) return `its guardian could not be started with ${node} (${cause})`;
+		// The node can take long, and another Pi may have guarded the child meanwhile: its guard is left as it is.
+		const claimed = keptByAnother(readGuard(file));
+		if (claimed) return claimed;
 		const id = randomBytes(6).toString("hex");
 		writeGuard(file, { ...guard, guardian: { id } });
 		const pid = spawnGuardian(file, id, timing, node);
@@ -282,19 +291,39 @@ const PROBE = "--probe";
 /** How a node is asked to run this file. */
 const guardianArgs = (...args: string[]) => ["--experimental-strip-types", fileURLToPath(import.meta.url), ...args];
 
-/** How long each try at running a node on this file may take, in order. The first is the limit there was before, and the tries add up to 35 s: the longest Pi waits for a node. */
+/** How long each try at running a node on this file may take, in order. The first is the limit there was before, and the tries add up to 35 s: the longest Pi waits for a node, once in each `PROBE_REUSE_MS`. */
 const PROBE_MS = [5000, 10_000, 20_000];
 
+/** How long what a node answered is reused for the next child, whichever the answer was. Short, because an upgrade can remove a node that worked. */
+const PROBE_REUSE_MS = 30_000;
+
+/** What each node last answered and when, by the node and the PATH that finds it: a bare `node` is the first one on the PATH. The time is monotonic, so a clock set back cannot stretch an answer. */
+const probed = new Map<string, { at: number; cause: string | undefined }>();
+
 /**
- * Why this node cannot run the guardian, or undefined when it can. A pid only says that the node was found: one that does not know the
- * flag, or cannot load this file, gets a pid and then ends, and the child would run with no guardian. So the node loads this file first.
- * That blocks for a node's start, about 0.1 s, at every start: an upgrade can remove a node that worked, so the answer is not kept.
- * A node that does not answer within a limit is killed with SIGKILL, which a shim cannot ignore. A start can be slow, as the first run
- * of a new file is on macOS, so only that failure is tried again, with the next limit, which is longer: a start that needs more time
+ * Why this node cannot run the guardian, or undefined when it can. A resume guards its children one after the other, and a node that
+ * never answers would block Pi for all of `PROBE_MS` for each of them. So the answer, a failure too, is reused for `reuseMs`, and only
+ * the first child waits. It is reused no longer, because an upgrade can remove a node that worked: one that is gone by the next start
+ * is found out then, and one that goes within `reuseMs` gives no pid when the guardian is spawned.
+ */
+function nodeProblem(node: string, limits: readonly number[], reuseMs: number): string | undefined {
+	const key = `${node}\n${process.env.PATH ?? ""}`;
+	const last = probed.get(key);
+	if (last && performance.now() - last.at < reuseMs) return last.cause;
+	const cause = probeNode(node, limits);
+	probed.set(key, { at: performance.now(), cause });
+	return cause;
+}
+
+/**
+ * Run this node on this file. A pid only says that the node was found: one that does not know the flag, or cannot load this file, gets a
+ * pid and then ends, and the child would run with no guardian. So the node loads this file first. That blocks for a node's start, about
+ * 0.1 s. A node that does not answer within a limit is killed with SIGKILL, which a shim cannot ignore. A start can be slow, as the first
+ * run of a new file is on macOS, so only that failure is tried again, with the next limit, which is longer: a start that needs more time
  * fails again at the same limit, and a pause would block Pi as well. Any other failure is definite and ends the tries. `spawnSync`
  * blocks Pi's event loop, so the limits are the bound on the wait. The message names the last failure.
  */
-function nodeProblem(node: string, limits: readonly number[]): string | undefined {
+function probeNode(node: string, limits: readonly number[]): string | undefined {
 	let cause: string | undefined;
 	for (const timeout of limits) {
 		const probe = spawnSync(node, guardianArgs(PROBE), { stdio: "ignore", timeout, killSignal: "SIGKILL" });
