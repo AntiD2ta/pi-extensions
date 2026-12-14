@@ -13,6 +13,7 @@
 
 ### Fixed
 - **Handoff compaction queue delivery** — Coordinate optional handoff compaction through Pi's event bus, keeping queued prompts held until its continuation turn settles and blocking them with the handoff failure reason (PI-59). Thanks to [@AntiD2ta](https://github.com/AntiD2ta).
+- **`/cd` with an explicit session directory.** On Pi 1.8 and later started with `--session-dir`, `PI_CODING_AGENT_SESSION_DIR`, or the `sessionDir` setting, `/cd` wrote the forked session to the target's default folder, and `/resume` did not list it. It now writes the fork to the explicit session directory (PI-93).
 - **Custom-message runs.** Skip `before_agent_start` events that carry no `prompt`. Pi 1.2.0 and later fire them for runs that a custom message starts, such as `pi.sendMessage(..., { triggerTurn: true })`, and the handler failed with `Cannot read properties of undefined (reading 'replace')` (PI-90). Thanks to [@AntiD2ta](https://github.com/AntiD2ta).
 
 ## [0.17.1] - 2026-09-10
