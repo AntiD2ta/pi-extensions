@@ -108,6 +108,18 @@ test("a path that fs rejects is passed through, so existsSync still answers fals
 	assert.equal(status, 0, output);
 });
 
+for (const call of [
+	"fs.existsSync(process.env.MCP_OAUTH_DIR + '/sha256-abc/tokens.json')",
+	"fs.rmSync(process.env.MCP_OAUTH_DIR + '/sha256-abc', { recursive: true, force: true })",
+]) {
+	test(`${call} fails the suite, as the adapter's legacy token import and removal do`, () => {
+		const { status, output } = guarded([touch], { FIXTURE_CALL: call });
+
+		assert.notEqual(status, 0, output);
+		assert.match(output, /^MCP_OAUTH_DIR \(/m);
+	});
+}
+
 test("a sibling of a seeded directory is not a seeded location", () => {
 	const { status, output } = guarded([touch], { FIXTURE_CALL: "fs.existsSync(dir + '-sibling/settings.json')" });
 

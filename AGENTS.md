@@ -85,16 +85,17 @@ When asked to "Pick PI-X":
   both. Importing Powerline reads at load time, and a session's credential checks finish after the test
   that started them, so a per-test `HOME` covers neither. pi-agent-status, pi-handoff-compaction,
   pi-herdr-subagents and pi-powerline-footer have one. pi-mcp-adapter's is `__tests__/setup.ts`, listed
-  in `setupFiles` in its `vitest.config.ts`, which runs it before each test file. A shared preload
-  would need an option for each variable only one package clears (`HERDR_*`, `T3CODE_*`) and would
-  tie Powerline's release line to this repo's layout.
+  in `setupFiles` in its `vitest.config.ts`, which runs it before each test file. It also clears
+  `MCP_OAUTH_DIR`, because saving an OAuth credential deletes the matching legacy token file there. A
+  shared preload would need an option for each variable only one package clears (`HERDR_*`,
+  `T3CODE_*`, `MCP_OAUTH_DIR`) and would tie Powerline's release line to this repo's layout.
 - Tests that need their own `HOME` set and restore it themselves. Do not swap that per-test isolation
   for one shared `PI_CODING_AGENT_DIR`. Extension state written to the agent dir survives into the next
   test in the file.
 - `test/isolation-guard/guard.ts` checks all of it. It runs a suite command against a seeded outer
-  `HOME`, `PI_CODING_AGENT_DIR`, and ancestor `.agents/skills` and `AGENTS.md`, records every fs
-  access to them from before the first test file loads, and fails on any hit, naming the test file and
-  the call. Run it after you add a test that builds a loader or edit a setup file:
+  `HOME`, `PI_CODING_AGENT_DIR`, `MCP_OAUTH_DIR`, and ancestor `.agents/skills` and `AGENTS.md`,
+  records every fs access to them from before the first test file loads, and fails on any hit, naming
+  the test file and the call. Run it after you add a test that builds a loader or edit a setup file:
   `node --experimental-strip-types test/isolation-guard/guard.ts npm test --workspace pi-agent-status`.
   `npm run test:guard` does the same for the whole `npm test`.
 - Reach Pi internals through `packages/pi-powerline-footer/tests/pi-modules.ts`. Never symlink into

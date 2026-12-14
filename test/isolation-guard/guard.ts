@@ -9,10 +9,10 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 //   node --experimental-strip-types test/isolation-guard/guard.ts <command> [args...]
 //
 // The outer world stands in for the developer's machine: a HOME with a ~/.pi/agent and a
-// ~/.agents/skills, a PI_CODING_AGENT_DIR, and an .agents/skills and an AGENTS.md above the temp
-// dir that tests build their directories in. recorder.mjs is preloaded into every Node process the
-// command starts, ahead of any package preload and test file, and logs each fs call that touches
-// the seeded locations. A suite that isolates itself never touches them.
+// ~/.agents/skills, a PI_CODING_AGENT_DIR, an MCP_OAUTH_DIR, and an .agents/skills and an AGENTS.md
+// above the temp dir that tests build their directories in. recorder.mjs is preloaded into every
+// Node process the command starts, ahead of any package preload and test file, and logs each fs
+// call that touches the seeded locations. A suite that isolates itself never touches them.
 //
 // It sees only Node processes that inherit NODE_OPTIONS, and it ignores calls made by code outside
 // the checkout, such as npm reading ~/.npmrc. It does not run on Windows.
@@ -36,6 +36,7 @@ const outer = realpathSync(mkdtempSync(join(tmpdir(), "pi-guard-")));
 const home = join(outer, "home");
 const agentDir = join(outer, "agent");
 const ancestor = join(outer, ".agents");
+const oauthDir = join(outer, "mcp-oauth");
 const temp = join(outer, "tmp");
 const log = join(outer, "hits.log");
 
@@ -61,6 +62,7 @@ const roots = [
 	{ name: "PI_CODING_AGENT_DIR", path: agentDir },
 	{ name: "ancestor .agents/skills", path: ancestor },
 	{ name: "ancestor AGENTS.md", path: join(outer, "AGENTS.md") },
+	{ name: "MCP_OAUTH_DIR", path: oauthDir },
 ];
 const checkouts = [checkout, pathToFileURL(checkout).href];
 let status = 1;
@@ -71,6 +73,7 @@ try {
 			...process.env,
 			HOME: home,
 			PI_CODING_AGENT_DIR: agentDir,
+			MCP_OAUTH_DIR: oauthDir,
 			TMPDIR: temp,
 			NODE_OPTIONS: [process.env.NODE_OPTIONS, `--import=${pathToFileURL(join(here, "recorder.mjs")).href}`].filter(Boolean).join(" "),
 			PI_ISOLATION_GUARD: JSON.stringify({ log, checkout: checkouts, roots, outer }),
