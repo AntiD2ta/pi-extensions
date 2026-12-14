@@ -26,19 +26,7 @@ jobs:
       - run: npm ci --ignore-scripts
       - run: npm run prepare:mcp-tests
       - run: npm run typecheck
-      - run: npm test
-
-  isolation-guard:
-    name: isolation guard
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-node@v5
-        with:
-          node-version: 24
-          cache: npm
-      - run: npm ci --ignore-scripts
-      - run: npm run prepare:mcp-tests
+      # The suites under the isolation guard: one run checks both the tests and that they stay out of the real home.
       - run: npm run test:guard
 
   pi-tool-display:

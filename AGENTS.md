@@ -61,9 +61,9 @@ When asked to "Pick PI-X":
   lifecycle scripts unless the user asks for them.
 - `npm run typecheck` covers the root and every workspace.
 - `npm test` runs the root tests and every workspace. Run it before you commit code.
-- `npm run test:guard` runs the same `npm test` under the isolation guard (see Tests), and CI runs it
-  in the `isolation guard` job. Like `npm test`, it needs `npm run prepare:mcp-tests` after a clean
-  install, and it takes as long again.
+- `npm run test:guard` runs the same `npm test` under the isolation guard (see Tests). CI's `test` job
+  runs it in place of `npm test`. Like `npm test`, it needs `npm run prepare:mcp-tests` after a clean
+  install.
 - One workspace test file, from the package root:
   `node --experimental-strip-types --import ./tests/setup.ts --test tests/<name>.test.ts`
 - To try an extension in Pi, install the checkout with `pi install /absolute/path/to/pi-extensions`.
