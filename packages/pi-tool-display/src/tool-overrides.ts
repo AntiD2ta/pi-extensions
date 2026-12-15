@@ -13,12 +13,19 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import {
   createBashTool,
+  createBashToolDefinition,
   createEditTool,
+  createEditToolDefinition,
   createFindTool,
+  createFindToolDefinition,
   createGrepTool,
+  createGrepToolDefinition,
   createLsTool,
+  createLsToolDefinition,
   createReadTool,
+  createReadToolDefinition,
   createWriteTool,
+  createWriteToolDefinition,
   formatSize,
 } from "@earendil-works/pi-coding-agent";
 import { Container, Spacer, Text } from "@earendil-works/pi-tui";
@@ -337,13 +344,12 @@ function createLazyBuiltInTools(cwd: string): BuiltInTools {
 }
 
 function createLazyToolRecord<T>(
-  bootstrapTools: BuiltInTools,
-  factory: (tool: BuiltInTools[keyof BuiltInTools]) => T,
+  factory: (name: keyof BuiltInTools) => T,
 ): Record<keyof BuiltInTools, T> {
   const cache = new Map<string, unknown>();
   const get = (name: keyof BuiltInTools): T => {
     if (!cache.has(name)) {
-      cache.set(name, factory(bootstrapTools[name]));
+      cache.set(name, factory(name));
     }
     return cache.get(name) as T;
   };
@@ -358,13 +364,16 @@ function createLazyToolRecord<T>(
   } as Record<keyof BuiltInTools, T>;
 }
 
-function createLazyPromptMetadata(bootstrapTools: BuiltInTools): Record<keyof BuiltInTools, ReturnType<typeof extractPromptMetadata>> {
-  return createLazyToolRecord(bootstrapTools, extractPromptMetadata);
-}
-
-function createLazyClonedParameters(bootstrapTools: BuiltInTools): Record<keyof BuiltInTools, unknown> {
-  return createLazyToolRecord(bootstrapTools, (tool) => cloneToolParameters(tool.parameters));
-}
+// Pi's wrapped tools (createReadTool and the like) drop promptSnippet and promptGuidelines, except bash. The definitions keep them.
+const BUILT_IN_TOOL_DEFINITION_FACTORIES: Record<keyof BuiltInTools, (cwd: string) => unknown> = {
+  read: createReadToolDefinition,
+  grep: createGrepToolDefinition,
+  find: createFindToolDefinition,
+  ls: createLsToolDefinition,
+  bash: createBashToolDefinition,
+  edit: createEditToolDefinition,
+  write: createWriteToolDefinition,
+};
 
 function captureExistingWriteContent(
   cwd: string,
@@ -1589,9 +1598,12 @@ export function registerToolDisplayOverrides(
       delete globalWithApi[TOOL_DISPLAY_API_KEY];
     }
   });
-  const bootstrapTools = getBuiltInTools(process.cwd());
-  const builtInPromptMetadata = createLazyPromptMetadata(bootstrapTools);
-  const clonedParameters = createLazyClonedParameters(bootstrapTools);
+  const bootstrapCwd = process.cwd();
+  const bootstrapTools = getBuiltInTools(bootstrapCwd);
+  const builtInPromptMetadata = createLazyToolRecord((name) =>
+    extractPromptMetadata(BUILT_IN_TOOL_DEFINITION_FACTORIES[name](bootstrapCwd)),
+  );
+  const clonedParameters = createLazyToolRecord((name) => cloneToolParameters(bootstrapTools[name].parameters));
   const writeExecutionMetaByToolCallId = new Map<string, WriteExecutionMeta>();
   const registeredBuiltInToolOverrides = new Set<BuiltInToolOverrideName>();
 
