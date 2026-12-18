@@ -57,6 +57,8 @@ interface FakeCtx {
   cwd: string;
   sessionManager?: { getCwd(): string };
   hasUI: boolean;
+  isProjectTrusted(): boolean;
+  callReadOnlyMcpTool?: (name: string, args: Record<string, unknown>, signal?: AbortSignal) => Promise<unknown>;
   model: { name: string; provider: string };
   modelRegistry: Record<string, never>;
   ui: {
@@ -80,6 +82,9 @@ type TestCommand = { handler: (args: string, ctx: FakeCtx) => Promise<void> | vo
 interface TestPi {
   on(name: string, handler: TestHandler): void;
   registerCommand(name: string, command: TestCommand): void;
+  exec(command: string, args: string[], options?: { cwd?: string; timeout?: number }): Promise<{
+    stdout: string; stderr: string; code: number; killed: boolean;
+  }>;
   sendUserMessage(): void;
 }
 
@@ -117,6 +122,11 @@ function createFakePi() {
       registerCommand(name: string, command: TestCommand) {
         commands.set(name, command);
       },
+      async exec(command: string, args: string[], options?: { cwd?: string; timeout?: number }) {
+        const result = childProcess.spawnSync(command, args, { ...options, encoding: "utf8" });
+        if (result.error) throw result.error;
+        return { stdout: result.stdout, stderr: result.stderr, code: result.status ?? 1, killed: !!result.signal };
+      },
       sendUserMessage() {},
     },
   };
@@ -138,6 +148,7 @@ function createCtx(options: { cwd: string; text?: string; customInputs?: string[
     cwd: options.cwd,
     sessionManager: { getCwd: () => options.cwd },
     hasUI: true,
+    isProjectTrusted: () => true,
     model: { name: "test", provider: "test" },
     modelRegistry: {},
     ui: {
@@ -291,7 +302,9 @@ test("Git rendering reuses the cwd-owned provider only on demand and refreshes a
       await start({ git: { ...hiddenCounts, polling } });
       assert.match(render(), /branch-a/);
       await waitForGitUpdates();
-      assert.deepEqual(calls.map(([, args]) => args), polling === "full" ? [["status", "--porcelain"]] : []);
+      const pinRead = ["config", "--local", "--get", "branch.branch-a.pi-issue"];
+      assert.deepEqual(calls.map(([, args]) => args), polling === "off" ? []
+        : polling === "full" ? [["status", "--porcelain"], pinRead] : [pinRead]);
       t.diagnostic(`Attached ${polling}: ${calls.map(([, args]) => args?.join(" ")).join(", ") || "no subprocesses"}`);
     }
     assert.match(render(), /<warning>[^<]*branch-a<\/warning>/, "full mode keeps dirty coloring with hidden counts");
@@ -496,8 +509,203 @@ test("stash history loads project prompts on demand from bounded newest files", 
   }
 });
 
+test("/issue pins a GitHub or Linear link to this branch even without a PR", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "powerline-issue-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  childProcess.execFileSync("git", ["init", "-q", "-b", "feature"], { cwd: root });
+  childProcess.execFileSync("git", ["-c", "user.name=Fixture", "-c", "user.email=[EMAIL]", "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-qm", "fixture"], { cwd: root });
+  childProcess.execFileSync("git", ["-c", "tag.gpgSign=false", "tag", "feature"], { cwd: root });
+  writeFileSync(join(root, "settings.json"), JSON.stringify({ powerline: {
+    welcome: false, layout: { left: ["git"] }, git: { polling: "branch", showPullRequest: false },
+  } }));
+  const { extension, restoreEnv } = await loadPowerline(root);
+  const fake = createFakePi();
+  let branch = "feature";
+  const listeners = new Set<() => void>();
+  const runtime = createCtx({ cwd: root, footerData: {
+    getGitBranch: () => branch, getExtensionStatuses: () => new Map(), getAvailableProviderCount: () => 0,
+    onBranchChange(callback) { listeners.add(callback); return () => { listeners.delete(callback); }; },
+  } });
+  t.after(resetCapabilitiesCache);
+  setCapabilities({ images: null, trueColor: true, hyperlinks: true });
+  const spawn = childProcess.spawn;
+  const lookups: Parameters<typeof spawn>[] = [];
+  t.mock.method(childProcess, "spawn", (...args: Parameters<typeof spawn>) => {
+    if (args[0] !== "gh") return spawn(...args);
+    lookups.push(args);
+    const proc = Object.assign(new EventEmitter(), { stdout: new EventEmitter(), kill: () => true }) as ReturnType<typeof spawn>;
+    queueMicrotask(() => {
+      proc.emit("spawn");
+      const number = args[1]?.[2];
+      if (number === "49") childProcess.execFileSync("git", ["symbolic-ref", "HEAD", "refs/heads/other"], { cwd: root });
+      if (number !== "46") proc.stdout.emit("data", `https://github.com/upstream/project/issues/${number === "47" ? "48" : number}\n`);
+      proc.emit("close", number === "46" ? 1 : 0);
+    });
+    return proc;
+  });
+  syncBuiltinESMExports();
+  const render = () => runtime.widgets.get("powerline-top")!.render(200).join("\n");
+  try {
+    extension(fake.pi);
+    await fake.handlers.get("session_start")!({ reason: "resume" }, runtime.ctx);
+    const issue = fake.commands.get("issue");
+    assert.ok(issue, "expected /issue command");
+    const refreshed = async () => { render(); await waitForGitUpdates(); return render(); };
+    await issue.handler("https://github.com/owner/repo/issues/27", runtime.ctx);
+    assert.ok((await refreshed()).includes("\x1b]8;;https://github.com/owner/repo/issues/27\x1b\\"));
+    assert.match(render(), /repo#27/);
+
+    await issue.handler("#45", runtime.ctx);
+    assert.ok((await refreshed()).includes("\x1b]8;;https://github.com/upstream/project/issues/45\x1b\\"));
+    assert.deepEqual(lookups[0]?.[1], ["issue", "view", "45", "--json", "url", "--jq", ".url"]);
+    assert.equal(lookups[0]?.[2]?.cwd, root);
+    await issue.handler("#46", runtime.ctx);
+    await issue.handler("#47", runtime.ctx);
+    assert.match(await refreshed(), /upstream\/project#45/, "failed and mismatched lookups keep the pin");
+    assert.equal(lookups.length, 3);
+
+    await issue.handler("#49", runtime.ctx);
+    childProcess.execFileSync("git", ["symbolic-ref", "HEAD", "refs/heads/feature"], { cwd: root });
+    await fake.handlers.get("session_start")!({ reason: "resume" }, runtime.ctx);
+    assert.match(await refreshed(), /upstream\/project#45/, "switching branches during a lookup keeps the pin");
+
+    await issue.handler("OSS-666", runtime.ctx);
+    assert.match(runtime.notifications.at(-1)?.message ?? "", /Paste the full Linear issue URL/);
+    assert.match(render(), /upstream\/project#45/);
+    assert.equal(lookups.length, 4, "a Linear ID never invokes GitHub lookup");
+
+    const linear = "https://linear.app/workspace/issue/OSS-123/task";
+    await issue.handler(linear, runtime.ctx);
+    assert.ok((await refreshed()).includes(`\x1b]8;;${linear}\x1b\\`));
+    assert.match(render(), /OSS-123/);
+    assert.doesNotMatch(render(), /repo#27/);
+
+    await issue.handler("https://github.com/owner/repo/pull/27", runtime.ctx);
+    await issue.handler("https://linear.app/workspace/issue/OSS-456/a\x1bb", runtime.ctx);
+    assert.match(render(), /OSS-123/, "invalid URLs leave the pin alone");
+
+    branch = "other";
+    for (const notify of listeners) notify();
+    assert.doesNotMatch(await refreshed(), /OSS-123/);
+    branch = "feature";
+    for (const notify of listeners) notify();
+    await fake.handlers.get("session_start")!({ reason: "resume" }, runtime.ctx);
+    assert.match(await refreshed(), /OSS-123/, "returning to the branch in another session restores the pin");
+
+    await issue.handler("clear", runtime.ctx);
+    assert.doesNotMatch(await refreshed(), /OSS-123/);
+
+    const command = `git config --local --replace-all branch.feature.pi-issue ${linear}`;
+    childProcess.execFileSync("git", command.split(" ").slice(1), { cwd: root });
+    await fake.handlers.get("tool_result")?.({ toolName: "bash", input: { command } }, runtime.ctx);
+    assert.match(await refreshed(), /OSS-123/, "agent workflow updates the footer after writing the same local pin");
+    const configFile = join(root, ".git", "config");
+    const original = readFileSync(configFile);
+    try {
+      writeFileSync(configFile, "[invalid\n");
+      await fake.handlers.get("tool_result")?.({ toolName: "bash", input: { command: "git config --get branch.feature.pi-issue" } }, runtime.ctx);
+      assert.match(await refreshed(), /OSS-123/, "a failed Bash-triggered pin read preserves the known pin");
+    } finally {
+      writeFileSync(configFile, original);
+    }
+  } finally {
+    runtime.disposeFooter();
+    await fake.handlers.get("session_shutdown")?.({}, runtime.ctx);
+    await waitForGitUpdates();
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+    restoreEnv();
+  }
+});
+
+test("/issue verifies the repo's Linear workspace before resolving an exact issue ID", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "powerline-linear-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  childProcess.execFileSync("git", ["init", "-q", "-b", "feature"], { cwd: root });
+  writeFileSync(join(root, "settings.json"), JSON.stringify({ powerline: {
+    welcome: false, layout: { left: ["git"] }, git: { polling: "branch", showPullRequest: false },
+  } }));
+  const { extension, restoreEnv } = await loadPowerline(root);
+  const fake = createFakePi();
+  const runtime = createCtx({ cwd: root, footerData: {
+    getGitBranch: () => "feature", getExtensionStatuses: () => new Map(), getAvailableProviderCount: () => 0,
+    onBranchChange: () => () => {},
+  } });
+  const calls: Array<[string, Record<string, unknown>]> = [];
+  const workspaceId = "00000000-0000-4000-8000-000000000001";
+  const teamId = "00000000-0000-4000-8000-000000000002";
+  let connectedId = "other-workspace";
+  let issueUrl = "https://linear.app/workspace/issue/OSS-667/different-issue";
+  let issueTeamId = teamId;
+  const started = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  let pauseWorkspace = false;
+  runtime.ctx.callReadOnlyMcpTool = async (name, args) => {
+    calls.push([name, args]);
+    if (pauseWorkspace && name === "mcp__linear__get_workspace") {
+      started.resolve();
+      await release.promise;
+    }
+    const json = name === "mcp__linear__get_workspace"
+      ? { id: connectedId, url: "https://linear.app/workspace" }
+      : { url: issueUrl, teamId: issueTeamId };
+    return { isError: false, result: { structuredContent: { content: [{ type: "text", text: JSON.stringify(json) }] } } };
+  };
+  const pinned = () => childProcess.execFileSync("git", ["config", "--local", "--get", "branch.feature.pi-issue"], { cwd: root, encoding: "utf8" }).trim();
+  const original = "https://github.com/owner/repo/issues/27";
+  try {
+    extension(fake.pi);
+    await fake.handlers.get("session_start")!({ reason: "resume" }, runtime.ctx);
+    const command = fake.commands.get("issue")!;
+    await command.handler(original, runtime.ctx);
+    await command.handler("OSS-666", runtime.ctx);
+    assert.deepEqual(calls, [], "missing repo policy never queries Linear");
+    assert.equal(pinned(), original);
+
+    mkdirSync(join(root, "docs", "agents"), { recursive: true });
+    writeFileSync(join(root, "docs", "agents", "issue-tracker.md"), `# Issue tracker: Linear\n\n## Repository binding\n\nExpected workspace: \`${workspaceId}\`,\n\`https://linear.app/workspace\`.\nTeam: OSS, ID \`${teamId}\`.\n`);
+    await command.handler("OSS-666", runtime.ctx);
+    assert.deepEqual(calls, [["mcp__linear__get_workspace", {}]], "workspace mismatch blocks issue lookup");
+    assert.equal(pinned(), original);
+
+    connectedId = workspaceId;
+    await command.handler("OSS-666", runtime.ctx);
+    assert.deepEqual(calls.slice(-2), [
+      ["mcp__linear__get_workspace", {}],
+      ["mcp__linear__get_issue", { id: "OSS-666", fields: ["url", "teamId"] }],
+    ]);
+    assert.equal(pinned(), original, "the returned URL must match the requested ID");
+
+    issueUrl = "https://linear.app/different-workspace/issue/OSS-666/task";
+    await command.handler("OSS-666", runtime.ctx);
+    assert.equal(pinned(), original, "the returned URL must match the workspace");
+    issueUrl = "https://linear.app/workspace/issue/OSS-666/task";
+    issueTeamId = "different-team";
+    await command.handler("OSS-666", runtime.ctx);
+    assert.equal(pinned(), original, "the returned team must match the repo binding");
+
+    issueTeamId = teamId;
+    await command.handler("OSS-666", runtime.ctx);
+    assert.equal(pinned(), issueUrl);
+
+    pauseWorkspace = true;
+    const pending = command.handler("OSS-666", runtime.ctx);
+    await started.promise;
+    await command.handler(original, runtime.ctx);
+    release.resolve();
+    await pending;
+    assert.equal(pinned(), original, "a late lookup cannot overwrite a newer manual pin");
+  } finally {
+    runtime.disposeFooter();
+    await fake.handlers.get("session_shutdown")?.({}, runtime.ctx);
+    await waitForGitUpdates();
+    restoreEnv();
+  }
+});
+
 test("footer discovers PRs only for visible branches and refreshes while idle", async (t) => {
   const root = mkdtempSync(join(tmpdir(), "powerline-pr-display-"));
+  childProcess.execFileSync("git", ["init", "-q", "-b", "feature"], { cwd: root });
   const { extension, restoreEnv } = await loadPowerline(root);
   const fake = createFakePi();
   let branch = "feature";
@@ -507,13 +715,17 @@ test("footer discovers PRs only for visible branches and refreshes while idle", 
     onBranchChange(callback) { listeners.add(callback); return () => { listeners.delete(callback); }; },
   };
   let state = "OPEN";
-  const calls: Parameters<typeof childProcess.spawn>[] = [];
-  t.mock.method(childProcess, "spawn", (...args: Parameters<typeof childProcess.spawn>) => {
+  const issueUrl = "https://github.com/owner/repo/issues/27";
+  let closingIssuesReferences = [{ url: issueUrl }];
+  const spawn = childProcess.spawn;
+  const calls: Parameters<typeof spawn>[] = [];
+  t.mock.method(childProcess, "spawn", (...args: Parameters<typeof spawn>) => {
     calls.push(args);
+    if (args[0] !== "gh") return spawn(...args);
     const proc = Object.assign(new EventEmitter(), { stdout: new EventEmitter(), kill: () => true }) as ReturnType<typeof childProcess.spawn>;
     queueMicrotask(() => {
       proc.emit("spawn");
-      proc.stdout.emit("data", JSON.stringify({ number: branch === "feature" ? 123 : 124, url: `https://github.com/owner/repo/pull/${branch === "feature" ? 123 : 124}`, state, headRefName: branch }));
+      proc.stdout.emit("data", JSON.stringify({ number: branch === "feature" ? 123 : 124, url: `https://github.com/owner/repo/pull/${branch === "feature" ? 123 : 124}`, state, closingIssuesReferences }));
       proc.emit("close", 0);
     });
     return proc;
@@ -548,12 +760,27 @@ test("footer discovers PRs only for visible branches and refreshes while idle", 
     await start({});
     render();
     await waitForGitUpdates();
-    assert.match(render(), /PR #123/);
+    const linked = render();
+    assert.match(linked, /PR #123.*Issue #27/);
+    assert.ok(linked.includes("\x1b]8;;https://github.com/owner/repo/pull/123\x1b\\"));
+    assert.ok(linked.includes(`\x1b]8;;${issueUrl}\x1b\\`));
     assert.ok(calls.every(([, , options]) => options?.cwd === root));
+
+    const pin = fake.commands.get("issue")!;
+    await pin.handler("https://linear.app/workspace/issue/OSS-123", runtime!.ctx);
+    render();
+    await waitForGitUpdates();
+    assert.match(render(), /PR #123.*OSS-123/);
+    assert.doesNotMatch(render(), /Issue #27/);
+    await pin.handler("clear", runtime!.ctx);
+    render();
+    await waitForGitUpdates();
+    assert.match(render(), /PR #123.*Issue #27/);
+
     await fake.handlers.get("tool_result")?.({ toolName: "bash", input: { command: "git pull" } }, runtime!.ctx);
     assert.match(render(), /PR #123/, "same-branch Git commands preserve the PR label");
     await waitForGitUpdates();
-    assert.equal(calls.filter(([command]) => command === "gh").length, 1);
+    assert.equal(calls.filter(([command]) => command === "gh").length, 2);
     assert.doesNotMatch(runtime!.widgets.get("powerline-top")!.render(10).join("\n"), /PR #123/);
 
     let refreshes = 0;
@@ -564,19 +791,31 @@ test("footer discovers PRs only for visible branches and refreshes while idle", 
     render();
     await waitForGitUpdates();
     assert.doesNotMatch(render(), /PR #123/, "a PR closed outside Pi disappears after an idle refresh");
-    assert.equal(calls.filter(([command]) => command === "gh").length, 2);
+    assert.equal(calls.filter(([command]) => command === "gh").length, 3);
 
     state = "OPEN";
     t.mock.timers.tick(60_000);
     render();
     await waitForGitUpdates();
     assert.match(render(), /PR #123/);
+    closingIssuesReferences = [{ url: issueUrl }, { url: "https://github.com/owner/elsewhere/issues/27" }];
     branch = "other";
+    const previousCalls = calls.length;
     for (const listener of listeners) listener();
+    await waitForGitUpdates();
+    assert.ok(calls.slice(previousCalls).some(([command, args]) => command === "git" && args?.includes("branch.other.pi-issue")),
+      "a confirmed branch change refreshes the pin without a render");
     assert.doesNotMatch(render(), /PR #123/);
     await waitForGitUpdates();
     assert.doesNotMatch(render(), /PR #123/);
     assert.match(render(), /PR #124/);
+    assert.doesNotMatch(render(), /Issue #27|repo#27|elsewhere#27/, "multiple closing issues do not hide the PR or pick a winner");
+
+    await fake.handlers.get("session_shutdown")?.({}, runtime!.ctx);
+    const callsAtShutdown = calls.length;
+    t.mock.timers.tick(60_000);
+    await waitForGitUpdates();
+    assert.equal(calls.length, callsAtShutdown, "session shutdown stops polling before the footer is disposed");
   } finally {
     runtime?.disposeFooter();
     if (runtime) await fake.handlers.get("session_shutdown")?.({}, runtime.ctx);

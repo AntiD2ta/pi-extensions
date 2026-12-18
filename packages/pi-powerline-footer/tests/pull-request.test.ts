@@ -45,8 +45,9 @@ test("PR label respects the opt-out and unsupported terminals", (t) => {
   ctx.options.git = { showPullRequest: false };
   assert.doesNotMatch(renderSegment("git", ctx).content, /PR #/);
   ctx.options.git = {};
+  ctx.git.issue = { label: "OSS-123", url: "https://linear.app/workspace/issue/OSS-123" };
   setCapabilities({ images: null, trueColor: true, hyperlinks: false });
-  assert.match(renderSegment("git", ctx).content, /PR #123/);
+  assert.match(renderSegment("git", ctx).content, /PR #123 OSS-123/);
   assert.doesNotMatch(renderSegment("git", ctx).content, /\x1b\]8;|\x1b\[4m/);
 });
 
@@ -92,8 +93,87 @@ test("open branch PR is fetched in the session directory and cached", async (t) 
   await waitForGitUpdates();
   assert.deepEqual(getGitPullRequest("feature", cwd), { number: pr.number, url: pr.url });
   getGitPullRequest("feature", cwd);
-  assert.equal(requests.length, 1);
-  assert.equal(requests[0][2]?.cwd, cwd);
+  assert.deepEqual(requests.map(([, args]) => args), [
+    ["pr", "view", "--json", "number,url,state"],
+    ["pr", "view", pr.url, "--json", "closingIssuesReferences"],
+  ]);
+  assert.ok(requests.every(([, , options]) => options?.cwd === cwd));
+});
+
+test("a GitHub CLI or API that rejects closing issues still shows the PR", async (t) => {
+  const pr = { number: 123, url: "https://github.com/owner/repo/pull/123", state: "OPEN" };
+  let attempts = 0;
+  let diagnostic = "";
+  t.mock.method(childProcess, "spawn", (_command, args: string[]) => {
+    attempts++;
+    const proc = Object.assign(new EventEmitter(), {
+      stdout: new EventEmitter(), stderr: new EventEmitter(), kill: () => true,
+    }) as ReturnType<typeof childProcess.spawn>;
+    queueMicrotask(() => {
+      proc.emit("spawn");
+      if (args.at(-1)?.includes("closingIssuesReferences")) {
+        proc.stderr.emit("data", Buffer.from(diagnostic));
+        proc.emit("close", 1);
+      } else {
+        proc.stdout.emit("data", JSON.stringify(pr));
+        proc.emit("close", 0);
+      }
+    });
+    return proc;
+  });
+  syncBuiltinESMExports();
+  t.after(() => { invalidateGitBranch(); invalidateGitPullRequest(); t.mock.restoreAll(); syncBuiltinESMExports(); });
+  for (diagnostic of [
+    'Unknown JSON field: "closingIssuesReferences"\n',
+    "GraphQL: Field 'closingIssuesReferences' doesn't exist on type 'PullRequest'\n",
+    "HTTP 502: Metadata temporarily unavailable\n",
+  ]) {
+    invalidateGitBranch(); invalidateGitPullRequest();
+    getGitPullRequest("feature");
+    await waitForGitUpdates();
+    assert.deepEqual(getGitPullRequest("feature"), { number: 123, url: pr.url });
+  }
+  assert.equal(attempts, 6);
+});
+
+test("an open PR is visible before enrichment and a branch switch discards the old issue result", async (t) => {
+  const pullUrl = "https://github.com/owner/repo/pull/123";
+  const issueUrl = "https://github.com/owner/repo/issues/27";
+  const visible = Promise.withResolvers<void>();
+  let release = () => {};
+  let number = 123;
+  t.mock.method(childProcess, "spawn", (_command, args: string[]) => {
+    const proc = Object.assign(new EventEmitter(), { stdout: new EventEmitter(), kill: () => true }) as ReturnType<typeof childProcess.spawn>;
+    const respond = (value: unknown) => {
+      proc.stdout.emit("data", JSON.stringify(value));
+      proc.emit("close", 0);
+    };
+    queueMicrotask(() => {
+      proc.emit("spawn");
+      if (args.at(-1) !== "closingIssuesReferences") {
+        respond({ number, url: `https://github.com/owner/repo/pull/${number}`, state: "OPEN" });
+      } else if (args[2] === pullUrl) {
+        release = () => respond({ closingIssuesReferences: [{ url: issueUrl }] });
+      } else {
+        respond({ closingIssuesReferences: [] });
+      }
+    });
+    return proc;
+  });
+  syncBuiltinESMExports();
+  t.after(() => { invalidateGitBranch(); invalidateGitPullRequest(); t.mock.restoreAll(); syncBuiltinESMExports(); });
+  t.after(subscribeGitUpdates(() => visible.resolve()));
+  invalidateGitBranch(); invalidateGitPullRequest();
+  getGitPullRequest("old");
+  const old = waitForGitUpdates();
+  await visible.promise;
+  assert.deepEqual(getGitPullRequest("old"), { number, url: pullUrl });
+  number = 124;
+  getGitPullRequest("next");
+  await waitForGitUpdates();
+  release();
+  await old;
+  assert.deepEqual(getGitPullRequest("next"), { number, url: "https://github.com/owner/repo/pull/124" });
 });
 
 test("closed, merged and unsafe PR data stays hidden and negative-cached", async (t) => {
@@ -114,8 +194,8 @@ test("closed, merged and unsafe PR data stays hidden and negative-cached", async
   }
 });
 
-test("expired PR data refreshes without repainting unchanged results", async (t) => {
-  const pr = { number: 123, url: "https://github.com/owner/repo/pull/123", headRefName: "feature", state: "OPEN" };
+test("an idle refresh repaints when the closing issue changes, not when PR data is unchanged", async (t) => {
+  const pr = { number: 123, url: "https://github.com/owner/repo/pull/123", state: "OPEN", closingIssuesReferences: [] as { url: string }[] };
   const requests = github(t, () => pr);
   let now = 1000;
   t.mock.method(Date, "now", () => now);
@@ -127,9 +207,17 @@ test("expired PR data refreshes without repainting unchanged results", async (t)
   now += 60_000;
   getGitPullRequest("feature");
   await waitForGitUpdates();
-  assert.equal(requests.length, 2);
+  assert.equal(requests.length, 4);
   assert.equal(updates, 0);
   assert.equal(getGitPullRequest("feature")?.number, 123);
+
+  const url = "https://github.com/another/repo/issues/456";
+  pr.closingIssuesReferences = [{ url }];
+  now += 60_000;
+  getGitPullRequest("feature");
+  await waitForGitUpdates();
+  assert.equal(updates, 1);
+  assert.deepEqual(getGitPullRequest("feature")?.issue, { label: "another/repo#456", url });
 });
 
 test("missing or unauthenticated gh stays hidden and retries only after cache expiry", async (t) => {
@@ -149,8 +237,16 @@ test("missing or unauthenticated gh stays hidden and retries only after cache ex
 
 test("late PR lookups cannot repopulate a switched branch or disposed footer", async (t) => {
   const releases: (() => void)[] = [];
-  t.mock.method(childProcess, "spawn", () => {
+  t.mock.method(childProcess, "spawn", (_command, args: string[]) => {
     const proc = Object.assign(new EventEmitter(), { stdout: new EventEmitter(), kill: () => true }) as ReturnType<typeof childProcess.spawn>;
+    if (args.at(-1) === "closingIssuesReferences") {
+      queueMicrotask(() => {
+        proc.emit("spawn");
+        proc.stdout.emit("data", '{"closingIssuesReferences":[]}');
+        proc.emit("close", 0);
+      });
+      return proc;
+    }
     const number = releases.length + 1;
     const headRefName = number === 1 ? "old" : "new";
     releases.push(() => {

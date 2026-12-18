@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { resolve } from "node:path";
-import type { GitStatus } from "./types.ts";
+import type { GitIssue, GitStatus } from "./types.ts";
 
 interface CachedGitStatus {
   staged: number;
@@ -27,7 +27,7 @@ interface CachedRemoteHost {
 const CACHE_TTL_MS = 1000; // 1 second for file status
 const BRANCH_TTL_MS = 500; // Shorter TTL so branch updates quickly after invalidation
 const PULL_REQUEST_TTL_MS = 60_000;
-const PULL_REQUEST_TIMEOUT_MS = 5000;
+const GITHUB_TIMEOUT_MS = 5000;
 const PULL_REQUEST_OUTPUT_LIMIT = 64 * 1024;
 const REMOTE_TTL_MS = 60_000; // Origin remote almost never changes within a session
 let cachedStatus: CachedGitStatus | null = null;
@@ -41,6 +41,15 @@ let pullRequestRefreshTimer: ReturnType<typeof setTimeout> | null = null;
 let pendingRemoteFetch: Promise<void> | null = null;
 let pendingFetch: Promise<void> | null = null;
 let pendingBranchFetch: Promise<void> | null = null;
+const ISSUE_PIN_TTL_MS = 60_000;
+let issuePin: {
+  branch: string;
+  cwd: string;
+  link?: GitIssue | null;
+  pending?: Promise<void>;
+  timer?: ReturnType<typeof setTimeout>;
+  reread?: boolean;
+} | null = null;
 let invalidationCounter = 0; // Track invalidations to prevent stale updates
 let branchInvalidationCounter = 0;
 let currentCwd: string | null = null;
@@ -57,6 +66,7 @@ function useCwd(cwd: string): string {
   invalidateGitStatus();
   invalidateGitBranch();
   invalidateGitPullRequest();
+  invalidateGitIssuePin();
   cachedStatus = null;
   cachedBranch = null;
   lastProviderBranch = null;
@@ -65,7 +75,7 @@ function useCwd(cwd: string): string {
 
 /** Wait for the background reads already requested by synchronous getters. */
 export async function waitForGitUpdates(): Promise<void> {
-  await Promise.all([pendingFetch, pendingBranchFetch, pendingRemoteFetch, pendingPullRequestFetch]);
+  await Promise.all([pendingFetch, pendingBranchFetch, pendingRemoteFetch, pendingPullRequestFetch, issuePin?.pending]);
 }
 
 // Completed reads publish only visible changes. PR expiry also requests a render
@@ -131,10 +141,15 @@ export function readOnlyGitEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.Pro
   return { ...env, GIT_OPTIONAL_LOCKS: "0" };
 }
 
-function runReadOnlyCommand(command: string, args: string[], cwd: string, timeoutMs = 200, maxOutputLength = Infinity): Promise<string | null> {
+async function runReadOnlyCommand(command: string, args: string[], cwd: string, timeoutMs = 200, maxOutputLength = Infinity): Promise<string | null> {
+  const result = await readCommandOutput(command, args, cwd, timeoutMs, maxOutputLength);
+  return result?.code === 0 ? result.stdout : null;
+}
+
+function readCommandOutput(command: string, args: string[], cwd: string, timeoutMs: number, maxOutputLength: number): Promise<{ code: number; stdout: string } | null> {
   return new Promise((resolve) => {
     const proc = spawn(command, args, {
-      stdio: ["ignore", "pipe", "pipe"],
+      stdio: ["ignore", "pipe", "ignore"],
       env: command === "gh"
         ? { ...readOnlyGitEnv(), GH_PROMPT_DISABLED: "1", GH_FORCE_TTY: "", NO_COLOR: "1", CLICOLOR_FORCE: "0" }
         : readOnlyGitEnv(),
@@ -146,14 +161,14 @@ function runReadOnlyCommand(command: string, args: string[], cwd: string, timeou
     let resolved = false;
     let timeoutId: ReturnType<typeof setTimeout> | undefined;
 
-    const finish = (result: string | null) => {
+    const finish = (result: { code: number; stdout: string } | null) => {
       if (resolved) return;
       resolved = true;
       if (timeoutId) clearTimeout(timeoutId);
       resolve(result);
     };
 
-    proc.stdout.on("data", (data) => {
+    proc.stdout?.on("data", (data) => {
       stdout += data.toString();
       if (stdout.length > maxOutputLength) {
         proc.kill();
@@ -162,7 +177,7 @@ function runReadOnlyCommand(command: string, args: string[], cwd: string, timeou
     });
 
     proc.on("close", (code) => {
-      finish(code === 0 ? stdout.trimEnd() : null);
+      finish(code === null ? null : { code, stdout: stdout.trimEnd() });
     });
 
     proc.on("error", () => {
@@ -180,12 +195,16 @@ function runReadOnlyCommand(command: string, args: string[], cwd: string, timeou
   });
 }
 
-/**
- * Fetch current git branch asynchronously.
- * For detached HEAD, returns the short commit SHA (matches provider's "detached" behavior).
- */
+export function branchNameFromRef(ref: string): string | null {
+  const prefix = "refs/heads/";
+  const value = ref.trim();
+  return value.startsWith(prefix) ? value.slice(prefix.length) || null : null;
+}
+
+/** Return the exact branch name, or a marked short commit SHA for detached HEAD. */
 async function fetchGitBranch(cwd: string): Promise<string | null> {
-  const branch = await runReadOnlyCommand("git", ["symbolic-ref", "--short", "HEAD"], cwd, 500);
+  const ref = await runReadOnlyCommand("git", ["symbolic-ref", "--quiet", "HEAD"], cwd, 500);
+  const branch = ref ? branchNameFromRef(ref) : null;
   if (branch) return branch;
 
   const sha = await runReadOnlyCommand("git", ["rev-parse", "--short", "HEAD"], cwd, 500);
@@ -276,6 +295,7 @@ export function getCurrentBranch(providerBranch: string | null, cwd = process.cw
   if (providerBranch !== lastProviderBranch) {
     invalidateGitBranch();
     invalidateGitPullRequest();
+    invalidateGitIssuePin();
     invalidateGitStatus();
     cachedBranch = null;
     lastProviderBranch = providerBranch;
@@ -295,7 +315,10 @@ export function getCurrentBranch(providerBranch: string | null, cwd = process.cw
       // Cache result if no invalidation happened (including null for non-git dirs)
       if (fetchId === branchInvalidationCounter) {
         const changed = (cachedBranch ? cachedBranch.branch : providerBranch) !== result;
-        if (changed) invalidateGitPullRequest();
+        if (changed) {
+          invalidateGitPullRequest();
+          invalidateGitIssuePin();
+        }
         cachedBranch = {
           branch: result,
           timestamp: Date.now(),
@@ -359,6 +382,99 @@ export function getGitStatus(providerBranch: string | null, pollingMode: GitPoll
   return { branch, staged: 0, unstaged: 0, untracked: 0 };
 }
 
+export function parseGitIssue(url: string | null): GitIssue | null {
+  if (!url || /[\x00-\x20\x7f-\x9f\\]/.test(url)) return null;
+  const parsed = URL.parse(url);
+  if (parsed?.protocol !== "https:" || parsed.username || parsed.password || parsed.port) return null;
+  if (parsed.hostname === "github.com") {
+    const issue = /^\/([\w-]+)\/([\w.-]+)\/issues\/([1-9]\d*)\/?$/.exec(parsed.pathname);
+    if (issue) return { label: `${issue[1]}/${issue[2]}#${issue[3]}`, url: `${parsed.origin}${parsed.pathname.replace(/\/$/, "")}` };
+  }
+  if (parsed.hostname === "linear.app") {
+    const issue = /^\/[\w-]+\/issue\/([a-z0-9]+-[1-9]\d*)(?:\/[^/]+)?\/?$/i.exec(parsed.pathname);
+    if (issue) return { label: issue[1]!.toUpperCase(), url: `${parsed.origin}${parsed.pathname}` };
+  }
+  return null;
+}
+
+export async function resolveGitHubIssue(number: string, cwd: string): Promise<GitIssue | null> {
+  const url = await runReadOnlyCommand("gh", ["issue", "view", number, "--json", "url", "--jq", ".url"], cwd, GITHUB_TIMEOUT_MS, 4096);
+  const issue = parseGitIssue(url);
+  return issue?.url.startsWith("https://github.com/") && issue.url.endsWith(`/issues/${number}`) ? issue : null;
+}
+
+export function issuePinKey(branch: string): string {
+  return `branch.${branch}.pi-issue`;
+}
+
+// Until Git confirms a pin or its absence, don't show an automatic issue.
+export function getGitIssuePin(branch: string | null, cwd: string): GitIssue | null | undefined {
+  cwd = useCwd(cwd);
+  if (!branch || branch === "detached" || branch.endsWith(" (detached)")) return undefined;
+  if (issuePin?.branch !== branch) {
+    invalidateGitIssuePin();
+    issuePin = { branch, cwd };
+    refreshGitIssuePin();
+  }
+  return issuePin.link;
+}
+
+/** Refresh only a pin the visible footer is already tracking. */
+export function refreshGitIssuePin(): void {
+  const pin = issuePin;
+  if (!pin) return;
+  if (pin.pending) {
+    pin.reread = true;
+    return;
+  }
+  if (pin.timer) clearTimeout(pin.timer);
+  pin.timer = undefined;
+  pin.pending = readCommandOutput("git", ["config", "--local", "--get", issuePinKey(pin.branch)], pin.cwd, 1000, 4096)
+    .then((result) => {
+      if (issuePin !== pin) return;
+      pin.pending = undefined;
+      if (pin.reread) {
+        pin.reread = false;
+        refreshGitIssuePin();
+        return pin.pending;
+      }
+      pin.timer = setTimeout(refreshGitIssuePin, ISSUE_PIN_TTL_MS);
+      pin.timer.unref();
+      // Only exit 1 from this targeted lookup confirms the key is absent.
+      const link = result?.code === 1 ? null : result?.code === 0 ? parseGitIssue(result.stdout) ?? undefined : undefined;
+      if (link === undefined || pin.link !== undefined && pin.link?.url === link?.url) return;
+      pin.link = link;
+      notifyGitUpdate();
+    });
+}
+
+/** Follow a Pi branch notification without waiting for the next layout. */
+export function followGitIssuePinBranch(getProviderBranch: () => string | null, cwd: string): void {
+  if (issuePin?.cwd === resolve(cwd)) getGitIssuePin(getCurrentBranch(getProviderBranch(), cwd), cwd);
+}
+
+export function invalidateGitIssuePin(): void {
+  if (issuePin?.timer) clearTimeout(issuePin.timer);
+  issuePin = null;
+}
+
+async function fetchClosingIssue(prUrl: string, cwd: string): Promise<GitIssue | null> {
+  if (new URL(prUrl).hostname !== "github.com") return null;
+  const output = await runReadOnlyCommand("gh", ["pr", "view", prUrl, "--json", "closingIssuesReferences"], cwd,
+    GITHUB_TIMEOUT_MS, PULL_REQUEST_OUTPUT_LIMIT);
+  try {
+    const result: unknown = output === null ? null : JSON.parse(output);
+    const refs = result && typeof result === "object" && "closingIssuesReferences" in result ? result.closingIssuesReferences : null;
+    if (Array.isArray(refs) && refs.length === 1 && typeof refs[0]?.url === "string") {
+      const issue = parseGitIssue(refs[0].url);
+      if (issue?.url.startsWith("https://github.com/")) return issue;
+    }
+  } catch {
+    // Unavailable enrichment must not affect the PR label.
+  }
+  return null;
+}
+
 export function getGitPullRequest(providerBranch: string | null, cwd = process.cwd()): GitStatus["pullRequest"] {
   cwd = useCwd(cwd);
   const branch = getCurrentBranch(providerBranch, cwd);
@@ -372,8 +488,9 @@ export function getGitPullRequest(providerBranch: string | null, cwd = process.c
 
   if (!pendingPullRequestFetch) {
     const fetchId = pullRequestGeneration;
-    pendingPullRequestFetch = runReadOnlyCommand("gh", ["pr", "view", "--json", "number,url,state"], cwd, PULL_REQUEST_TIMEOUT_MS, PULL_REQUEST_OUTPUT_LIMIT)
-      .then((output) => {
+    pendingPullRequestFetch = runReadOnlyCommand("gh", ["pr", "view", "--json", "number,url,state"], cwd,
+      GITHUB_TIMEOUT_MS, PULL_REQUEST_OUTPUT_LIMIT)
+      .then(async (output) => {
         if (fetchId !== pullRequestGeneration) return;
         let value: GitStatus["pullRequest"] = null;
         try {
@@ -383,12 +500,16 @@ export function getGitPullRequest(providerBranch: string | null, cwd = process.c
             && Number.isSafeInteger(pr.number) && pr.number > 0 && typeof pr.url === "string"
             && !/[\x00-\x20\x7f-\x9f]/.test(pr.url)) {
             const url = new URL(pr.url);
-            if (url.protocol === "https:" && !url.username && !url.password) value = { number: pr.number, url: pr.url };
+            if (url.protocol === "https:" && !url.username && !url.password) {
+              value = { number: pr.number, url: pr.url };
+            }
           }
         } catch {
           // Invalid CLI output is unavailable PR data, not a footer failure.
         }
-        const changed = cachedPullRequest?.value?.number !== value?.number || cachedPullRequest?.value?.url !== value?.url;
+        const previous = cachedPullRequest?.value;
+        const changed = previous?.number !== value?.number || previous?.url !== value?.url;
+        if (!changed && value && previous?.issue) value.issue = previous.issue;
         cachedPullRequest = { value, timestamp: Date.now() };
         if (pullRequestRefreshTimer) clearTimeout(pullRequestRefreshTimer);
         pullRequestRefreshTimer = setTimeout(() => {
@@ -398,6 +519,12 @@ export function getGitPullRequest(providerBranch: string | null, cwd = process.c
         }, PULL_REQUEST_TTL_MS);
         pullRequestRefreshTimer.unref();
         if (changed) notifyGitUpdate();
+        if (!value || fetchId !== pullRequestGeneration) return;
+
+        const issue = await fetchClosingIssue(value.url, cwd);
+        if (fetchId !== pullRequestGeneration || cachedPullRequest?.value !== value || value.issue?.url === issue?.url) return;
+        cachedPullRequest.value = { number: value.number, url: value.url, ...(issue ? { issue } : {}) };
+        notifyGitUpdate();
       })
       .finally(() => {
         if (fetchId === pullRequestGeneration) pendingPullRequestFetch = null;

@@ -497,6 +497,16 @@ To disable PR lookup and display:
 }
 ```
 
+## Git issue
+
+Use `/issue https://github.com/owner/repo/issues/123` or `/issue https://linear.app/workspace/issue/OSS-123` to show an issue beside the branch, after the PR link when there is one. The URL is stored in local Git config for the checked-out branch (`branch.<name>.pi-issue`), not in committed files. The pin works without a PR. All Pi sessions on the same branch share that pin and check for changes once a minute while the Git segment is visible. Switching branches displays the other branch's pin, if it has one.
+
+Use `/issue #123` to resolve a GitHub issue number in the repository selected by `gh` for the current checkout. To pin an issue from another repo, paste its full URL. If the lookup fails, the existing pin stays in place.
+
+On a Pi build with the read-only MCP command bridge, `/issue OSS-123` resolves that exact issue through the authenticated `linear` MCP server. The repo's `docs/agents/issue-tracker.md` must declare `Expected workspace: ` followed by the UUID and Linear workspace URL in backticks, separated by a comma. A `Team: OSS, ID` binding, when present, must also match. Powerline checks the workspace before opening the issue, then validates its returned URL before pinning. On older Pi builds or if verification fails, paste the full Linear issue URL instead.
+
+`/issue clear` removes the pin. With no pin, Powerline separately looks up closing issues for the current open GitHub PR and shows an issue only if exactly one is linked. An issue lookup failure never hides the PR. Ordinary mentions and `Part of #123` do not count. Powerline does not look up Linear issues from the PR. Hiding the Git branch or disabling Git polling also hides the issue label.
+
 ## Git host icon
 
 Set `git.hostIcon` to replace the branch icon with the origin remote's host logo:

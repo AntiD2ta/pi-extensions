@@ -29,7 +29,8 @@ import { collectHiddenExtensionStatusKeys, getNotificationExtensionStatuses, mer
 import { getSeparator } from "./separators.ts";
 import { renderSegment } from "./segments.ts";
 import { resolveThinkingLevelSelection } from "./thinking-level.ts";
-import { getGitPullRequest, getGitStatus, invalidateGitPullRequest, invalidateGitStatus, invalidateGitBranch, subscribeGitUpdates } from "./git-status.ts";
+import { branchNameFromRef, followGitIssuePinBranch, getGitIssuePin, getGitPullRequest, getGitStatus, invalidateGitIssuePin, invalidateGitPullRequest, invalidateGitStatus, invalidateGitBranch, issuePinKey, parseGitIssue, refreshGitIssuePin, resolveGitHubIssue, subscribeGitUpdates } from "./git-status.ts";
+import { type ReadOnlyMcpCall, resolveLinearIssue } from "./linear-issue.ts";
 import { SessionBranchCache, SessionTokenStatsCache } from "./token-stats.ts";
 import { getUsageReportSource, SubscriptionUsageTracker } from "./usage-window.ts";
 import { ansi, getFgAnsiCode } from "./colors.ts";
@@ -1901,6 +1902,7 @@ export default function powerlineFooter(pi: ExtensionAPI) {
     dismissWelcome(ctx);
     statusRenderScheduler.cancel();
     invalidateGitPullRequest();
+    invalidateGitIssuePin();
     if (isHandoffHeldFor(ctx)) {
       const reason = {
         quit: "the session was shut down",
@@ -1960,6 +1962,7 @@ export default function powerlineFooter(pi: ExtensionAPI) {
         invalidateGitBranch();
         requestStatusRender();
       }
+      if (/\bgit\s+config\b[^\n]*\.pi-issue\b/.test(cmd)) refreshGitIssuePin();
     }
   });
 
@@ -2439,6 +2442,82 @@ export default function powerlineFooter(pi: ExtensionAPI) {
 
   registerCdCommand(pi, () => currentCtx?.cwd ?? process.cwd());
 
+  let issueCommandGeneration = 0;
+  pi.registerCommand("issue", {
+    description: "Pin an issue by GitHub number, Linear ID, or issue URL, or clear the pin",
+    handler: async (args, ctx) => {
+      const generation = ++issueCommandGeneration;
+      const session = sessionGeneration;
+      const isCurrent = () => generation === issueCommandGeneration && session === sessionGeneration;
+      const input = args.trim();
+      const clear = input === "clear";
+      const githubNumber = /^#([1-9]\d*)$/.exec(input)?.[1];
+      const linearId = /^[a-z][a-z0-9]*-[1-9]\d*$/i.test(input) ? input.toUpperCase() : null;
+      let issue = parseGitIssue(input);
+      if (!clear && !issue && !githubNumber && !linearId) {
+        ctx.ui.notify("Use /issue #45, /issue OSS-123, /issue <issue URL>, or /issue clear", "warning");
+        return;
+      }
+      // The extension also runs on public Pi versions without the fork's command bridge.
+      const { callReadOnlyMcpTool } = ctx as typeof ctx & { callReadOnlyMcpTool?: ReadOnlyMcpCall };
+      if (linearId && (typeof callReadOnlyMcpTool !== "function" || !ctx.isProjectTrusted())) {
+        ctx.ui.notify("Linear ID lookup is unavailable from Powerline. Paste the full Linear issue URL.", "warning");
+        return;
+      }
+      const options = { cwd: ctx.cwd, timeout: 2000 };
+      const branchArgs = ["symbolic-ref", "--quiet", "HEAD"];
+      const rootArgs = ["rev-parse", "--show-toplevel"];
+      const head = await pi.exec("git", branchArgs, options);
+      if (!isCurrent()) return;
+      const branch = branchNameFromRef(head.stdout);
+      if (head.code !== 0 || !branch) {
+        ctx.ui.notify("Check out a Git branch before pinning an issue", "warning");
+        return;
+      }
+      let linearRoot: string | undefined;
+      if (githubNumber) {
+        issue = await resolveGitHubIssue(githubNumber, options.cwd);
+        if (!isCurrent()) return;
+        if (!issue) {
+          ctx.ui.notify(`Could not resolve #${githubNumber} with GitHub CLI. Paste the full issue URL.`, "warning");
+          return;
+        }
+      } else if (linearId && callReadOnlyMcpTool) {
+        const root = await pi.exec("git", rootArgs, options);
+        if (!isCurrent()) return;
+        if (root.code === 0 && root.stdout.trim()) {
+          linearRoot = root.stdout.trim();
+          issue = await resolveLinearIssue(linearId, linearRoot, callReadOnlyMcpTool);
+        }
+        if (!isCurrent()) return;
+        if (!issue) {
+          ctx.ui.notify(`Could not verify ${linearId} in the repo's Linear workspace. Paste the full Linear issue URL.`, "warning");
+          return;
+        }
+      }
+      if (githubNumber || linearId) {
+        const current = await pi.exec("git", branchArgs, options);
+        const root = linearRoot ? await pi.exec("git", rootArgs, options) : null;
+        if (!isCurrent()) return;
+        if (current.code !== 0 || branchNameFromRef(current.stdout) !== branch || (root && (root.code !== 0 || root.stdout.trim() !== linearRoot))) {
+          ctx.ui.notify("The checkout changed during the issue lookup. Run /issue again.", "warning");
+          return;
+        }
+      }
+      const key = issuePinKey(branch);
+      const result = await pi.exec("git", ["config", "--local", ...(issue
+        ? ["--replace-all", key, issue.url]
+        : ["--unset-all", key])], options);
+      if (result.code !== 0 && !(clear && result.code === 5)) {
+        ctx.ui.notify(`Could not ${clear ? "clear" : "save"} the issue pin`, "error");
+        return;
+      }
+      invalidateGitIssuePin();
+      requestStatusRender();
+      ctx.ui.notify(issue ? `Pinned ${issue.label}` : "Issue pin cleared", "info");
+    },
+  });
+
   pi.registerCommand("reply", {
     description: "Quote a previous user or assistant message into the editor",
     handler: async (args, ctx) => {
@@ -2856,6 +2935,10 @@ export default function powerlineFooter(pi: ExtensionAPI) {
     const gitStatus = showGit
       ? getGitStatus(gitBranch, gitOptions?.polling, ctx.cwd)
       : { branch: null, staged: 0, unstaged: 0, untracked: 0 };
+    const readBranchLinks = showGit && gitOptions?.showBranch !== false && gitOptions?.polling !== "off";
+    if (!readBranchLinks) invalidateGitIssuePin();
+    const issuePin = readBranchLinks ? getGitIssuePin(gitStatus.branch, ctx.cwd) : null;
+    const pullRequest = readBranchLinks && gitOptions?.showPullRequest !== false ? getGitPullRequest(gitBranch, ctx.cwd) : null;
     const extensionStatuses = footerDataRef?.getExtensionStatuses() ?? new Map();
     const customItemsById = new Map(config.customItems.map((item) => [item.id, item]));
     const hiddenExtensionStatusKeys = collectHiddenExtensionStatusKeys(config.customItems);
@@ -2898,9 +2981,8 @@ export default function powerlineFooter(pi: ExtensionAPI) {
       shellCwd: shellSession?.state.cwd ?? null,
       git: {
         ...gitStatus,
-        pullRequest: showGit && gitOptions?.showBranch !== false && gitOptions?.showPullRequest !== false && gitOptions?.polling !== "off"
-          ? getGitPullRequest(gitBranch, ctx.cwd)
-          : null,
+        pullRequest,
+        issue: issuePin === null ? pullRequest?.issue : issuePin,
       },
       extensionStatuses,
       hiddenExtensionStatusKeys,
@@ -3479,6 +3561,7 @@ export default function powerlineFooter(pi: ExtensionAPI) {
       const unsub = footerData.onBranchChange(() => {
         invalidateGitStatus();
         invalidateGitBranch();
+        if (footerDataCwd === ctx.cwd) followGitIssuePinBranch(() => footerData.getGitBranch(), ctx.cwd);
         requestStatusRender();
       });
       const unsubGitUpdates = subscribeGitUpdates(() => requestStatusRender());
@@ -3488,6 +3571,7 @@ export default function powerlineFooter(pi: ExtensionAPI) {
           unsub();
           unsubGitUpdates();
           invalidateGitPullRequest();
+          invalidateGitIssuePin();
           footerDataRef = null;
           footerDataCwd = null;
           restoreFooterStatusRepaintHook?.();

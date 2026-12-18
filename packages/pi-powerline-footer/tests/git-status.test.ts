@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { EventEmitter } from "node:events";
 import { syncBuiltinESMExports } from "node:module";
-import { detectGitHost, getCurrentBranch, getGitRemoteHost, getGitStatus, invalidateGitBranch, invalidateGitStatus, subscribeGitUpdates, waitForGitUpdates } from "../git-status.ts";
+import { detectGitHost, getCurrentBranch, getGitIssuePin, getGitRemoteHost, getGitStatus, invalidateGitBranch, invalidateGitIssuePin, invalidateGitStatus, subscribeGitUpdates, waitForGitUpdates } from "../git-status.ts";
 
 function fixture(t: test.TestContext) {
   const root = mkdtempSync(join(tmpdir(), "powerline-git-status-"));
@@ -122,6 +122,63 @@ test("fallback branch refresh serves stale only within the same cwd", async (t) 
   assert.equal(getCurrentBranch("main", cwd), "main");
 });
 
+test("issue pins refresh from local Git config and stay visible during same-branch polling", async (t) => {
+  const { repo, git } = fixture(t);
+  const cwd = repo("main", "github.com");
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1000 });
+  t.after(invalidateGitIssuePin);
+  const previous = "https://github.com/owner/repo/issues/12";
+  const updated = "https://github.com/owner/repo/issues/34";
+  git(cwd, "config", "--local", "branch.main.pi-issue", previous);
+  getCurrentBranch(null, cwd);
+  await waitForGitUpdates();
+  getGitIssuePin("main", cwd);
+  await waitForGitUpdates();
+  assert.equal(getGitIssuePin("main", cwd)?.url, previous);
+
+  let updates = 0;
+  t.after(subscribeGitUpdates(() => { updates++; }));
+  git(cwd, "config", "--local", "branch.main.pi-issue", updated);
+  t.mock.timers.tick(60_000);
+  assert.equal(getCurrentBranch(null, cwd), "main");
+  await waitForGitUpdates();
+  assert.equal(getGitIssuePin("main", cwd)?.url, updated, "the timer reads the pin even without a render");
+  assert.equal(updates, 1, "only the changed pin requests a repaint");
+
+  git(cwd, "symbolic-ref", "HEAD", "refs/heads/other");
+  t.mock.timers.tick(500);
+  getCurrentBranch(null, cwd);
+  await waitForGitUpdates();
+  assert.equal(getCurrentBranch(null, cwd), "other");
+  assert.equal(getGitIssuePin("other", cwd), undefined);
+});
+
+test("a failed config read keeps the known pin until Git confirms it is absent", async (t) => {
+  const { repo, git } = fixture(t);
+  const cwd = repo("main", "github.com");
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  t.after(invalidateGitIssuePin);
+  const url = "https://github.com/owner/repo/issues/12";
+  git(cwd, "config", "--local", "branch.main.pi-issue", url);
+  getGitIssuePin("main", cwd);
+  await waitForGitUpdates();
+  assert.equal(getGitIssuePin("main", cwd)?.url, url);
+
+  const config = join(cwd, ".git", "config");
+  const original = readFileSync(config);
+  writeFileSync(config, "[invalid\n");
+  t.mock.timers.tick(60_000);
+  getGitIssuePin("main", cwd);
+  await waitForGitUpdates();
+  assert.equal(getGitIssuePin("main", cwd)?.url, url);
+
+  writeFileSync(config, original);
+  git(cwd, "config", "--local", "--unset", "branch.main.pi-issue");
+  t.mock.timers.tick(60_000);
+  await waitForGitUpdates();
+  assert.equal(getGitIssuePin("main", cwd), null);
+});
+
 test("detached branch fallback repaints when lookup resolves to no branch", async (t) => {
   const { root } = fixture(t);
   let updates = 0;
@@ -134,33 +191,32 @@ test("detached branch fallback repaints when lookup resolves to no branch", asyn
   assert.equal(getCurrentBranch("detached", root), null);
 });
 
-test("branch lookup works when git lacks branch --show-current", { skip: process.platform === "win32" ? "POSIX shim" : false }, async (t) => {
+test("branch lookup works when git lacks branch --show-current", async (t) => {
   const { repo } = fixture(t);
   const cwd = repo("legacy", "github.com");
-  const bin = join(cwd, "bin");
-  const log = join(cwd, "git-calls.log");
-  mkdirSync(bin);
-  writeFileSync(
-    join(bin, "git"),
-    `#!/bin/sh\necho "$*" >> ${JSON.stringify(log)}\nif [ "$1 $2" = "branch --show-current" ]; then exit 129; fi\nif [ "$1 $2 $3" = "symbolic-ref --short HEAD" ]; then echo legacy; exit 0; fi\nexit 1\n`,
-    { mode: 0o755 },
-  );
-
-  const originalPath = process.env.PATH;
-  process.env.PATH = `${bin}:${originalPath ?? ""}`;
+  const spawn = childProcess.spawn;
+  t.mock.method(childProcess, "spawn", (command: string, args: string[]) => {
+    const proc = Object.assign(new EventEmitter(), { stdout: new EventEmitter(), kill: () => true }) as ReturnType<typeof spawn>;
+    queueMicrotask(() => {
+      proc.emit("spawn");
+      if (command === "git" && args.join(" ") === "symbolic-ref --quiet HEAD") {
+        proc.stdout.emit("data", "refs/heads/legacy\n");
+        proc.emit("close", 0);
+      } else {
+        proc.emit("close", 129);
+      }
+    });
+    return proc;
+  });
+  syncBuiltinESMExports();
   try {
-    invalidateGitBranch();
     assert.equal(getCurrentBranch(null, cwd), null);
     await waitForGitUpdates();
     assert.equal(getCurrentBranch(null, cwd), "legacy");
   } finally {
-    process.env.PATH = originalPath;
-    invalidateGitBranch();
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
   }
-
-  const calls = readFileSync(log, "utf8");
-  assert.match(calls, /^symbolic-ref --short HEAD$/m);
-  assert.doesNotMatch(calls, /^branch --show-current$/m);
 });
 
 test("cwd changes clear displayed status, branch and host, including in-flight reads", async (t) => {
