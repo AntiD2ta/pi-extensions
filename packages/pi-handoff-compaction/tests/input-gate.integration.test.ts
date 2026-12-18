@@ -163,7 +163,8 @@ test("handoff compacts successfully and blocks ordinary input through Pi's pipel
 	await assert.rejects(session.compact(), /Compaction cancelled/);
 	await settlementHeld;
 	await session.reload();
-	const assertShown = () => assert.deepEqual(notifications, [{ message, type: "error" }, { message: reloadFailure, type: "error" }]);
+	// This session does not rebuild the chat as Pi's interactive reload does, so the failure shows at shutdown and again when the session starts.
+	const assertShown = () => assert.deepEqual(notifications, [{ message, type: "error" }, { message: reloadFailure, type: "error" }, { message: reloadFailure, type: "error" }]);
 	assertShown();
 
 	// Pi defers prompts until its `agent_settled` handlers finish, so let the held one finish first.
@@ -258,7 +259,8 @@ test("reloading while the handoff turn is still responding reports the failure",
 		t.skip("Pi 1.5.1 and later refuse to reload while a response is running");
 		return;
 	}
-	assert.deepEqual(notifications, [{ message: reloadFailure, type: "error" }]);
+	// This session does not rebuild the chat as Pi's interactive reload does, so the failure shows at shutdown and again when the session starts.
+	assert.deepEqual(notifications, [{ message: reloadFailure, type: "error" }, { message: reloadFailure, type: "error" }]);
 });
 
 for (const [trigger, rejectHandoff, overflowAfterWrite] of [["overflow", false, false], ["threshold", false, false], ["overflow", true, false], ["overflow", false, true]] as const) {

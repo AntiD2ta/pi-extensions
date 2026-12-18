@@ -149,7 +149,12 @@ export async function runCdCommand(args: string, ctx: ExtensionCommandContext): 
   }
 
   await ctx.waitForIdle();
-  const nextSession = SessionManager.forkFrom(sessionFile, resolved.path);
+  // Pi 1.8 and later keep an explicit session directory across the switch, and /resume searches only it, so fork into it.
+  // Earlier Pi lacks getCustomSessionDir() and searches the fork's own folder. Pi's read-only session manager type omits it.
+  let sessionDir = (ctx.sessionManager as { getCustomSessionDir?: () => string | undefined }).getCustomSessionDir?.();
+  // A relative session directory is read from the new cwd after the chdir below, so resolve it against the target.
+  if (sessionDir) sessionDir = resolve(resolved.path, sessionDir);
+  const nextSession = SessionManager.forkFrom(sessionFile, resolved.path, sessionDir);
   const nextSessionFile = nextSession.getSessionFile();
 
   try {

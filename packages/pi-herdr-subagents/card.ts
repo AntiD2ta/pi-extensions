@@ -100,8 +100,8 @@ function viewOf(message: object, expanded: boolean): View {
 	return view;
 }
 
-/** What Pi hands a renderer. `keyHint` came with Pi 1.5, so it may be missing. */
-type CardOptions = Pick<MessageRenderOptions, "expanded" | "outputPad"> & Partial<Pick<MessageRenderOptions, "keyHint">>;
+/** What Pi hands a renderer. */
+type CardOptions = Pick<MessageRenderOptions, "expanded" | "outputPad" | "keyHint">;
 
 /** What the card reads of a message: the report the model reads, and the details this extension kept. */
 type Message = Pick<Parameters<MessageRenderer>[0], "content" | "details">;
@@ -115,8 +115,7 @@ type Message = Pick<Parameters<MessageRenderer>[0], "content" | "details">;
 export function resultCard(message: Message, options: CardOptions, theme: Pick<Theme, "fg" | "bold">): Component | undefined {
 	const rows = rowsOf(message.details);
 	if (!rows) return undefined;
-	// The key Pi 1.0 to 1.4 binds to expanding tool output, unless the person changed it: those versions pass no way to say.
-	const hint = options.keyHint ? options.keyHint("app.tools.expand", "to expand") : `${theme.fg("dim", "ctrl+o")}${theme.fg("muted", " to expand")}`;
+	const hint = options.keyHint("app.tools.expand", "to expand");
 	// The bullet shows the worst status of the rows, as a failed tool call turns its bullet red.
 	const bullet = (["error", "warning"] as const).find((color) => rows.some(({ word }) => COLORS.get(word) === color)) ?? "success";
 	const header = `${theme.fg(bullet, "•")} ${theme.fg("toolTitle", theme.bold("subagent"))} ${theme.fg("muted", "result")}`;

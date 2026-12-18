@@ -1,10 +1,19 @@
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, writeFileSync, mkdtempSync, readFileSync, realpathSync } from "node:fs";
+import { existsSync, mkdirSync, writeFileSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { SessionManager } from "@earendil-works/pi-coding-agent";
-import { getCdArgumentCompletions, resolveCdTarget, runCdCommand } from "../cd-command.ts";
+import { fauxAssistantMessage } from "@earendil-works/pi-ai";
+import {
+  SessionManager,
+  createAgentSessionFromServices,
+  createAgentSessionRuntime,
+  createAgentSessionServices,
+  type AgentSessionRuntime,
+  type CreateAgentSessionRuntimeFactory,
+  type ExtensionUIContext,
+} from "@earendil-works/pi-coding-agent";
+import { getCdArgumentCompletions, registerCdCommand, resolveCdTarget, runCdCommand } from "../cd-command.ts";
 
 const cdCommandSource = readFileSync(new URL("../cd-command.ts", import.meta.url), "utf-8");
 const indexSource = readFileSync(new URL("../index.ts", import.meta.url), "utf-8");
@@ -137,8 +146,146 @@ test("cd command preserves the target session after a post-apply switch error", 
 
 test("cd command uses session replacement instead of private cwd mutation", () => {
   assert.match(indexSource, /registerCdCommand\(pi, \(\) => currentCtx\?\.cwd \?\? process\.cwd\(\)\)/);
-  assert.match(cdCommandSource, /SessionManager\.forkFrom\(sessionFile, resolved\.path\)/);
+  assert.match(cdCommandSource, /SessionManager\.forkFrom\(sessionFile, resolved\.path, sessionDir\)/);
   assert.match(cdCommandSource, /ctx\.switchSession\(nextSessionFile!/);
   assert.match(cdCommandSource, /process\.chdir\(nextCtx\.cwd\)/);
   assert.doesNotMatch(cdCommandSource, /ctx\.cwd\s*=/);
+});
+
+// Runs `/cd` on a real Pi runtime, so Pi's own session switch decides which session directory the new session uses.
+// The session directory is what `pi --session-dir <dir>` sets up. Pi keeps a relative one as typed, so that case
+// first changes into the project folder, where the flag would be typed. Returns what `/resume` offers afterwards.
+async function cdThroughPi(t: TestContext, options: { sessionDir: "absolute" | "relative" | "default" }) {
+  const root = mkdtempSync(join(tmpdir(), "powerline-cd-resume-"));
+  const agentDir = join(root, "agent");
+  const project = join(root, "project");
+  const target = join(root, "target");
+  for (const dir of [agentDir, project, target]) mkdirSync(dir);
+
+  const originalCwd = process.cwd();
+  const originalAgentDir = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = agentDir;
+  let runtime: AgentSessionRuntime | undefined;
+  t.after(async () => {
+    await runtime?.dispose();
+    process.chdir(originalCwd);
+    if (originalAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = originalAgentDir;
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  const createRuntime: CreateAgentSessionRuntimeFactory = async ({ cwd, agentDir, sessionManager, sessionStartEvent }) => {
+    const services = await createAgentSessionServices({
+      cwd,
+      agentDir,
+      resourceLoaderOptions: {
+        extensionFactories: [(pi) => registerCdCommand(pi, () => cwd)],
+        noExtensions: true,
+        noSkills: true,
+        noPromptTemplates: true,
+        noThemes: true,
+        noContextFiles: true,
+      },
+    });
+    return { ...(await createAgentSessionFromServices({ services, sessionManager, sessionStartEvent })), services, diagnostics: services.diagnostics };
+  };
+
+  if (options.sessionDir === "relative") process.chdir(project);
+  const sessionDir = { absolute: join(root, "sessions"), relative: "sessions", default: undefined }[options.sessionDir];
+  const original = SessionManager.create(project, sessionDir);
+  original.appendMessage({ role: "user", content: "hello", timestamp: Date.now() });
+  original.appendMessage(fauxAssistantMessage("hi"));
+  const originalSessionId = original.getSessionId();
+  const created = await createAgentSessionRuntime(createRuntime, { cwd: project, agentDir, sessionManager: original });
+  runtime = created;
+
+  const reports: string[] = [];
+  const ui = { notify: (message: string) => { reports.push(message); }, setTitle() {} } as unknown as ExtensionUIContext;
+  // The command context Pi's print mode builds. Only waitForIdle and switchSession matter here.
+  const bind = async () => {
+    const { session } = created;
+    await session.bindExtensions({
+      uiContext: ui,
+      commandContextActions: {
+        waitForIdle: () => session.waitForIdle(),
+        newSession: (newSessionOptions) => created.newSession(newSessionOptions),
+        fork: (entryId, forkOptions) => created.fork(entryId, forkOptions),
+        navigateTree: (targetId, navigateOptions) => session.navigateTree(targetId, navigateOptions),
+        switchSession: (sessionPath, switchOptions) => created.switchSession(sessionPath, switchOptions),
+        reload: () => session.reload(),
+      },
+      onError: (error) => { reports.push(error.error); },
+    });
+  };
+  created.setRebindSession(bind);
+  await bind();
+
+  await created.session.prompt(`/cd ${target}`);
+
+  // The same two lookups Pi's `/resume` selector makes: the current folder, and every project.
+  const resumed = created.session.sessionManager;
+  return {
+    reports,
+    target,
+    originalSessionId,
+    sessionId: resumed.getSessionId(),
+    cwd: resumed.getCwd(),
+    processCwd: process.cwd(),
+    currentFolder: await SessionManager.list(resumed.getCwd(), resumed.getCustomSessionDir()),
+    allProjects: await SessionManager.listAll(resumed.getCustomSessionDir()),
+  };
+}
+
+for (const { storage, sessionDir } of [
+  { storage: "an explicit session directory", sessionDir: "absolute" },
+  { storage: "a relative session directory", sessionDir: "relative" },
+  { storage: "the default session folders", sessionDir: "default" },
+] as const) {
+  test(`a session forked by /cd shows in /resume with ${storage}`, async (t) => {
+    const found = await cdThroughPi(t, { sessionDir });
+
+    assert.notEqual(found.sessionId, found.originalSessionId, `/cd did not switch sessions: ${found.reports.join("; ")}`);
+    assert.equal(realpathSync(found.cwd), realpathSync(found.target));
+    assert.equal(realpathSync(found.processCwd), realpathSync(found.target), "the lookups run after /cd changed the process directory");
+    assert.ok(found.currentFolder.some((session) => session.id === found.sessionId), "the current-folder view lists the forked session");
+    assert.ok(found.allProjects.some((session) => session.id === found.sessionId), "the all-projects view lists the forked session");
+  });
+}
+
+test("cd command forks into the target's own session folder when Pi reports no explicit session directory", async (t) => {
+  // Pi 1.7 and earlier: the read-only session manager has getSessionDir() but no getCustomSessionDir(),
+  // and /resume searches the folder of the new session file.
+  const root = mkdtempSync(join(tmpdir(), "powerline-cd-earlier-pi-"));
+  const agentDir = join(root, "agent");
+  const target = join(root, "target");
+  const sessionDir = join(root, "sessions");
+  for (const dir of [agentDir, target]) mkdirSync(dir);
+  const originalAgentDir = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = agentDir;
+  t.after(() => {
+    if (originalAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = originalAgentDir;
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  const session = SessionManager.create(root, sessionDir);
+  session.appendMessage({ role: "user", content: "hello", timestamp: Date.now() });
+  session.appendMessage(fauxAssistantMessage("hi"));
+  let switchedPath: string | undefined;
+  const ctx = {
+    cwd: root,
+    sessionManager: { getSessionFile: () => session.getSessionFile(), getSessionDir: () => sessionDir },
+    ui: { notify() {} },
+    waitForIdle: async () => {},
+    switchSession: async (path: string) => {
+      switchedPath = path;
+      return { cancelled: false };
+    },
+  } as any;
+
+  await runCdCommand("target", ctx);
+
+  assert.ok(switchedPath, "switchSession should receive the forked session path");
+  const inTargetFolder = await SessionManager.list(target);
+  assert.deepEqual(inTargetFolder.map((info) => realpathSync(info.path)), [realpathSync(switchedPath)]);
 });

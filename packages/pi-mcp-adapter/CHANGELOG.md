@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- Raised the upper bound of the optional `@earendil-works/pi-ai` and `@earendil-works/pi-tui` peer ranges from `<1.8.0` to `<1.10.0`, and the Pi devDependency pins from 1.7.0 to 1.9.1. The tests and typecheck pass on Pi 1.9.1. Local change.
+
 ## [2.32.1] - 2026-09-01
 
 ### Fixed
