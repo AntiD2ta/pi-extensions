@@ -29,9 +29,9 @@
     "test:guard": "node --experimental-strip-types test/isolation-guard/guard.ts npm test"
   },
   "devDependencies": {
-    "@earendil-works/pi-ai": "1.7.0",
-    "@earendil-works/pi-coding-agent": "1.7.0",
-    "@earendil-works/pi-tui": "1.7.0",
+    "@earendil-works/pi-ai": "1.9.1",
+    "@earendil-works/pi-coding-agent": "1.9.1",
+    "@earendil-works/pi-tui": "1.9.1",
     "@types/node": "24.13.3",
     "typescript": "5.9.3"
   }

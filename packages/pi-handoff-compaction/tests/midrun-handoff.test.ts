@@ -10,7 +10,7 @@ const liveSignal = () => new AbortController().signal;
 const abortedSignal = () => AbortSignal.abort();
 
 // A loaded extension in a session the test drives event by event.
-function loadedSession(options: { signal?: AbortSignal; idle?: boolean; mode?: ExtensionContext["mode"] } = {}) {
+function loadedSession(options: { signal?: AbortSignal; idle?: boolean; mode?: ExtensionContext["mode"]; sessionId?: string } = {}) {
 	const handlers = new Map<string, (event: never, ctx: never) => unknown>();
 	const state = {
 		signal: options.signal,
@@ -50,7 +50,7 @@ function loadedSession(options: { signal?: AbortSignal; idle?: boolean; mode?: E
 			if (state.compactThrows) throw new Error("stale context");
 			state.compactions.push(options);
 		},
-		sessionManager: { getLeafId: () => "handoff-boundary", getSessionId: () => "session-1" },
+		sessionManager: { getLeafId: () => "handoff-boundary", getSessionId: () => options.sessionId ?? "session-1" },
 	};
 
 	handoffCompaction(pi);
@@ -61,6 +61,11 @@ function loadedSession(options: { signal?: AbortSignal; idle?: boolean; mode?: E
 	};
 	return {
 		state,
+		start: async (event: object) => {
+			const handler = handlers.get("session_start");
+			assert.ok(handler, "session_start");
+			return handler(event as never, ctx as never);
+		},
 		beforeCompact: hook("session_before_compact"),
 		compactFailed: hook("session_compact_failed"),
 		agentStart: hook("agent_start"),
@@ -610,6 +615,156 @@ test("a continuation prompt that cannot be sent is reported as a stopped continu
 	assert.deepEqual(state.coordination, ["hold", "failure"]);
 });
 
+// Pi starts a prompt in the background and only logs a rejection, such as missing credentials, so the extension is told nothing.
+// A prompt whose run has not started after this wait counts as rejected.
+const promptWindow = 60_000;
+
+test("a handoff prompt that Pi rejects fails the handoff and opens the input gate", async (t) => {
+	t.mock.timers.enable({ apis: ["setTimeout"] });
+	const { state, beforeCompact, compactFailed, input } = loadedSession({ idle: true });
+	await beforeCompact({ reason: "manual", branchEntries: [] });
+	await compactFailed({ reason: "manual", aborted: true });
+	assert.equal(state.messages.length, 1, "the handoff prompt was sent");
+	assert.deepEqual(await input({ source: "interactive", text: "Keep working." }), { action: "handled" });
+	state.notifications.length = 0;
+
+	t.mock.timers.tick(promptWindow - 1);
+	assert.deepEqual(state.coordination, ["hold"], "Pi may still start the run");
+
+	t.mock.timers.tick(1);
+	assert.deepEqual(state.notifications, [
+		"Handoff compaction failed before context replacement: the handoff turn could not be started. The conversation was not compacted.",
+	]);
+	assert.deepEqual(state.coordination, ["hold", "failure"]);
+	assert.deepEqual(await input({ source: "interactive", text: "Keep working." }), { action: "continue" });
+});
+
+test("a handoff prompt that Pi rejects counts as a failed automatic handoff when an automatic trigger started it", async (t) => {
+	t.mock.timers.enable({ apis: ["setTimeout"] });
+	const { state, beforeCompact, compactFailed } = loadedSession({ idle: true });
+	await beforeCompact({ reason: "threshold", branchEntries: [] });
+	await compactFailed({ reason: "threshold", aborted: true });
+
+	t.mock.timers.tick(promptWindow);
+
+	assert.deepEqual(state.notifications, [
+		"Handoff compaction failed before context replacement: the handoff turn could not be started. The conversation was not compacted. Automatic compaction is left to Pi until a handoff succeeds.",
+	]);
+	assert.deepEqual(state.coordination, ["hold", "failure"]);
+	assert.equal(await beforeCompact({ reason: "threshold", branchEntries: [] }), undefined, "Pi compacts instead");
+});
+
+test("a handoff prompt that Pi rejects after a manual compaction does not stop automatic handoffs", async (t) => {
+	t.mock.timers.enable({ apis: ["setTimeout"] });
+	const { state, beforeCompact, compactFailed } = loadedSession({ idle: true });
+	await beforeCompact({ reason: "manual", branchEntries: [] });
+	await compactFailed({ reason: "manual", aborted: true });
+
+	t.mock.timers.tick(promptWindow);
+
+	assert.deepEqual(state.coordination, ["hold", "failure"]);
+	assert.deepEqual(await beforeCompact({ reason: "threshold", branchEntries: [] }), { cancel: true });
+	assert.deepEqual(state.coordination, ["hold", "failure", "hold"]);
+});
+
+test("a handoff prompt whose run starts is not failed by the wait", async (t) => {
+	t.mock.timers.enable({ apis: ["setTimeout"] });
+	const { state, beforeCompact, compactFailed, agentStart } = loadedSession({ idle: true });
+	await beforeCompact({ reason: "manual", branchEntries: [] });
+	await compactFailed({ reason: "manual", aborted: true });
+
+	await agentStart({});
+	t.mock.timers.tick(10 * promptWindow);
+
+	assert.deepEqual(state.coordination, ["hold"]);
+	assert.deepEqual(state.notifications, []);
+});
+
+test("a handoff prompt that cannot be sent fails the handoff at once", async (t) => {
+	t.mock.timers.enable({ apis: ["setTimeout"] });
+	const { state, beforeCompact, compactFailed } = loadedSession({ idle: true });
+	state.sendThrows = true;
+	await beforeCompact({ reason: "manual", branchEntries: [] });
+	await compactFailed({ reason: "manual", aborted: true });
+
+	assert.deepEqual(state.notifications, [
+		"Handoff compaction failed before context replacement: the handoff turn could not be started. The conversation was not compacted.",
+	]);
+	assert.deepEqual(state.coordination, ["hold", "failure"]);
+	t.mock.timers.tick(promptWindow);
+	assert.equal(state.notifications.length, 1, "reported once");
+});
+
+test("a shutdown before the wait ends reports the handoff once", async (t) => {
+	t.mock.timers.enable({ apis: ["setTimeout"] });
+	const { state, beforeCompact, compactFailed, shutdown } = loadedSession({ idle: true });
+	await beforeCompact({ reason: "manual", branchEntries: [] });
+	await compactFailed({ reason: "manual", aborted: true });
+	await shutdown({ reason: "quit" });
+
+	t.mock.timers.tick(promptWindow);
+
+	assert.deepEqual(state.notifications, [
+		"Handoff compaction failed before context replacement: the session was shut down. The conversation was not compacted.",
+	]);
+	assert.deepEqual(state.coordination, ["hold", "failure"]);
+});
+
+test("a continuation prompt that Pi rejects is reported as a stopped continuation", async (t) => {
+	t.mock.timers.enable({ apis: ["setTimeout"] });
+	const session = loadedSession({ idle: true });
+	const { state, beforeCompact, compactFailed, agentStart, input } = session;
+	await beforeCompact({ reason: "threshold", branchEntries: [] });
+	await compactFailed({ reason: "threshold", aborted: true });
+	await agentStart({});
+	await settleHandoff(t, session);
+	state.compactions.at(-1)?.onComplete?.();
+	assert.equal(state.messages.length, 2, "the continuation prompt was sent");
+
+	t.mock.timers.tick(promptWindow - 1);
+	assert.deepEqual(state.coordination, ["hold"], "Pi may still start the run");
+
+	t.mock.timers.tick(1);
+	assert.deepEqual(state.notifications, [continuationStoppedNotice(session, "the continuation prompt could not be started")]);
+	assert.deepEqual(state.coordination, ["hold", "failure"]);
+	assert.deepEqual(await input({ source: "interactive", text: "Keep working." }), { action: "continue" });
+	// The context was replaced, so the handoff itself worked.
+	assert.deepEqual(await beforeCompact({ reason: "threshold", branchEntries: [] }), { cancel: true });
+});
+
+// The rejected prompt started no run, so a run that another prompt starts meanwhile does not stand in for it.
+test("a continuation prompt that Pi rejects while another prompt's run starts is still reported", async (t) => {
+	t.mock.timers.enable({ apis: ["setTimeout"] });
+	const session = loadedSession({ idle: true });
+	const { state, beforeCompact, compactFailed, agentStart, beforeAgentStart } = session;
+	await beforeCompact({ reason: "manual", branchEntries: [] });
+	await compactFailed({ reason: "manual", aborted: true });
+	await agentStart({});
+	await settleHandoff(t, session);
+	state.compactions.at(-1)?.onComplete?.();
+
+	await beforeAgentStart({ prompt: "Another prompt" });
+	await agentStart({});
+	t.mock.timers.tick(promptWindow);
+
+	assert.deepEqual(state.notifications, [continuationStoppedNotice(session, "the continuation prompt could not be started")]);
+	assert.deepEqual(state.coordination, ["hold", "failure"]);
+});
+
+test("a continuation prompt whose run starts is not failed by the wait", async (t) => {
+	t.mock.timers.enable({ apis: ["setTimeout"] });
+	const session = loadedSession({ idle: true });
+	const { state, beforeCompact, compactFailed } = session;
+	await beforeCompact({ reason: "manual", branchEntries: [] });
+	await compactFailed({ reason: "manual", aborted: true });
+	await startContinuation(t, session);
+
+	t.mock.timers.tick(10 * promptWindow);
+
+	assert.deepEqual(state.coordination, ["hold", "release"]);
+	assert.deepEqual(state.notifications, []);
+});
+
 test("a shutdown during the continuation says that compaction succeeded", async (t) => {
 	const session = loadedSession({ idle: true });
 	const { state, beforeCompact, compactFailed, shutdown } = session;
@@ -911,4 +1066,123 @@ test("replacing the session during a manual handoff announces no takeover after 
 		state.notifications.at(-1),
 		"Handoff compaction failed before context replacement: the session was resumed. The conversation was not compacted.",
 	);
+});
+
+// Pi's interactive reload clears the chat and draws it again before the extensions start, so what the outgoing session showed is gone.
+// Pi runs the extension factory again after a reload, so these tests load a second extension for the session that follows.
+const reloadFailure = "Handoff compaction failed before context replacement: the session was reloaded. The conversation was not compacted.";
+
+test("a reload that ends a handoff shows the failure again when the session starts", async () => {
+	const outgoing = loadedSession({ idle: true, sessionId: "reload-handoff" });
+	await outgoing.beforeCompact({ reason: "manual", branchEntries: [] });
+	await outgoing.compactFailed({ reason: "manual", aborted: true });
+	await outgoing.shutdown({ reason: "reload" });
+	assert.deepEqual(outgoing.state.notifications, [reloadFailure]);
+
+	const incoming = loadedSession({ sessionId: "reload-handoff" });
+	await incoming.start({ reason: "reload" });
+
+	assert.deepEqual(incoming.state.notifications, [reloadFailure]);
+});
+
+test("a reload that stops the continuation shows the notice that names the handoff document again", async (t) => {
+	const outgoing = loadedSession({ idle: true, sessionId: "reload-continuation" });
+	await outgoing.beforeCompact({ reason: "threshold", branchEntries: [] });
+	await outgoing.compactFailed({ reason: "threshold", aborted: true });
+	await settleHandoff(t, outgoing);
+	outgoing.state.compactions.at(-1)?.onComplete?.();
+	await outgoing.shutdown({ reason: "reload" });
+	const notice = continuationStoppedNotice(outgoing, "the session was reloaded");
+	assert.deepEqual(outgoing.state.notifications, [notice]);
+
+	const incoming = loadedSession({ sessionId: "reload-continuation" });
+	await incoming.start({ reason: "reload" });
+
+	assert.deepEqual(incoming.state.notifications, [notice]);
+});
+
+test("a reload during the continuation run shows the notice that names the handoff document again", async (t) => {
+	const outgoing = loadedSession({ idle: true, sessionId: "reload-continuation-run" });
+	await outgoing.beforeCompact({ reason: "threshold", branchEntries: [] });
+	await outgoing.compactFailed({ reason: "threshold", aborted: true });
+	await startContinuation(t, outgoing);
+	await outgoing.shutdown({ reason: "reload" });
+	const notice = continuationStoppedNotice(outgoing, "the session was reloaded");
+
+	const incoming = loadedSession({ sessionId: "reload-continuation-run" });
+	await incoming.start({ reason: "reload" });
+
+	assert.deepEqual(incoming.state.notifications, [notice]);
+});
+
+test("a reload shows the failure once, however often the session reloads after it", async () => {
+	const outgoing = loadedSession({ idle: true, sessionId: "reload-twice" });
+	await outgoing.beforeCompact({ reason: "manual", branchEntries: [] });
+	await outgoing.compactFailed({ reason: "manual", aborted: true });
+	await outgoing.shutdown({ reason: "reload" });
+	const first = loadedSession({ sessionId: "reload-twice" });
+	await first.start({ reason: "reload" });
+	assert.deepEqual(first.state.notifications, [reloadFailure]);
+
+	await first.shutdown({ reason: "reload" });
+	const second = loadedSession({ sessionId: "reload-twice" });
+	await second.start({ reason: "reload" });
+
+	assert.deepEqual(second.state.notifications, []);
+});
+
+test("a reload with no handoff in progress shows nothing when the session starts", async () => {
+	const outgoing = loadedSession({ sessionId: "reload-idle" });
+	await outgoing.shutdown({ reason: "reload" });
+
+	const incoming = loadedSession({ sessionId: "reload-idle" });
+	await incoming.start({ reason: "reload" });
+
+	assert.deepEqual(incoming.state.notifications, []);
+});
+
+// The user chose these, and the session that follows is another conversation or ends the process.
+for (const reason of ["quit", "new", "resume", "fork"] as const) {
+	test(`ending a handoff with a ${reason} shows nothing in the session that follows`, async () => {
+		const outgoing = loadedSession({ idle: true, sessionId: `reload-${reason}` });
+		await outgoing.beforeCompact({ reason: "manual", branchEntries: [] });
+		await outgoing.compactFailed({ reason: "manual", aborted: true });
+		await outgoing.shutdown({ reason });
+		assert.equal(outgoing.state.notifications.length, 1);
+
+		const incoming = loadedSession({ sessionId: `reload-${reason}` });
+		await incoming.start({ reason: "reload" });
+
+		assert.deepEqual(incoming.state.notifications, []);
+	});
+}
+
+test("the failure a reload left is shown to the session that reload starts and to no other", async () => {
+	const outgoing = loadedSession({ idle: true, sessionId: "reload-owner" });
+	await outgoing.beforeCompact({ reason: "manual", branchEntries: [] });
+	await outgoing.compactFailed({ reason: "manual", aborted: true });
+	await outgoing.shutdown({ reason: "reload" });
+
+	const otherSession = loadedSession({ sessionId: "reload-other" });
+	await otherSession.start({ reason: "reload" });
+	const ownSession = loadedSession({ sessionId: "reload-owner" });
+	await ownSession.start({ reason: "reload" });
+
+	assert.deepEqual(otherSession.state.notifications, []);
+	assert.deepEqual(ownSession.state.notifications, [], "the first session to start took the notice");
+});
+
+test("a session that starts for another reason does not show the failure a reload left", async () => {
+	const outgoing = loadedSession({ idle: true, sessionId: "reload-reason" });
+	await outgoing.beforeCompact({ reason: "manual", branchEntries: [] });
+	await outgoing.compactFailed({ reason: "manual", aborted: true });
+	await outgoing.shutdown({ reason: "reload" });
+
+	const resumed = loadedSession({ sessionId: "reload-reason" });
+	await resumed.start({ reason: "resume" });
+	const reloaded = loadedSession({ sessionId: "reload-reason" });
+	await reloaded.start({ reason: "reload" });
+
+	assert.deepEqual(resumed.state.notifications, []);
+	assert.deepEqual(reloaded.state.notifications, [], "the notice does not wait for a later reload");
 });

@@ -4,6 +4,8 @@ Opt-in visual-profile extension shell for Pi. Its single package entry is
 `packages/pi-visual-profile/index.ts`: profile commands, typed configuration,
 tool-card framing, native chat profile overrides, and bundled themes.
 
+Supported Pi: `>=0.81.0 <1.10.0`. The tests and the typecheck pass on Pi 1.9.1.
+
 The footer and the queue belong to `pi-powerline-footer`, which owns both surfaces under ADR-0005. This package never renders a footer and never stores queue state.
 
 Start with the [documentation index](docs/INDEX.md) for installation, configuration, authoring, coexistence, troubleshooting, release checks, and provenance.

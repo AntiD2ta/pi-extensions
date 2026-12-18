@@ -11,3 +11,7 @@ The copied source is MIT-licensed. Preserve [LICENSE](LICENSE), [NOTICE](NOTICE)
 3. Restore this package's peer range, local provenance records, and monorepo installation guidance.
 4. Run upstream tests and Pi 0.85.x compatibility tests against a clean local Pi build.
 5. Run the combined visual trial with `pi-visual-profile` before changing the compatibility claim.
+
+## Visual trial record
+
+Pi 1.9.1: Miguel signed off the card visual trials, run with `pi-tool-display` and `pi-visual-profile` loaded. They count as the combined visual trial of step 5 for the `>=0.85.0 <1.10.0` compatibility claim. Recorded 2026-12-14 (PI-93).
