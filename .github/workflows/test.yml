@@ -5,6 +5,10 @@ on:
     branches: [main]
   pull_request:
 
+env:
+  # Runs Powerline's real-SDK compaction test against the installed devDependency; unset, it is skipped.
+  PI_COMPACTION_SDK: ${{ github.workspace }}/node_modules/@earendil-works/pi-coding-agent/dist/index.js
+
 jobs:
   test:
     name: test (${{ matrix.os }})
@@ -22,7 +26,8 @@ jobs:
       - run: npm ci --ignore-scripts
       - run: npm run prepare:mcp-tests
       - run: npm run typecheck
-      - run: npm test
+      # The suites under the isolation guard: one run checks both the tests and that they stay out of the real home.
+      - run: npm run test:guard
 
   pi-tool-display:
     name: pi-tool-display

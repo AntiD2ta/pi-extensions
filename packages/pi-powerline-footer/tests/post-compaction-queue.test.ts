@@ -251,7 +251,7 @@ test("reload -> editor /compact -> captured prompt starts after delayed manual c
   let editor;
   let emitHandoffEvent: ((kind: "hold" | "release") => void) | undefined;
   let sessionId = "";
-  const settingsManager = sdk.SettingsManager.create(root, root);
+  const settingsManager = sdk.SettingsManager.create(root, root, { projectTrusted: false });
   const loader = new sdk.DefaultResourceLoader({
     cwd: root, agentDir: root, settingsManager,
     noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true,

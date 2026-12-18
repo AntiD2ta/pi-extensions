@@ -61,35 +61,49 @@ When asked to "Pick PI-X":
   lifecycle scripts unless the user asks for them.
 - `npm run typecheck` covers the root and every workspace.
 - `npm test` runs the root tests and every workspace. Run it before you commit code.
+- `npm run test:guard` runs the same `npm test` under the isolation guard (see Tests). CI's `test` job
+  runs it in place of `npm test`. Like `npm test`, it needs `npm run prepare:mcp-tests` after a clean
+  install.
 - One workspace test file, from the package root:
   `node --experimental-strip-types --import ./tests/setup.ts --test tests/<name>.test.ts`
 - To try an extension in Pi, install the checkout with `pi install /absolute/path/to/pi-extensions`.
 
 ## Tests
 
-- Tests must never read the real `~/.pi/agent`, `$HOME`, or an `.agents/skills` above the temp dir.
-  Pi's resource loader reads `$HOME/.agents/skills`, and for a trusted project every ancestor
-  `.agents/skills`, whatever `noSkills` says. `PI_CODING_AGENT_DIR` outranks `HOME` for the agent dir.
-  A test that builds a resource loader or settings manager sets `HOME` to a temp directory, clears
-  `PI_CODING_AGENT_DIR` or points it at one, and passes `{ projectTrusted: false }`. Theme, icon, and
-  settings lookups all go through `HOME`, so a real agent dir outranks the preset colors and icons a
-  test passes in, and the test then fails on that machine only.
+- Tests must never read the real `~/.pi/agent`, `$HOME`, or an `.agents/skills` or `AGENTS.md` above
+  the temp dir. Pi's resource loader reads `$HOME/.agents/skills`, and for a trusted project every
+  ancestor `.agents/skills`, whatever `noSkills` says. It reads the `AGENTS.md` or `CLAUDE.md` of every
+  ancestor directory whatever the trust, unless it gets `noContextFiles: true`. `PI_CODING_AGENT_DIR`
+  outranks `HOME` for the agent dir. A test that builds a resource loader or settings manager sets
+  `HOME` to a temp directory, clears `PI_CODING_AGENT_DIR` or points it at one, passes
+  `{ projectTrusted: false }` to the settings manager and `noContextFiles: true` to the loader. Theme,
+  icon, and settings lookups all go through `HOME`, so a real agent dir outranks the preset colors and
+  icons a test passes in, and the test then fails on that machine only.
 - Preloads live in each package, not in one shared file. A package whose suite reads the agent dir
   before a test body runs, or after it ends, keeps a `tests/setup.ts` that points `HOME` at an empty
   temp directory and clears `PI_CODING_AGENT_DIR`, and its `test` script loads it with `--import`. Keep
   both. Importing Powerline reads at load time, and a session's credential checks finish after the test
   that started them, so a per-test `HOME` covers neither. pi-agent-status, pi-handoff-compaction,
-  pi-herdr-subagents and pi-powerline-footer have one. A shared preload would need an option for each
-  variable only one package clears (`HERDR_*`, `T3CODE_*`) and would tie Powerline's release line to
-  this repo's layout.
+  pi-herdr-subagents and pi-powerline-footer have one. pi-mcp-adapter's is `__tests__/setup.ts`, listed
+  in `setupFiles` in its `vitest.config.ts`, which runs it before each test file. It also clears
+  `MCP_OAUTH_DIR`, because saving an OAuth credential deletes the matching legacy token file there. A
+  shared preload would need an option for each variable only one package clears (`HERDR_*`,
+  `T3CODE_*`, `MCP_OAUTH_DIR`) and would tie Powerline's release line to this repo's layout.
 - Tests that need their own `HOME` set and restore it themselves. Do not swap that per-test isolation
   for one shared `PI_CODING_AGENT_DIR`. Extension state written to the agent dir survives into the next
   test in the file.
 - `test/isolation-guard/guard.ts` checks all of it. It runs a suite command against a seeded outer
-  `HOME`, `PI_CODING_AGENT_DIR` and ancestor `.agents/skills`, records every fs access to them from
-  before the first test file loads, and fails on any hit, naming the test file and the call. Run it
-  after you add a test that builds a loader or edit a setup file:
+  `HOME`, `PI_CODING_AGENT_DIR`, `MCP_OAUTH_DIR`, and ancestor `.agents/skills` and `AGENTS.md`,
+  records every fs access to them from before the first test file loads, and fails on any hit, naming
+  the test file and the call. It also watches every `.mcp.json` and `.pi/mcp.json` inside the checkout.
+  pi-mcp-adapter merges the cwd's copies when it loads and starts the eager servers they declare,
+  whatever the project trust, so a test that loads the adapter, or runs a child that does, runs from an
+  empty fixture directory: `process.chdir` in the test, `cwd` for the child. Run the guard after you add
+  a test that builds a loader or edit a setup file:
   `node --experimental-strip-types test/isolation-guard/guard.ts npm test --workspace pi-agent-status`.
+  `npm run test:guard` does the same for the whole `npm test`. The guard supports macOS and Linux. It
+  sets `HOME` and `TMPDIR`, which Windows' `os.homedir()` and `os.tmpdir()` ignore, and CI runs it on
+  Ubuntu only.
 - Reach Pi internals through `packages/pi-powerline-footer/tests/pi-modules.ts`. Never symlink into
   `node_modules`, and never hardcode an install path. `pi-coding-agent` hides its dist layout behind
   `exports`, and its shrinkwrap can nest a second copy of `pi-tui`.

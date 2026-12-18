@@ -70,10 +70,14 @@ test("configuration accepts and persists the selected diff layout", (t) => {
 test("diff command persists the selected local layout", async (t) => {
 	const directory = mkdtempSync(join(tmpdir(), "pi-visual-profile-test-"));
 	const previousHome = process.env.HOME;
+	const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
 	process.env.HOME = directory;
+	delete process.env.PI_CODING_AGENT_DIR;
 	t.after(() => {
 		if (previousHome === undefined) delete process.env.HOME;
 		else process.env.HOME = previousHome;
+		if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+		else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
 		rmSync(directory, { recursive: true, force: true });
 	});
 	let command: { handler(args: string, ctx: unknown): Promise<void> } | undefined;

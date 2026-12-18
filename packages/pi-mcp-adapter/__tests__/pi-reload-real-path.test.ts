@@ -12,7 +12,12 @@ import {
 const roots: string[] = [];
 const originalAgentDir = process.env.PI_CODING_AGENT_DIR;
 const originalHome = process.env.HOME;
+const originalCwd = process.cwd();
+// Absolute before the harness leaves the package directory.
+const adapterPath = resolve("index.ts");
+const delayedServerPath = resolve("__tests__/fixtures/delayed-mcp-server.mjs");
 afterEach(async () => {
+  process.chdir(originalCwd);
   await Promise.all(roots.splice(0).map(root => rm(root, { recursive: true, force: true })));
   if (originalAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
   else process.env.PI_CODING_AGENT_DIR = originalAgentDir;
@@ -71,6 +76,9 @@ async function createReloadHarness() {
     mkdir(agentDir, { recursive: true }),
     mkdir(cwd, { recursive: true }),
   ]);
+  // The adapter merges the cwd's .mcp.json and .pi/mcp.json and starts the eager servers they declare
+  // before the session binds, whatever Pi's project trust says. Run from the empty project, not the package.
+  process.chdir(cwd);
   const pidDir = join(root, "pids");
   await mkdir(pidDir, { recursive: true });
   const configPath = join(agentDir, "mcp.json");
@@ -78,7 +86,7 @@ async function createReloadHarness() {
     mcpServers: {
       delayed: {
         command: process.execPath,
-        args: [resolve("__tests__/fixtures/delayed-mcp-server.mjs")],
+        args: [delayedServerPath],
         env: { MCP_RELOAD_PID_DIR: pidDir },
         debug: true,
         lifecycle: "eager",
@@ -93,7 +101,8 @@ async function createReloadHarness() {
     cwd,
     agentDir,
     settingsManager,
-    additionalExtensionPaths: [resolve("index.ts")],
+    additionalExtensionPaths: [adapterPath],
+    noContextFiles: true,
   });
   await loader.reload();
   const errors: Array<{ error: string; stack?: string }> = [];

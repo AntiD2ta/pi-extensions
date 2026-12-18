@@ -19,14 +19,19 @@ const powerlineManifest = JSON.parse(
 );
 
 // The loader and the extensions it loads read $HOME and PI_CODING_AGENT_DIR, so the file runs with
-// HOME in an empty directory and no agent dir.
+// HOME in an empty directory and no agent dir. pi-mcp-adapter reads .mcp.json and .pi/mcp.json from
+// the cwd when it loads, and starts the eager servers they declare, so the file runs from that
+// directory too.
 const home = mkdtempSync(join(tmpdir(), "pi-extensions-home-"));
 const originalEnv = { HOME: process.env.HOME, PI_CODING_AGENT_DIR: process.env.PI_CODING_AGENT_DIR };
+const originalCwd = process.cwd();
 before(() => {
 	process.env.HOME = home;
 	delete process.env.PI_CODING_AGENT_DIR;
+	process.chdir(home);
 });
 after(() => {
+	process.chdir(originalCwd);
 	for (const [name, value] of Object.entries(originalEnv)) {
 		if (value === undefined) delete process.env[name];
 		else process.env[name] = value;
@@ -53,11 +58,13 @@ function createPackageFixture() {
 }
 
 // An untrusted project keeps the loader out of the .agents/skills directories above the temp dir.
+// Context files are read from every ancestor directory whatever the trust, so discovery is off.
 function createResourceLoader(packageDir: string, agentDir: string) {
 	return new DefaultResourceLoader({
 		cwd: packageDir,
 		agentDir,
 		settingsManager: SettingsManager.create(packageDir, agentDir, { projectTrusted: false }),
+		noContextFiles: true,
 	});
 }
 

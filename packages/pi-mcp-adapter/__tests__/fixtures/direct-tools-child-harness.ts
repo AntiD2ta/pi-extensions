@@ -24,6 +24,7 @@ const loader = new DefaultResourceLoader({
   agentDir,
   settingsManager,
   additionalExtensionPaths: [adapterPath, probePath],
+  noContextFiles: true,
 });
 await loader.reload();
 const { session } = await createAgentSession({

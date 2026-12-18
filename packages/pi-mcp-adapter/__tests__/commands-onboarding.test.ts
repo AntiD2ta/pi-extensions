@@ -28,6 +28,9 @@ describe("commands onboarding", () => {
 
   beforeEach(() => {
     vi.resetModules();
+    // A test that needs a project makes its own. The others must not run from the package directory,
+    // where a real checkout may hold a .mcp.json or .pi/mcp.json.
+    process.chdir(mkdtempSync(join(tmpdir(), "pi-mcp-commands-cwd-")));
     mocks.createMcpPanel.mockReset().mockImplementation((_config, _cache, _prov, _callbacks, _tui, done) => {
       done({ cancelled: true, changes: new Map() });
       return { dispose() {} };

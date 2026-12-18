@@ -9,10 +9,11 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 //   node --experimental-strip-types test/isolation-guard/guard.ts <command> [args...]
 //
 // The outer world stands in for the developer's machine: a HOME with a ~/.pi/agent and a
-// ~/.agents/skills, a PI_CODING_AGENT_DIR, and an .agents/skills above the temp dir that
-// tests build their directories in. recorder.mjs is preloaded into every Node process the command
-// starts, ahead of any package preload and test file, and logs each fs call that touches the
-// seeded locations. A suite that isolates itself never touches them.
+// ~/.agents/skills, a PI_CODING_AGENT_DIR, an MCP_OAUTH_DIR, and an .agents/skills and an AGENTS.md
+// above the temp dir that tests build their directories in. It also watches the project MCP config
+// files in the checkout. recorder.mjs is preloaded into every Node process the command starts,
+// ahead of any package preload and test file, and logs each fs call that touches those locations.
+// A suite that isolates itself never touches them.
 //
 // It sees only Node processes that inherit NODE_OPTIONS, and it ignores calls made by code outside
 // the checkout, such as npm reading ~/.npmrc. It does not run on Windows.
@@ -36,6 +37,7 @@ const outer = realpathSync(mkdtempSync(join(tmpdir(), "pi-guard-")));
 const home = join(outer, "home");
 const agentDir = join(outer, "agent");
 const ancestor = join(outer, ".agents");
+const oauthDir = join(outer, "mcp-oauth");
 const temp = join(outer, "tmp");
 const log = join(outer, "hits.log");
 
@@ -52,13 +54,25 @@ seed(join(home, ".pi", "agent"), { "settings.json": "{}\n" });
 seed(join(home, ".agents", "skills"), { "outer-home/SKILL.md": skill("outer-home") });
 seed(agentDir, { "settings.json": "{}\n" });
 seed(join(ancestor, "skills"), { "outer-ancestor/SKILL.md": skill("outer-ancestor") });
+seed(outer, { "AGENTS.md": "Seeded by the isolation guard.\n" });
 seed(temp);
 writeFileSync(log, "");
 
-const roots = [
+// A root is a path, or a path with suffixes: only paths below it that end in one of them count.
+interface Root {
+	name: string;
+	path: string;
+	suffixes?: string[];
+	where?: string;
+}
+const roots: Root[] = [
 	{ name: "outer HOME", path: home },
 	{ name: "PI_CODING_AGENT_DIR", path: agentDir },
 	{ name: "ancestor .agents/skills", path: ancestor },
+	{ name: "ancestor AGENTS.md", path: join(outer, "AGENTS.md") },
+	{ name: "MCP_OAUTH_DIR", path: oauthDir },
+	// The adapter merges <cwd>/.mcp.json and <cwd>/.pi/mcp.json and starts the eager servers they declare.
+	{ name: "checkout project MCP config", path: checkout, suffixes: ["/.mcp.json", "/.pi/mcp.json"], where: ".mcp.json and .pi/mcp.json anywhere in the checkout" },
 ];
 const checkouts = [checkout, pathToFileURL(checkout).href];
 let status = 1;
@@ -69,16 +83,18 @@ try {
 			...process.env,
 			HOME: home,
 			PI_CODING_AGENT_DIR: agentDir,
+			MCP_OAUTH_DIR: oauthDir,
 			TMPDIR: temp,
 			NODE_OPTIONS: [process.env.NODE_OPTIONS, `--import=${pathToFileURL(join(here, "recorder.mjs")).href}`].filter(Boolean).join(" "),
-			PI_ISOLATION_GUARD: JSON.stringify({ log, checkout: checkouts, roots }),
+			PI_ISOLATION_GUARD: JSON.stringify({ log, checkout: checkouts, roots, outer }),
 		},
 	});
 	if (result.error) console.error(`isolation guard: cannot run ${command}: ${result.error.message}`);
 	status = result.status ?? 1;
 	const hits = readFileSync(log, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line) as Hit);
 	if (hits.length === 0) {
-		console.error("isolation guard: the suite stayed out of the outer HOME, PI_CODING_AGENT_DIR and ancestor .agents/skills");
+		const names = roots.map((root) => root.name);
+		console.error(`isolation guard: the suite stayed out of the ${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}`);
 	} else {
 		report(hits);
 		if (status === 0) status = 1;
@@ -94,7 +110,7 @@ function report(hits: Hit[]) {
 	for (const root of roots) {
 		const rootHits = hits.filter((hit) => hit.root === root.name);
 		if (rootHits.length === 0) continue;
-		lines.push(`${root.name} (${shorten(root.path)}): ${rootHits.length}`);
+		lines.push(`${root.name} (${root.where ?? shorten(root.path)}): ${rootHits.length}`);
 		// Group by the file of the suite's own code that made the call, so each leak shows once with an example.
 		const callers = new Map<string, Hit[]>();
 		for (const hit of rootHits) {
@@ -107,6 +123,6 @@ function report(hits: Hit[]) {
 			if (example.frames.length > 1) lines.push(`    via ${shorten(example.frames[0])}`);
 		}
 	}
-	lines.push("Point HOME at a temp directory, clear or replace PI_CODING_AGENT_DIR, and pass { projectTrusted: false } to the settings manager, before anything builds a resource loader or imports an extension that reads them.");
+	lines.push("Point HOME at a temp directory, clear or replace PI_CODING_AGENT_DIR, pass { projectTrusted: false } to the settings manager and { noContextFiles: true } to the loader, before anything builds a resource loader or imports an extension that reads them.");
 	console.error(lines.join("\n"));
 }

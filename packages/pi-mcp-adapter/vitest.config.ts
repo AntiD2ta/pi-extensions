@@ -12,6 +12,7 @@ export default defineConfig({
       PI_MCP_ADAPTER_DISABLE_AUTH_CACHE: "1",
     },
     include: ["__tests__/**/*.test.ts"],
+    setupFiles: ["./__tests__/setup.ts"],
     coverage: {
       provider: "v8",
       include: ["*.ts"],
