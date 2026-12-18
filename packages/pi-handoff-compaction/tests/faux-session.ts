@@ -149,6 +149,7 @@ export async function fauxSession(t: TestContext, options: {
 	const script = scriptedResponses(t, options.agentReplies, () => compacting);
 	const faux = fauxProvider({ provider: "pi-handoff-faux", models: [{ id: "test-model", contextWindow: 10_000 }] });
 	faux.setResponses(script.responses);
+	const credentials = faux.provider.auth;
 	const settingsManager = SettingsManager.inMemory({
 		compaction: options.reserveTokens === undefined
 			? { enabled: false, keepRecentTokens: 1 }
@@ -227,6 +228,11 @@ export async function fauxSession(t: TestContext, options: {
 		manager,
 		session,
 		notifications,
+		// Pi rejects a prompt for a model without credentials, and only logs the rejection. It checks the credentials its last refresh saw, so refresh them.
+		setCredentials: async (available: boolean) => {
+			faux.provider.auth = available ? credentials : {};
+			await modelRuntime.refresh({ allowNetwork: false });
+		},
 		reasons,
 		turnEndTokens,
 		coordination,
@@ -239,6 +245,14 @@ export async function fauxSession(t: TestContext, options: {
 		requests: script.requests,
 		unusedReplies: script.unusedReplies,
 	};
+}
+
+// Pi logs a prompt it rejected in the background, and the log is the only sign of it. Waiting on event loop turns and the real clock cannot be skipped by a fake one.
+export async function untilPiLogsRejection(notifications: string[]) {
+	const start = Date.now();
+	while (notifications.length === 0 && Date.now() - start < 2_000) await new Promise((resolve) => setImmediate(resolve));
+	assert.equal(notifications.length, 1, "Pi logged the rejection");
+	assert.match(notifications[0] ?? "", /"event":"send_user_message".*No API key found/);
 }
 
 export function compactionEntries(manager: SessionManager) {

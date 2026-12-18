@@ -5,12 +5,19 @@ import { join } from "node:path";
 import test from "node:test";
 import {
 	createBashTool,
+	createBashToolDefinition,
 	createEditTool,
+	createEditToolDefinition,
 	createFindTool,
+	createFindToolDefinition,
 	createGrepTool,
+	createGrepToolDefinition,
 	createLsTool,
+	createLsToolDefinition,
 	createReadTool,
+	createReadToolDefinition,
 	createWriteTool,
+	createWriteToolDefinition,
 	type ExtensionAPI,
 } from "@earendil-works/pi-coding-agent";
 import { registerToolDisplayOverrides } from "../src/tool-overrides.ts";
@@ -102,27 +109,28 @@ test("registerToolDisplayOverrides copies built-in prompt metadata onto overridd
 
 	const byName = new Map(registeredTools.map((tool) => [tool.name, tool]));
 	const cwd = process.cwd();
-	const builtInTools = {
-		read: createReadTool(cwd),
-		grep: createGrepTool(cwd),
-		find: createFindTool(cwd),
-		ls: createLsTool(cwd),
-		bash: createBashTool(cwd),
-		edit: createEditTool(cwd),
-		write: createWriteTool(cwd),
+	const builtInDefinitions = {
+		read: createReadToolDefinition(cwd),
+		grep: createGrepToolDefinition(cwd),
+		find: createFindToolDefinition(cwd),
+		ls: createLsToolDefinition(cwd),
+		bash: createBashToolDefinition(cwd),
+		edit: createEditToolDefinition(cwd),
+		write: createWriteToolDefinition(cwd),
 	};
 
-	for (const [name, builtInTool] of Object.entries(builtInTools)) {
+	for (const [name, definition] of Object.entries(builtInDefinitions)) {
 		const registeredTool = byName.get(name);
-		const builtInMetadata = builtInTool as unknown as RegisteredToolLike;
 		assert.ok(registeredTool, `expected '${name}' to be registered`);
-		assert.equal(registeredTool.promptSnippet, builtInMetadata.promptSnippet);
-	}
-
-	for (const [name, builtInTool] of Object.entries(builtInTools)) {
+		assert.ok(definition.promptSnippet, `expected Pi's '${name}' definition to have a prompt snippet`);
+		assert.equal(
+			registeredTool.promptSnippet,
+			definition.promptSnippet,
+			`expected '${name}' to preserve the built-in prompt snippet`,
+		);
 		assert.deepEqual(
-			byName.get(name)?.promptGuidelines,
-			(builtInTool as unknown as RegisteredToolLike).promptGuidelines,
+			registeredTool.promptGuidelines,
+			definition.promptGuidelines,
 			`expected '${name}' to preserve built-in prompt guidelines`,
 		);
 	}
