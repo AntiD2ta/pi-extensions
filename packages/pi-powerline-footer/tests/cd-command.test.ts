@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { fauxAssistantMessage } from "@earendil-works/pi-ai";
 import {
   SessionManager,
+  SettingsManager,
   createAgentSessionFromServices,
   createAgentSessionRuntime,
   createAgentSessionServices,
@@ -178,6 +179,8 @@ async function cdThroughPi(t: TestContext, options: { sessionDir: "absolute" | "
     const services = await createAgentSessionServices({
       cwd,
       agentDir,
+      // Untrusted, so Pi does not read the .agents/skills folders above the temp dir.
+      settingsManager: SettingsManager.create(cwd, agentDir, { projectTrusted: false }),
       resourceLoaderOptions: {
         extensionFactories: [(pi) => registerCdCommand(pi, () => cwd)],
         noExtensions: true,
