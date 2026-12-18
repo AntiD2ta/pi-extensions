@@ -149,13 +149,19 @@ export interface SeparatorDef {
   };
 }
 
+export interface GitIssue {
+  label: string;
+  url: string;
+}
+
 // Git status data
 export interface GitStatus {
   branch: string | null;
   staged: number;
   unstaged: number;
   untracked: number;
-  pullRequest?: { number: number; url: string } | null;
+  pullRequest?: { number: number; url: string; issue?: GitIssue } | null;
+  issue?: GitIssue | null;
 }
 
 // Usage statistics

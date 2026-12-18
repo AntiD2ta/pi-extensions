@@ -170,10 +170,17 @@ const gitSegment: StatusLineSegment = {
       // Color just the branch name (icon + branch text)
       const branchIcon = resolveBranchIcon(icons, opts.hostIcon === true, ctx.cwd);
       content = color(ctx, branchColor, withIcon(branchIcon, branch));
-      if (opts.showPullRequest !== false && ctx.git.pullRequest) {
-        const { number, url } = ctx.git.pullRequest;
-        const label = color(ctx, branchColor, `PR #${number}`);
+      const appendLink = (text: string, url: string) => {
+        const label = color(ctx, branchColor, text);
         content += ` ${getCapabilities().hyperlinks ? hyperlink(`\x1b[4m${label}\x1b[24m`, url) : label}`;
+      };
+      const pr = opts.showPullRequest !== false ? ctx.git.pullRequest : null;
+      if (pr) appendLink(`PR #${pr.number}`, pr.url);
+      if (ctx.git.issue) {
+        const { label, url } = ctx.git.issue;
+        const [repo, number] = label.split("#");
+        const sameRepo = number && pr?.url.toLowerCase().startsWith(`https://github.com/${repo?.toLowerCase()}/pull/`);
+        appendLink(sameRepo ? `Issue #${number}` : label, url);
       }
     }
 
