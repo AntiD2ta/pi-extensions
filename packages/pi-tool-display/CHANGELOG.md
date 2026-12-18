@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - Show added and removed line counts on the header of an overwrite, e.g. `↳ overwritten +2 -1`. Local change; pi-visual-profile's compact cards read it.
+- Raise the upper bound of the `@earendil-works/pi-coding-agent` and `@earendil-works/pi-tui` peer ranges from `<1.8.0` to `<1.10.0`, and the Pi devDependency pins from 1.7.0 to 1.9.1. The tests and typecheck pass on Pi 1.9.1. Local change.
 
 ### Fixed
 

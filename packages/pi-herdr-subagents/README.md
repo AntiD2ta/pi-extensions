@@ -2,7 +2,7 @@
 
 Pi child agents that the human can see, steer, and stop, for hosts where Pi has no native delegation: the Herdr TUI and the Herdr App. The parent never blocks on a child. Each result arrives as a message when the child finishes. One profile file defines the tool sets for these children and for T3 provider instances, which `t3-sync.ts` writes.
 
-Supported Pi: `>=1.0.0 <1.8.0`, tested on 1.0.0 and 1.7.0. Older Pi lacks the `isError` result flag and the `builtin:codemode` extension that this package uses.
+Supported Pi: `>=1.5.0 <1.10.0`. The tests and the typecheck pass on Pi 1.9.1. Pi before 1.5 does not pass the key hints that the result card takes from its renderer options.
 
 ## Hosts
 
@@ -118,7 +118,7 @@ The header is the one of a compact tool row: a bullet, `subagent` in bold in the
 - The cost is what the child's whole session has cost so far, not the round's, shown in dollars to three decimals as Pi's footer shows it. It is counted as the footer counts a session, over the replies, the tool results that carry usage, the standalone usage entries, the compactions and the branch summaries. A child that is steered shows a cost that grows, so the costs of successive reports do not add up. A session file that holds no cost leaves it out of the line, which is not the same as `$0.000`. The line shows no token counts, and the report keeps none.
 - The model is the one that wrote the child's last reply, as `provider/id`, or the one the child was asked for when its session names none.
 
-The numbers are read from the session file in the pass that judges it, and kept with the report as `metrics` in `details.results[i]`, so a report that is sent again after a reload, or was held while the parent was busy, says what it said when it was made and not what the session holds now. They hold no reply text. A message from before the metrics were kept has none, and its line shows the status and the name alone. What the model reads, the `content` of the message, is the same as without the card, which never changes the message. The card is drawn with `@earendil-works/pi-tui`, a peer dependency of the package, and with the Markdown theme that `@earendil-works/pi-coding-agent` exports as `getMarkdownTheme`, the one Pi draws a custom message with. When the details of the message are not this extension's, the renderer draws nothing and Pi shows its own box. Pi before 1.5 passes no way to format a key hint, so the card names the default key.
+The numbers are read from the session file in the pass that judges it, and kept with the report as `metrics` in `details.results[i]`, so a report that is sent again after a reload, or was held while the parent was busy, says what it said when it was made and not what the session holds now. They hold no reply text. A message from before the metrics were kept has none, and its line shows the status and the name alone. What the model reads, the `content` of the message, is the same as without the card, which never changes the message. The card is drawn with `@earendil-works/pi-tui`, a peer dependency of the package, and with the Markdown theme that `@earendil-works/pi-coding-agent` exports as `getMarkdownTheme`, the one Pi draws a custom message with. When the details of the message are not this extension's, the renderer draws nothing and Pi shows its own box. The expand hint is the one Pi formats for the person's key binding.
 
 ### Stops without a result
 

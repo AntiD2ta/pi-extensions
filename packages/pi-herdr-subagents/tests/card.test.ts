@@ -455,11 +455,10 @@ test("durations are shown in the units a person reads, and the cost as Pi's foot
 	assert.deepEqual(shown(7_380_000, 3), ["2h 3m", "$3.000"]);
 });
 
-test("Pi before 1.5 passes no key hint, so the default key is shown, and a hint it does pass is the one used", async (t) => {
+test("the hint is the one Pi passes for the person's expand key", async (t) => {
 	const h = harness(t, "app");
 	await answered(h);
 
-	assert.equal(draw(h, h.sent[0].message, { keyHint: undefined })?.at(-1), `${UNDER}(ctrl+o to expand)`);
 	assert.equal(draw(h, h.sent[0].message, { keyHint: () => "ctrl+x to open" })?.at(-1), `${UNDER}(ctrl+x to open)`);
 });
 

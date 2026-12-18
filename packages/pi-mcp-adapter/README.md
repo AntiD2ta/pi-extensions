@@ -20,6 +20,8 @@ pi install npm:pi-mcp-adapter
 
 Restart Pi after installation.
 
+Supported Pi: `>=0.84.1 <1.10.0`, set by the optional `@earendil-works/pi-ai` and `@earendil-works/pi-tui` peers. The tests and the typecheck pass on Pi 1.9.1.
+
 > **DeepSeek Harness (third-party bridge):** Run the unmodified adapter in DSH via [pi2dsh](https://github.com/weijiafu14/pi2dsh); see the [verified dsh-TUI and Web MCP guide](https://github.com/weijiafu14/pi2dsh/tree/main/examples/tui-mcp).
 
 ## What happens on first run

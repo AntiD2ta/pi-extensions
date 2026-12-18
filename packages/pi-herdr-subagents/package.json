@@ -13,9 +13,9 @@
     "test": "node --experimental-strip-types --import ./tests/setup.ts --test tests/**/*.test.ts"
   },
   "peerDependencies": {
-    "@earendil-works/pi-ai": ">=1.0.0 <1.8.0",
-    "@earendil-works/pi-coding-agent": ">=1.0.0 <1.8.0",
-    "@earendil-works/pi-tui": ">=1.0.0 <1.8.0",
+    "@earendil-works/pi-ai": ">=1.5.0 <1.10.0",
+    "@earendil-works/pi-coding-agent": ">=1.5.0 <1.10.0",
+    "@earendil-works/pi-tui": ">=1.5.0 <1.10.0",
     "typebox": "*"
   },
   "pi": {

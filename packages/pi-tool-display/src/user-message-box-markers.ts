@@ -26,7 +26,7 @@ function piForwardsMarkersInRegularMode(): boolean {
   }
 
   let written = "";
-  // These are the members the screen uses in every release from Pi 0.85 through 1.7.
+  // These are the members the screen uses in every release from Pi 0.85 through 1.9.
   const terminal = {
     columns: 20,
     rows: 4,
