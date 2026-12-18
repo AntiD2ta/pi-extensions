@@ -48,7 +48,8 @@ When asked to "Pick PI-X":
   source copy of [`nicobailon/pi-powerline-footer`](https://github.com/nicobailon/pi-powerline-footer),
   without its Git history. Its `UPSTREAM.md`, `NOTICE`, and `LICENSE` record provenance, local
   divergence, sync steps, and licensing.
-- `test/` holds the root tests for package discovery and extension filtering.
+- `test/` holds the root tests for package discovery and extension filtering, and the isolation guard in
+  `test/isolation-guard/` with its self-test.
 - The extension API docs ship inside the dependency, under
   `node_modules/@earendil-works/pi-coding-agent/docs`. Start with `extensions.md`, `tui.md`,
   `settings.md`, `keybindings.md`, and the sibling `examples/extensions`. Read them instead of guessing
@@ -66,13 +67,29 @@ When asked to "Pick PI-X":
 
 ## Tests
 
-- Tests must never read the real `~/.pi/agent`. `packages/pi-powerline-footer/tests/setup.ts` points
-  `HOME` at an empty temp directory, and the package's `test` script loads it with `--import`. Keep
-  both. Theme, icon, and settings lookups all go through `HOME`, so a real agent dir outranks the
-  preset colors and icons a test passes in, and the test then fails on that machine only.
+- Tests must never read the real `~/.pi/agent`, `$HOME`, or an `.agents/skills` above the temp dir.
+  Pi's resource loader reads `$HOME/.agents/skills`, and for a trusted project every ancestor
+  `.agents/skills`, whatever `noSkills` says. `PI_CODING_AGENT_DIR` outranks `HOME` for the agent dir.
+  A test that builds a resource loader or settings manager sets `HOME` to a temp directory, clears
+  `PI_CODING_AGENT_DIR` or points it at one, and passes `{ projectTrusted: false }`. Theme, icon, and
+  settings lookups all go through `HOME`, so a real agent dir outranks the preset colors and icons a
+  test passes in, and the test then fails on that machine only.
+- Preloads live in each package, not in one shared file. A package whose suite reads the agent dir
+  before a test body runs, or after it ends, keeps a `tests/setup.ts` that points `HOME` at an empty
+  temp directory and clears `PI_CODING_AGENT_DIR`, and its `test` script loads it with `--import`. Keep
+  both. Importing Powerline reads at load time, and a session's credential checks finish after the test
+  that started them, so a per-test `HOME` covers neither. pi-agent-status, pi-handoff-compaction,
+  pi-herdr-subagents and pi-powerline-footer have one. A shared preload would need an option for each
+  variable only one package clears (`HERDR_*`, `T3CODE_*`) and would tie Powerline's release line to
+  this repo's layout.
 - Tests that need their own `HOME` set and restore it themselves. Do not swap that per-test isolation
   for one shared `PI_CODING_AGENT_DIR`. Extension state written to the agent dir survives into the next
   test in the file.
+- `test/isolation-guard/guard.ts` checks all of it. It runs a suite command against a seeded outer
+  `HOME`, `PI_CODING_AGENT_DIR` and ancestor `.agents/skills`, records every fs access to them from
+  before the first test file loads, and fails on any hit, naming the test file and the call. Run it
+  after you add a test that builds a loader or edit a setup file:
+  `node --experimental-strip-types test/isolation-guard/guard.ts npm test --workspace pi-agent-status`.
 - Reach Pi internals through `packages/pi-powerline-footer/tests/pi-modules.ts`. Never symlink into
   `node_modules`, and never hardcode an install path. `pi-coding-agent` hides its dist layout behind
   `exports`, and its shrinkwrap can nest a second copy of `pi-tui`.

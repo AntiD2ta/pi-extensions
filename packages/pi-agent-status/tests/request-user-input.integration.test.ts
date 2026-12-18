@@ -69,7 +69,7 @@ async function createHarness(
 	const settingsManager = SettingsManager.inMemory({
 		compaction: { enabled: false },
 		retry: { enabled: options.retry ?? false, maxRetries: 1, baseDelayMs: 1 },
-	});
+	}, { projectTrusted: false });
 	const modelRuntime = await ModelRuntime.create({
 		authPath: join(agentDir, "auth.json"),
 		modelsPath: null,
