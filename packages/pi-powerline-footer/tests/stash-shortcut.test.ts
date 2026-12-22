@@ -635,21 +635,24 @@ test("/issue verifies the repo's Linear workspace before resolving an exact issu
   const workspaceId = "00000000-0000-4000-8000-000000000001";
   const teamId = "00000000-0000-4000-8000-000000000002";
   let connectedId = "other-workspace";
+  let connectedUrl = "https://linear.app/workspace";
   let issueUrl = "https://linear.app/workspace/issue/OSS-667/different-issue";
   let issueTeamId = teamId;
+  let issueFound = true;
   const started = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();
   let pauseWorkspace = false;
   runtime.ctx.callReadOnlyMcpTool = async (name, args) => {
     calls.push([name, args]);
-    if (pauseWorkspace && name === "mcp__linear__get_workspace") {
+    if (pauseWorkspace && name === "mcp__linear__GetCurrentUser") {
       started.resolve();
       await release.promise;
     }
-    const json = name === "mcp__linear__get_workspace"
-      ? { id: connectedId, url: "https://linear.app/workspace" }
-      : { url: issueUrl, teamId: issueTeamId };
-    return { isError: false, result: { structuredContent: { content: [{ type: "text", text: JSON.stringify(json) }] } } };
+    // The server sends YAML text and the same data as structuredContent, which Pi wraps in its own structuredContent.
+    const structuredContent = name === "mcp__linear__GetCurrentUser"
+      ? { user: { id: "user", organization: { id: connectedId, url: connectedUrl } } }
+      : { entities: issueFound ? [{ id: "issue", type: "Issue", url: issueUrl, team: { id: issueTeamId, key: "OSS" } }] : [] };
+    return { isError: false, result: { structuredContent: { content: [{ type: "text", text: "YAML, not JSON" }], structuredContent } } };
   };
   const pinned = () => childProcess.execFileSync("git", ["config", "--local", "--get", "branch.feature.pi-issue"], { cwd: root, encoding: "utf8" }).trim();
   const original = "https://github.com/owner/repo/issues/27";
@@ -665,14 +668,14 @@ test("/issue verifies the repo's Linear workspace before resolving an exact issu
     mkdirSync(join(root, "docs", "agents"), { recursive: true });
     writeFileSync(join(root, "docs", "agents", "issue-tracker.md"), `# Issue tracker: Linear\n\n## Repository binding\n\nExpected workspace: \`${workspaceId}\`,\n\`https://linear.app/workspace\`.\nTeam: OSS, ID \`${teamId}\`.\n`);
     await command.handler("OSS-666", runtime.ctx);
-    assert.deepEqual(calls, [["mcp__linear__get_workspace", {}]], "workspace mismatch blocks issue lookup");
+    assert.deepEqual(calls, [["mcp__linear__GetCurrentUser", { select: { organization: true } }]], "workspace mismatch blocks issue lookup");
     assert.equal(pinned(), original);
 
     connectedId = workspaceId;
     await command.handler("OSS-666", runtime.ctx);
     assert.deepEqual(calls.slice(-2), [
-      ["mcp__linear__get_workspace", {}],
-      ["mcp__linear__get_issue", { id: "OSS-666", fields: ["url", "teamId"] }],
+      ["mcp__linear__GetCurrentUser", { select: { organization: true } }],
+      ["mcp__linear__RetrieveEntities", { entities: [{ type: "Issue", id: "OSS-666" }], selectByType: { Issue: { url: true, team: true } } }],
     ]);
     assert.equal(pinned(), original, "the returned URL must match the requested ID");
 
@@ -685,6 +688,16 @@ test("/issue verifies the repo's Linear workspace before resolving an exact issu
     assert.equal(pinned(), original, "the returned team must match the repo binding");
 
     issueTeamId = teamId;
+    connectedUrl = "https://linear.app/other-workspace";
+    await command.handler("OSS-666", runtime.ctx);
+    assert.equal(pinned(), original, "the connected workspace URL must match the repo binding");
+
+    connectedUrl = "https://linear.app/workspace";
+    issueFound = false;
+    await command.handler("OSS-666", runtime.ctx);
+    assert.equal(pinned(), original, "an unknown issue is not pinned");
+
+    issueFound = true;
     await command.handler("OSS-666", runtime.ctx);
     assert.equal(pinned(), issueUrl);
 

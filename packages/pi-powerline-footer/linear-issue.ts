@@ -35,11 +35,13 @@ export async function resolveLinearIssue(id: string, root: string, call: ReadOnl
     if (teams.length && (teams.length !== 1 || !team || !UUID.test(team[2]!) || !id.startsWith(`${team[1]!.toUpperCase()}-`))) return null;
 
     const signal = AbortSignal.timeout(7500);
-    const connected = readResult(await call("mcp__linear__get_workspace", {}, signal));
-    if (!connected || connected.id !== workspaceId || (connected.url !== workspaceUrl && connected.url !== `${workspaceUrl}/`)) return null;
+    const connected = readResult(await call("mcp__linear__GetCurrentUser", { select: { organization: true } }, signal));
+    const organization = isRecord(connected?.user) ? connected.user.organization : null;
+    if (!isRecord(organization) || organization.id !== workspaceId || (organization.url !== workspaceUrl && organization.url !== `${workspaceUrl}/`)) return null;
 
-    const record = readResult(await call("mcp__linear__get_issue", { id, fields: team ? ["url", "teamId"] : ["url"] }, signal));
-    if (typeof record?.url !== "string" || (team && record.teamId !== team[2])) return null;
+    const found = readResult(await call("mcp__linear__RetrieveEntities", { entities: [{ type: "Issue", id }], selectByType: { Issue: { url: true, team: true } } }, signal));
+    const record = Array.isArray(found?.entities) ? found.entities[0] : null;
+    if (!isRecord(record) || typeof record.url !== "string" || (team && (!isRecord(record.team) || record.team.id !== team[2]))) return null;
     const issue = parseGitIssue(record.url);
     return issue?.label === id && issue.url.startsWith(`${workspaceUrl}/issue/`) ? issue : null;
   } catch {
